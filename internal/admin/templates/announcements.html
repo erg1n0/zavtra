@@ -1,0 +1,19 @@
+{{define "content"}}
+<h1>Оголошення</h1>
+<p><a href="/admin/announcements/new">Створити оголошення</a></p>
+{{if .Announcements.Items}}
+<table>
+<thead><tr><th>Текст</th><th>Стан</th><th>Аудиторія</th><th>Заплановано</th><th>Дійсне до</th><th>Прогрес</th></tr></thead>
+<tbody>
+{{range .Announcements.Items}}<tr>
+<td><a href="/admin/announcements/{{.ID}}">{{.Body}}</a>{{if .Emergency}} <span class="state failing">аварійне</span>{{end}}</td>
+<td><span class="state {{.StateKey}}">{{.State}}</span></td>
+<td>{{.Audience}}</td>
+<td>{{.ScheduledAt}}</td>
+<td>{{.ExpiresAt}}</td>
+<td>{{.Progress}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">Оголошень ще немає.</p>{{end}}
+{{end}}

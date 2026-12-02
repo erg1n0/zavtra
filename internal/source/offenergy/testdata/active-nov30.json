@@ -1,0 +1,22 @@
+[
+  {
+    "id": 207,
+    "from": "2026-11-29T22:00:00.000000Z",
+    "to": "2026-11-30T21:59:00.000000Z",
+    "series": [
+      {"outage_queue_id":14,"time_series_id":13,"type":"OFF"},
+      {"outage_queue_id":14,"time_series_id":14,"type":"OFF"},
+      {"outage_queue_id":15,"time_series_id":16,"type":"PROBABLY_OFF"},
+      {"outage_queue_id":26,"time_series_id":47,"type":"OFF"},
+      {"outage_queue_id":26,"time_series_id":48,"type":"OFF"},
+      {"outage_queue_id":27,"time_series_id":1,"type":"SURE_OFF"},
+      {"outage_queue_id":25,"time_series_id":13,"type":"OFF"}
+    ]
+  },
+  {
+    "id": 208,
+    "from": "2026-11-30T22:00:00.000000Z",
+    "to": "2026-12-01T21:59:00.000000Z",
+    "series": []
+  }
+]

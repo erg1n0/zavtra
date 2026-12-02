@@ -1,0 +1,94 @@
+*.bak
+*.lock
+**/.ssh/*
+**/.backup
+sources
+temp/*
+.favorites.json
+.env
+.npm
+.env_vars
+**/.direnv/*
+.tmux/resurrect/*
+.tmux/plugins/*
+
+**/.ansible/*
+**/.cache/*
+**/.config/*
+**/.local/*
+**/screenshots/*
+.viminfo
+
+# .tfstate files
+**/.terraform/*
+*.tfstate
+*.tfstate.*
+.terragrunt-cache
+terragrunt-debug.tfvars.json
+provider.tf
+
+#AI
+.omp/**
+.opencode/**
+
+# Nix
+.envrc
+.direnv/
+
+#Mac
+.DS_Store
+
+# Environment files
+.env.*
+!.env.example
+
+# Secrets and credentials
+*.pem
+*.key
+*.p12
+*.pfx
+*.jks
+*.keystore
+credentials.json
+service-account*.json
+secrets.json
+secrets.yaml
+secrets.yml
+
+# SSH keys
+id_rsa
+id_ed25519
+
+# Logs and temporary files
+*.log
+*.tmp
+*.temp
+*.swp
+*.swo
+tmp/
+logs/
+
+# Local data and caches
+*.db
+*.db-*
+*.sqlite
+*.sqlite-*
+*.sqlite3
+*.sqlite3-*
+*-wal
+*-shm
+*-journal
+.pytest_cache/
+__pycache__/
+node_modules/
+dist/
+build/
+
+# Development-only OpenBroker probe evidence
+services/aproxyminer-sidecar/scripts/evidence/
+
+# Untracked research captures; not required by the build or tests.
+/source/svitlo.day/
+
+# Local symlink to the external OpenSpec store (not repository content).
+/openspec

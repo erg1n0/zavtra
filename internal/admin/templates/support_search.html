@@ -1,0 +1,22 @@
+{{define "content"}}
+<h1>Підтримка</h1>
+<p class="muted">Пошук показує лише збережені операційні метадані. Історія повідомлень не зберігається. Кожен перегляд користувача записується в журнал аудиту з непрозорим посиланням на суб'єкта.</p>
+<form method="get" action="/admin/support">
+<label>Ідентифікатор користувача або ім'я користувача
+<input type="text" name="q" value="{{.SupportSearch.Query}}" required>
+</label>
+<button type="submit">Знайти</button>
+</form>
+{{if .SupportSearch.Searched}}
+{{if .SupportSearch.Matches}}
+<table>
+<thead><tr><th>Ідентифікатор</th><th>Ім'я</th><th>Username</th></tr></thead>
+<tbody>{{range .SupportSearch.Matches}}<tr>
+<td>{{.ID}}</td>
+<td><a href="/admin/support/{{.ID}}">{{.DisplayName}}</a></td>
+<td>{{.Username}}</td>
+</tr>{{end}}</tbody>
+</table>
+{{else}}<p class="muted">Нічого не знайдено.</p>{{end}}
+{{end}}
+{{end}}

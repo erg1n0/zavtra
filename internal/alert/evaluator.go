@@ -1,0 +1,1312 @@
+package alert
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sort"
+	"time"
+
+	"energy-mk/internal/clock"
+	"energy-mk/internal/identity"
+	"energy-mk/internal/schedule/model"
+	"energy-mk/internal/schedule/status"
+)
+
+// Default evaluation and window parameters. They match the recorded product
+// defaults: a 15-minute warning lead, a 15-minute restoration relevance window,
+// quiet-hours summaries five minutes before the window, and quiet hours unset
+// until the user configures them.
+const (
+	DefaultResolution        = time.Minute
+	DefaultLead              = 15 * time.Minute
+	DefaultRestorationWindow = 15 * time.Minute
+	DefaultPreWindowOffset   = 5 * time.Minute
+	DefaultPostWindowGrace   = 15 * time.Minute
+)
+
+// Config tunes the evaluator. Zero values select the documented defaults.
+type Config struct {
+	// Resolution is the evaluation cadence. It bounds how long a restoration
+	// end may have gone unobserved.
+	Resolution time.Duration
+	// Lead is the default pre-warning lead when a profile has none.
+	Lead time.Duration
+	// RestorationWindow is the relevance window after an interval end.
+	RestorationWindow time.Duration
+	// PreWindowOffset is how long before quiet hours the summary is sent.
+	PreWindowOffset time.Duration
+	// PostWindowGrace is how long after quiet hours the summary may still be
+	// delivered.
+	PostWindowGrace time.Duration
+	// Source is the active publication source for every region. When both
+	// Source and RegionSource are empty the newest snapshot's source is used;
+	// snapshots are never mixed across sources.
+	Source model.SourceID
+	// RegionSource resolves the active publication source per region for a
+	// policy that selects different sources in different regions. It takes
+	// precedence over Source when region selection is in effect.
+	RegionSource func(model.RegionID) model.SourceID
+	// BaselineAt is the activation instant after which source data became
+	// authoritative. Intervals that started before it never produce a
+	// retroactive start or late warning.
+	BaselineAt time.Time
+}
+
+func (c Config) withDefaults() Config {
+	if c.Resolution <= 0 {
+		c.Resolution = DefaultResolution
+	}
+	if c.Lead <= 0 {
+		c.Lead = DefaultLead
+	}
+	if c.RestorationWindow <= 0 {
+		c.RestorationWindow = DefaultRestorationWindow
+	}
+	if c.PreWindowOffset <= 0 {
+		c.PreWindowOffset = DefaultPreWindowOffset
+	}
+	if c.PostWindowGrace <= 0 {
+		c.PostWindowGrace = DefaultPostWindowGrace
+	}
+	return c
+}
+
+// Settings are the profile alert settings consumed by the evaluator.
+type Settings struct {
+	Lead                time.Duration
+	PreWarning          bool
+	Start               bool
+	Change              bool
+	Cancellation        bool
+	Restoration         bool
+	TomorrowPublication bool
+	TomorrowRevision    bool
+	// Quiet is nil when the user has configured no quiet-hours window.
+	Quiet *QuietWindow
+}
+
+// QuietWindow is a recurring daily window in Europe/Kyiv expressed as minutes
+// after local midnight. A start greater than the end crosses midnight.
+type QuietWindow struct {
+	StartMinute int
+	EndMinute   int
+}
+
+// Pause is the profile's indefinite silence state. Silence has no end instant,
+// so no resume time exists and no resume summary is scheduled.
+type Pause struct {
+	// Active is the stored silence flag.
+	Active bool
+}
+
+// Profile is the alert evaluator's narrow view of an active profile.
+type Profile struct {
+	ID     string
+	UserID identity.UserID
+	ChatID identity.ChatID
+	Region model.RegionID
+	// RegionLabel is the publishable catalog name for Region. Empty falls back
+	// to the neutral RegionFallback; the internal id is never rendered.
+	RegionLabel string
+	Operator    model.OperatorID
+	Queue       model.QueueKey
+	// Source is the active publication source for this profile.
+	Source model.SourceID
+
+	NotificationsEnabled bool
+	DeletionRequested    bool
+
+	Settings Settings
+	Pause    Pause
+}
+
+// ProfileSource supplies the active profiles to evaluate.
+type ProfileSource interface {
+	ActiveProfiles(ctx context.Context) ([]Profile, error)
+}
+
+// ScheduleSource supplies the retained snapshots for one queue. The evaluator
+// selects the latest publication per literal date label and never merges
+// sources.
+type ScheduleSource interface {
+	Snapshots(ctx context.Context, queue model.QueueKey) ([]model.Snapshot, error)
+}
+
+// Revision is one durable semantic publication revision taken from the
+// publication journal. It outlives snapshot replacement, so diffs never lose
+// the previous revision when the store keeps only the current one.
+type Revision struct {
+	Seq            int64
+	Digest         string
+	State          model.PublicationState
+	Stale          bool
+	Intervals      []model.Interval
+	ObservedAt     time.Time
+	PublishedAt    time.Time
+	HasPublishedAt bool
+}
+
+// usable reports whether a revision may be differenced.
+func (r Revision) usable() bool {
+	if r.Stale {
+		return false
+	}
+	return r.State == model.StateScheduled || r.State == model.StateNoScheduledOutages
+}
+
+// ScopeHistory is one profile scope's durable journal history and activation
+// baseline. BaselineAt is the first observation of the baseline revision: the
+// instant the active source became authoritative for the scope.
+type ScopeHistory struct {
+	BaselineSeq int64
+	BaselineAt  time.Time
+	Revisions   []Revision
+}
+
+// RevisionSource supplies durable revision history and per-scope baselines. It
+// is optional; without it the evaluator keeps the snapshot-only behavior.
+type RevisionSource interface {
+	ScopeHistory(ctx context.Context, profile Profile, label string) (ScopeHistory, bool, error)
+}
+
+// IntentStore is the evaluator's persistent outbox. Exists reports only the
+// states that hold or may hold a delivery promise: a key whose previous attempt
+// ended cancelled, expired, failed, blocked, or skipped carries no promise and
+// may be reused by a later eligible intent, while an accepted or unresolved
+// send keeps its key reserved.
+type IntentStore interface {
+	Pending(ctx context.Context, user identity.UserID) ([]Intent, error)
+	Exists(ctx context.Context, dedupKey string) (bool, error)
+	Insert(ctx context.Context, intent Intent) (bool, error)
+	Cancel(ctx context.Context, dedupKeys []string) error
+}
+
+// StateStore records when the evaluator last ran so restoration alerts can be
+// restricted to ends the running service actually observed.
+type StateStore interface {
+	LastEvaluation(ctx context.Context) (time.Time, bool, error)
+	RecordEvaluation(ctx context.Context, at time.Time) error
+}
+
+// Report summarises one evaluation run.
+type Report struct {
+	Profiles  int
+	Created   int
+	Cancelled int
+}
+
+// BoundaryView identifies one dated command-equivalent quiet-hours view.
+type BoundaryView struct {
+	Profile    Profile
+	Start, End time.Time
+	DateLabel  string
+	Tomorrow   bool
+	Pre        bool
+}
+
+// BoundaryMaterializer paces, resolves and atomically freezes one view.
+type BoundaryMaterializer interface {
+	Materialize(context.Context, BoundaryView) error
+}
+
+type endCoverage struct {
+	at          time.Time
+	generation  uint64
+	restoration bool
+	observed    map[string]observedInterval
+}
+
+// Evaluator turns current schedule data into intents.
+type Evaluator struct {
+	clock    clock.Clock
+	kyiv     *time.Location
+	resolver *status.Resolver
+	cfg      Config
+	// observedFrom is the instant this evaluator began observing. A scope
+	// whose durable baseline instant is unknown (a migrated, already-advanced
+	// watermark) is never replayed before it: the true activation instant is
+	// unrecoverable, and journal acceptance or later writes are not substitutes.
+	observedFrom       time.Time
+	coverage           map[string]endCoverage
+	coverageGeneration uint64
+	profiles           ProfileSource
+	schedules          ScheduleSource
+	intents            IntentStore
+	state              StateStore
+	batch              *BatchEngine
+	boundaries         BoundaryMaterializer
+	emergency          EmergencySource
+}
+
+// New builds an evaluator. All collaborators are required.
+func New(c clock.Clock, cfg Config, profiles ProfileSource, schedules ScheduleSource, intents IntentStore, state StateStore) (*Evaluator, error) {
+	if c == nil {
+		return nil, fmt.Errorf("alert: missing clock")
+	}
+	if profiles == nil {
+		return nil, fmt.Errorf("alert: missing profile source")
+	}
+	if schedules == nil {
+		return nil, fmt.Errorf("alert: missing schedule source")
+	}
+	if intents == nil {
+		return nil, fmt.Errorf("alert: missing intent store")
+	}
+	if state == nil {
+		return nil, fmt.Errorf("alert: missing state store")
+	}
+	kyiv, err := time.LoadLocation(status.KyivZone)
+	if err != nil {
+		return nil, fmt.Errorf("alert: load %s: %w", status.KyivZone, err)
+	}
+	resolver, err := status.New(c)
+	if err != nil {
+		return nil, fmt.Errorf("alert: build status resolver: %w", err)
+	}
+	return &Evaluator{
+		clock:        c,
+		kyiv:         kyiv,
+		resolver:     resolver,
+		cfg:          cfg.withDefaults(),
+		observedFrom: c.Now(),
+		coverage:     make(map[string]endCoverage),
+		profiles:     profiles,
+		schedules:    schedules,
+		intents:      intents,
+		state:        state,
+	}, nil
+}
+
+// SetBoundaryMaterializer configures the durable boundary-view producer.
+func (e *Evaluator) SetBoundaryMaterializer(materializer BoundaryMaterializer) {
+	e.boundaries = materializer
+}
+
+// SetBatchEngine attaches the fixed-window digest engine. Without it the
+// evaluator keeps the pre-batching behavior.
+func (e *Evaluator) SetBatchEngine(batch *BatchEngine) { e.batch = batch }
+
+// NextScheduledEnd returns the earliest future definite end observed during
+// this process for a profile that currently permits scheduled-end alerts.
+func (e *Evaluator) NextScheduledEnd() time.Time {
+	now := e.clock.Now()
+	var next time.Time
+	for _, coverage := range e.coverage {
+		if !coverage.restoration {
+			continue
+		}
+		for _, observation := range coverage.observed {
+			iv := observation.interval
+			if iv.Certainty == model.CertaintyDefinite && iv.End.After(now) && (next.IsZero() || iv.End.Before(next)) {
+				next = iv.End
+			}
+		}
+	}
+	return next
+}
+
+// Run evaluates every active profile once and records the run instant. A
+// failure for one profile does not prevent the others from being evaluated.
+
+// stageFailure labels the evaluation stage that failed. Its Error renders only
+// the fixed stage name, never the wrapped cause, which may carry source scope,
+// schedule payloads, names, ids, or credentials. Unwrap keeps errors.Is and
+// errors.As usable inside the process.
+type stageFailure struct {
+	stage string
+	err   error
+}
+
+func (e *stageFailure) Error() string { return e.stage }
+
+func (e *stageFailure) Unwrap() error { return e.err }
+
+// failStage annotates err with a bounded stage label. It returns nil for nil.
+func failStage(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	return &stageFailure{stage: stage, err: err}
+}
+
+// labelStage annotates err with a bounded stage label only when the chain
+// carries no more specific stage yet. The inner label wins so a per-profile
+// failure keeps the exact failing step instead of collapsing to its caller.
+func labelStage(stage string, err error) error {
+	if err == nil || failureStage(err) != "" {
+		return err
+	}
+	return failStage(stage, err)
+}
+
+// failureStage returns the outermost bounded stage label in err's chain, if
+// any. The label is a fixed string chosen by this package.
+func failureStage(err error) string {
+	var stage *stageFailure
+	if errors.As(err, &stage) {
+		return stage.stage
+	}
+	return ""
+}
+
+// profileFailure is a per-profile evaluation failure rendered with bounded
+// context only: the fixed kind, the profile identifier, and an optional fixed
+// stage. It deliberately never formats the wrapped cause so a terminating log
+// cannot print source scope, message text, names, chat ids, or credentials.
+// Unwrap preserves classification for in-process callers.
+type profileFailure struct {
+	kind      string
+	profileID string
+	err       error
+}
+
+func (e *profileFailure) Error() string {
+	if stage := failureStage(e.err); stage != "" {
+		return fmt.Sprintf("alert: %s %s: %s", e.kind, e.profileID, stage)
+	}
+	return fmt.Sprintf("alert: %s %s", e.kind, e.profileID)
+}
+
+func (e *profileFailure) Unwrap() error { return e.err }
+
+func (e *Evaluator) Run(ctx context.Context) (Report, error) {
+	now := e.clock.Now()
+	report := Report{}
+
+	last, lastKnown, err := e.state.LastEvaluation(ctx)
+	if err != nil {
+		return report, fmt.Errorf("alert: read last evaluation: %w", err)
+	}
+	profiles, err := e.profiles.ActiveProfiles(ctx)
+	if err != nil {
+		return report, fmt.Errorf("alert: load profiles: %w", err)
+	}
+	report.Profiles = len(profiles)
+	e.coverageGeneration++
+
+	var errs []error
+	if e.batch != nil {
+		if err := e.batch.Run(ctx, profiles, now); err != nil {
+			errs = append(errs, fmt.Errorf("alert: batch digests: %w", err))
+		}
+	}
+
+	for _, profile := range profiles {
+		if err := e.evaluateProfile(ctx, profile, now, last, lastKnown, &report); err != nil {
+			errs = append(errs, &profileFailure{kind: "profile", profileID: profile.ID, err: err})
+		}
+	}
+	for profileID, coverage := range e.coverage {
+		if coverage.generation != e.coverageGeneration {
+			delete(e.coverage, profileID)
+		}
+	}
+	if err := e.state.RecordEvaluation(ctx, now); err != nil {
+		errs = append(errs, fmt.Errorf("alert: record evaluation: %w", err))
+	}
+	return report, errors.Join(errs...)
+}
+
+func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, lastEval time.Time, lastKnown bool, report *Report) error {
+	previousCoverage := e.coverage[profile.ID]
+	delete(e.coverage, profile.ID)
+	pending, err := e.intents.Pending(ctx, profile.UserID)
+	if err != nil {
+		return failStage("load pending intents", err)
+	}
+	mine := ownIntents(profile, pending)
+
+	if profile.DeletionRequested {
+		return e.cancelAll(ctx, mine, report)
+	}
+
+	emergency, err := e.emergencyEvidence(ctx, profile)
+	if err != nil {
+		return err
+	}
+	if !profile.NotificationsEnabled || profile.Pause.Active {
+		// Silence suppresses schedule alerts and summaries, but the regional
+		// warning is still produced so delivery can apply the profile's
+		// emergency-bypass gate for opted-in users.
+		if err := e.cancelAll(ctx, mine, report); err != nil {
+			return err
+		}
+		return e.emergencyWarning(ctx, profile, emergency, now, report)
+	}
+	if err := e.emergencyWarning(ctx, profile, emergency, now, report); err != nil {
+		return err
+	}
+	if e.emergencyBlocks(profile, emergency) {
+		// Active or unresolved regional evidence suppresses every normal
+		// Mykolaiv schedule intent, including ones persisted by an earlier poll.
+		// The regional warning above is the only message this profile may get.
+		return e.cancelScheduleIntents(ctx, mine, report)
+	}
+
+	snapshots, err := e.schedules.Snapshots(ctx, profile.Queue)
+	if err != nil {
+		return failStage("load snapshots", err)
+	}
+	source := e.cfg.Source
+	if e.cfg.RegionSource != nil {
+		source = e.cfg.RegionSource(profile.Region)
+	}
+	if source == "" {
+		source = snapshotSource(snapshots)
+	}
+	snapshots = filterSnapshots(snapshots, source, profile.Region, profile.Operator)
+	index := newSnapshotIndex(snapshots)
+	profile.Source = source
+	today := dateLabel(now, e.kyiv)
+	tomorrow := shiftLabel(today, 1, e.kyiv)
+	histories, err := e.scopeHistories(ctx, profile, today)
+	if err != nil {
+		return err
+	}
+	baselines := e.baselines(histories)
+
+	observed := index.observed(e.kyiv, today)
+	e.coverage[profile.ID] = endCoverage{at: now, observed: observed, restoration: profile.Settings.Restoration, generation: e.coverageGeneration}
+	if err := e.cancelObsolete(ctx, profile, index, observed, mine, now, report); err != nil {
+		return err
+	}
+
+	quietInside := false
+	var prewindow, postwindow *quietOccurrence
+	if profile.Settings.Quiet != nil {
+		quietInside, prewindow, postwindow = quietMilestones(*profile.Settings.Quiet, now, e.kyiv, e.cfg.PreWindowOffset, e.cfg.PostWindowGrace)
+	}
+
+	if quietInside {
+		// Quiet hours suppress individual notifications; summaries cover the
+		// window boundaries outside it.
+		return e.cancelIndividual(ctx, mine, report)
+	}
+
+	if e.boundaries != nil {
+		if prewindow != nil {
+			for _, view := range []BoundaryView{
+				{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: today, Pre: true},
+				{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: tomorrow, Tomorrow: true, Pre: true},
+			} {
+				if err := e.boundaries.Materialize(ctx, view); err != nil {
+					return failStage("materialize quiet view", err)
+				}
+			}
+		}
+		if postwindow != nil {
+			view := BoundaryView{Profile: profile, Start: postwindow.start, End: postwindow.end, DateLabel: today}
+			if err := e.boundaries.Materialize(ctx, view); err != nil {
+				return failStage("materialize quiet view", err)
+			}
+		}
+	}
+
+	view := e.resolver.Now(snapshots, profile.Queue)
+	if err := e.individualIntents(ctx, profile, index, observed, view, baselines, histories, mine, previousCoverage, now, report); err != nil {
+		for id, prior := range previousCoverage.observed {
+			current, ok := observed[id]
+			if !ok || current.snapshot.Source != prior.snapshot.Source ||
+				current.interval.Certainty != prior.interval.Certainty || !current.interval.End.Equal(prior.interval.End) {
+				delete(previousCoverage.observed, id)
+			}
+		}
+		previousCoverage.generation = e.coverageGeneration
+		e.coverage[profile.ID] = previousCoverage
+		return err
+	}
+	if err := e.tomorrowIntents(ctx, profile, index, tomorrow, histories, mine, now, report); err != nil {
+		return err
+	}
+
+	return nil
+}
+
+// ownIntents filters all pending intents down to this profile's schedule
+// intents. Announcement or other slices' intents are never touched.
+func ownIntents(profile Profile, pending []Intent) []Intent {
+	out := make([]Intent, 0, len(pending))
+	for _, intent := range pending {
+		if intent.ProfileID != profile.ID {
+			continue
+		}
+		if !intent.Kind.Valid() {
+			continue
+		}
+		out = append(out, intent)
+	}
+	return out
+}
+
+func (e *Evaluator) cancelAll(ctx context.Context, pending []Intent, report *Report) error {
+	keys := make([]string, 0, len(pending))
+	for _, intent := range pending {
+		if intent.State == StatePending {
+			keys = append(keys, intent.DedupKey)
+		}
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+func (e *Evaluator) cancelIndividual(ctx context.Context, pending []Intent, report *Report) error {
+	keys := make([]string, 0, len(pending))
+	for _, intent := range pending {
+		if intent.State == StatePending && intent.Kind.Individual() {
+			keys = append(keys, intent.DedupKey)
+		}
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+// cancelScheduleIntents cancels pending schedule-derived intents only. The
+// regional emergency warning is not schedule-derived and is never cancelled
+// here.
+func (e *Evaluator) cancelScheduleIntents(ctx context.Context, pending []Intent, report *Report) error {
+	keys := make([]string, 0, len(pending))
+	for _, intent := range pending {
+		if intent.State == StatePending && intent.Kind.ScheduleDerived() {
+			keys = append(keys, intent.DedupKey)
+		}
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+func (e *Evaluator) cancelKeys(ctx context.Context, keys []string, report *Report) error {
+	if len(keys) == 0 {
+		return nil
+	}
+	if err := e.intents.Cancel(ctx, keys); err != nil {
+		return failStage("cancel intents", err)
+	}
+	report.Cancelled += len(keys)
+	return nil
+}
+
+// cancelObsolete cancels pending intents that expired, lost their interval, or
+// whose governing data is no longer fresh and published.
+func (e *Evaluator) cancelObsolete(ctx context.Context, profile Profile, index *snapshotIndex, observed map[string]observedInterval, pending []Intent, now time.Time, report *Report) error {
+	var keys []string
+	for _, intent := range pending {
+		if intent.State != StatePending {
+			continue
+		}
+		if intent.Expired(now) {
+			keys = append(keys, intent.DedupKey)
+			continue
+		}
+		payload, err := intent.Decode()
+		if err != nil {
+			keys = append(keys, intent.DedupKey)
+			continue
+		}
+		if !intent.Kind.ScheduleDerived() {
+			continue
+		}
+		label := payload.DateLabel
+		if label == "" {
+			label = dateLabel(now, e.kyiv)
+		}
+		state, fresh := index.stateForLabel(label)
+		if err := intent.Revalidate(now, state, fresh); err != nil {
+			keys = append(keys, intent.DedupKey)
+			continue
+		}
+		switch intent.Kind {
+		case KindPrewarning, KindLateWarning, KindStart:
+			if payload.Primary == nil {
+				continue
+			}
+			current, ok := observed[payload.Primary.ID]
+			if !ok || current.interval.Certainty != model.CertaintyDefinite {
+				keys = append(keys, intent.DedupKey)
+			}
+		case KindChange:
+			if payload.Primary == nil {
+				continue
+			}
+			if _, ok := observed[payload.Primary.ID]; !ok {
+				keys = append(keys, intent.DedupKey)
+			}
+		}
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+// --- individual alerts ------------------------------------------------------
+
+func (e *Evaluator) individualIntents(ctx context.Context, profile Profile, index *snapshotIndex, observed map[string]observedInterval, view status.NowView, baselines map[string]time.Time, histories map[string]ScopeHistory, pending []Intent, coverage endCoverage, now time.Time, report *Report) error {
+	lead := profile.Settings.Lead
+	if lead <= 0 {
+		lead = e.cfg.Lead
+	}
+	if err := e.outageIntents(ctx, profile, observed, lead, baselines, now, report); err != nil {
+		return err
+	}
+	// When the journal-backed batch engine is attached it is the single owner
+	// of change and cancellation edits: every revision is routed there either
+	// as one immediate individual alert or into a digest. Re-diffing snapshots
+	// here would create a second, differently keyed intent for the same edit.
+	if e.batch == nil {
+		if err := e.changeIntents(ctx, profile, index, observed, view, histories, pending, now, report); err != nil {
+			return err
+		}
+	}
+	return e.restorationIntents(ctx, profile, index, observed, baselines, coverage, now, report)
+}
+
+func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed map[string]observedInterval, lead time.Duration, baselines map[string]time.Time, now time.Time, report *Report) error {
+	ids := sortedIntervalIDs(observed)
+	for _, id := range ids {
+		observation := observed[id]
+		iv := observation.interval
+		if iv.Certainty != model.CertaintyDefinite {
+			continue
+		}
+		item := e.itemOf(iv)
+		base := Payload{
+			DateLabel:      iv.DateLabel,
+			SnapshotDigest: observation.snapshot.Provenance.Digest,
+			Source:         observation.snapshot.Source,
+		}
+
+		if profile.Settings.PreWarning && now.Before(iv.Start) && !now.Before(iv.Start.Add(-lead)) && now.Before(iv.End) &&
+			!quietCatchup(profile.Settings.Quiet, iv.Start.Add(-lead), now, e.kyiv) {
+			payload := base
+			payload.Primary = &item
+			payload.Text = e.renderPrewarning(profile, item, observation)
+			if err := e.enqueue(ctx, profile, KindPrewarning, prewarningKey(profile, iv.ID), payload, iv.Start.Add(-lead), iv.End, now, report); err != nil {
+				return err
+			}
+		}
+		if quietCatchup(profile.Settings.Quiet, iv.Start, now, e.kyiv) {
+			continue
+		}
+
+		baseline := baselines[iv.DateLabel]
+		if baseline.IsZero() {
+			baseline = e.cfg.BaselineAt
+		}
+		if !baseline.IsZero() && iv.Start.Before(baseline) {
+			continue
+		}
+		if now.Before(iv.Start) || !now.Before(iv.End) {
+			continue
+		}
+		started, err := e.exists(ctx, startKey(profile, iv.ID))
+		if err != nil {
+			return err
+		}
+		late, err := e.exists(ctx, lateWarningKey(profile, iv.ID))
+		if err != nil {
+			return err
+		}
+		if started || late {
+			continue
+		}
+		warned, err := e.exists(ctx, prewarningKey(profile, iv.ID))
+		if err != nil {
+			return err
+		}
+		switch {
+		case warned || (profile.Settings.Start && quietCatchup(profile.Settings.Quiet, iv.Start.Add(-lead), now, e.kyiv)):
+			if profile.Settings.Start {
+				payload := base
+				payload.Primary = &item
+				payload.Text = e.renderStart(profile, item, observation)
+				if err := e.enqueue(ctx, profile, KindStart, startKey(profile, iv.ID), payload, iv.Start, iv.End, now, report); err != nil {
+					return err
+				}
+			}
+		case profile.Settings.PreWarning:
+			payload := base
+			payload.Primary = &item
+			payload.Text = e.renderLateWarning(profile, item, observation)
+			if err := e.enqueue(ctx, profile, KindLateWarning, lateWarningKey(profile, iv.ID), payload, now, iv.End, now, report); err != nil {
+				return err
+			}
+		case profile.Settings.Start:
+			payload := base
+			payload.Primary = &item
+			payload.Text = e.renderStart(profile, item, observation)
+			if err := e.enqueue(ctx, profile, KindStart, startKey(profile, iv.ID), payload, iv.Start, iv.End, now, report); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) changeIntents(ctx context.Context, profile Profile, index *snapshotIndex, observed map[string]observedInterval, view status.NowView, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
+	horizon := e.relevanceHorizon(view, now)
+	todayLabel := dateLabel(now, e.kyiv)
+	labels := []string{shiftLabel(todayLabel, -1, e.kyiv), todayLabel}
+	if !profile.Settings.Change && !profile.Settings.Cancellation {
+		return nil
+	}
+	for _, label := range labels {
+		current, ok := index.latest(label)
+		if !ok {
+			continue
+		}
+		var previous model.Snapshot
+		var hasPrevious bool
+		if history, ok := histories[label]; ok {
+			previous, hasPrevious = e.previousRevision(profile, label, current, history)
+		} else {
+			previous, hasPrevious = index.previous(label)
+		}
+		observedAt := current.Provenance.FirstObservedAt
+		if history, ok := histories[label]; ok {
+			if revision, found := currentRevision(history, current.Provenance.Digest); found {
+				observedAt = revision.ObservedAt
+			}
+		}
+		suppressCatchup := quietCatchup(profile.Settings.Quiet, observedAt, now, e.kyiv)
+		if !hasPrevious {
+			continue
+		}
+		changes := status.Diff(previous, current)
+		if len(changes) == 0 {
+			continue
+		}
+		for _, change := range changes {
+			if !changeRelevant(change, now, horizon) {
+				continue
+			}
+			if change.Kind == status.ChangeRemoved {
+				if !profile.Settings.Cancellation || change.Previous == nil {
+					continue
+				}
+				removed := *change.Previous
+				if removed.Certainty != model.CertaintyDefinite || !removed.End.After(now) {
+					continue
+				}
+				item := e.itemOf(removed)
+				payload := Payload{
+					Primary:        &item,
+					DateLabel:      removed.DateLabel,
+					SnapshotDigest: current.Provenance.Digest,
+					Source:         current.Source,
+					Change:         string(change.Kind),
+				}
+				payload.Text = e.renderCancellation(profile, item, current)
+				if !suppressCatchup {
+					if err := e.enqueue(ctx, profile, KindCancellation, cancellationKey(profile, removed.ID), payload, now, removed.End, now, report); err != nil {
+						return err
+					}
+				}
+				continue
+			}
+
+			if !profile.Settings.Change || change.Interval == nil {
+				continue
+			}
+			next := *change.Interval
+			if !changeAlertable(change, next) {
+				continue
+			}
+			item := e.itemOf(next)
+			payload := Payload{
+				Primary:        &item,
+				DateLabel:      next.DateLabel,
+				SnapshotDigest: current.Provenance.Digest,
+				Source:         current.Source,
+				Change:         string(change.Kind),
+				CertaintyFrom:  certaintyOf(change.Previous),
+				CertaintyTo:    next.Certainty,
+			}
+			if change.Previous != nil {
+				prevItem := e.itemOf(*change.Previous)
+				payload.Previous = &prevItem
+			}
+			payload.Text = e.renderChange(profile, payload, current)
+			expiry := next.End
+			if change.Previous != nil && change.Previous.End.After(expiry) {
+				expiry = change.Previous.End
+			}
+			if !suppressCatchup {
+				if err := e.enqueue(ctx, profile, KindChange, changeKey(profile, change.ID), payload, now, expiry, now, report); err != nil {
+					return err
+				}
+			}
+			if next.Certainty == model.CertaintyPossible {
+				// A now-possible interval must not keep a pending warning or
+				// start alert.
+				if err := e.cancelKeys(ctx, []string{
+					prewarningKey(profile, next.ID),
+					lateWarningKey(profile, next.ID),
+					startKey(profile, next.ID),
+				}, report); err != nil {
+					return err
+				}
+			}
+			if err := e.cancelSupersededChanges(ctx, pending, next.ID, change.ID, report); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) cancelSupersededChanges(ctx context.Context, pending []Intent, intervalID, keepChangeID string, report *Report) error {
+	var keys []string
+	for _, intent := range pending {
+		if intent.State != StatePending || intent.Kind != KindChange {
+			continue
+		}
+		payload, err := intent.Decode()
+		if err != nil || payload.Primary == nil {
+			continue
+		}
+		keepKey := changeKey(Profile{ID: intent.ProfileID, Source: payload.Source, Operator: payload.Operator}, keepChangeID)
+		if payload.Primary.ID == intervalID && intent.DedupKey != keepKey {
+			keys = append(keys, intent.DedupKey)
+		}
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+func (e *Evaluator) restorationIntents(ctx context.Context, profile Profile, index *snapshotIndex, observed map[string]observedInterval, baselines map[string]time.Time, coverage endCoverage, now time.Time, report *Report) error {
+	if !profile.Settings.Restoration {
+		return nil
+	}
+	last, known, err := e.state.LastEvaluation(ctx)
+	if err != nil {
+		return failStage("read last evaluation", err)
+	}
+	if !known {
+		return nil
+	}
+	tolerance := e.cfg.Resolution + e.cfg.Resolution/2
+	for _, id := range sortedIntervalIDs(observed) {
+		observation := observed[id]
+		iv := observation.interval
+		if iv.Certainty != model.CertaintyDefinite {
+			continue
+		}
+		if now.Before(iv.End) || !now.Before(iv.End.Add(e.cfg.RestorationWindow)) {
+			continue
+		}
+		if iv.End.Before(e.observedFrom) {
+			continue
+		}
+		if quietCatchup(profile.Settings.Quiet, iv.End, now, e.kyiv) {
+			continue
+		}
+		prior, covered := coverage.observed[id]
+		if !covered || coverage.at.After(iv.End) || coverage.at.Before(iv.End.Add(-tolerance)) ||
+			prior.snapshot.Source != observation.snapshot.Source || !prior.interval.End.Equal(iv.End) ||
+			prior.interval.Certainty != model.CertaintyDefinite {
+			continue
+		}
+		// The service must have been running just before the end; otherwise
+		// the end happened during downtime and must not be replayed.
+		if last.Before(iv.End.Add(-tolerance)) {
+			continue
+		}
+		// An explicit suspension resets the scope watermark, so the recovery
+		// baseline is the instant the source became usable again. An interval
+		// whose end is at or before recovery lacks continuous coverage and
+		// must not be replayed as a restoration after recovery.
+		baseline := baselines[iv.DateLabel]
+		if baseline.IsZero() {
+			baseline = e.cfg.BaselineAt
+		}
+		if !baseline.IsZero() && !iv.End.After(baseline) {
+			continue
+		}
+		item := e.itemOf(iv)
+		payload := Payload{
+			Primary:        &item,
+			DateLabel:      iv.DateLabel,
+			SnapshotDigest: observation.snapshot.Provenance.Digest,
+			Source:         observation.snapshot.Source,
+		}
+		payload.Text = e.renderRestoration(profile, item, observation.snapshot)
+		if err := e.enqueue(ctx, profile, KindRestoration, restorationKey(profile, iv.ID), payload, now, iv.End.Add(e.cfg.RestorationWindow), now, report); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// --- tomorrow ---------------------------------------------------------------
+
+func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, index *snapshotIndex, label string, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
+	current, ok := index.latest(label)
+	if !ok || !freshData(current) {
+		return e.cancelTomorrow(ctx, pending, label, report)
+	}
+	expiry, err := time.ParseInLocation("2006-01-02", label, e.kyiv)
+	if err != nil {
+		return failStage("parse tomorrow label", err)
+	}
+	var previous model.Snapshot
+	var hasPrevious bool
+	previousPublished := false
+	if history, ok := histories[label]; ok {
+		currentRev, found := currentRevision(history, current.Provenance.Digest)
+		if !found {
+			return nil
+		}
+		previous, hasPrevious = e.previousRevisionIn(profile, label, currentRev, history)
+		previousPublished = hasPrevious && isPublished(previous)
+	} else {
+		previous, hasPrevious = index.previous(label)
+		previousPublished = hasPrevious && isPublished(previous)
+	}
+
+	if !previousPublished && profile.Settings.TomorrowPublication {
+		payload := Payload{
+			DateLabel:      label,
+			SnapshotDigest: current.Provenance.Digest,
+			Source:         current.Source,
+			State:          current.State,
+		}
+		payload.Intervals = e.itemsOf(current.Intervals)
+		payload.Text = e.renderTomorrowPublication(profile, label, current)
+		if err := e.enqueue(ctx, profile, KindTomorrowPublication, tomorrowPublicationKey(profile, label), payload, now, expiry, now, report); err != nil {
+			return err
+		}
+	}
+
+	if previousPublished && previous.Provenance.Digest != current.Provenance.Digest && profile.Settings.TomorrowRevision {
+		changes := status.Diff(previous, current)
+		payload := Payload{
+			DateLabel:      label,
+			SnapshotDigest: current.Provenance.Digest,
+			Source:         current.Source,
+			State:          current.State,
+		}
+		payload.Intervals = e.itemsOf(current.Intervals)
+		payload.Changes = e.changeNotes(changes)
+		payload.Text = e.renderTomorrowRevision(profile, label, current, changes)
+		if err := e.cancelOlderTomorrowRevisions(ctx, pending, label, current.Provenance.Digest, report); err != nil {
+			return err
+		}
+		if err := e.enqueue(ctx, profile, KindTomorrowRevision, tomorrowRevisionKey(profile, label, current.Provenance.Digest), payload, now, expiry, now, report); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (e *Evaluator) cancelTomorrow(ctx context.Context, pending []Intent, label string, report *Report) error {
+	var keys []string
+	for _, intent := range pending {
+		if intent.State != StatePending {
+			continue
+		}
+		if intent.Kind != KindTomorrowPublication && intent.Kind != KindTomorrowRevision {
+			continue
+		}
+		payload, err := intent.Decode()
+		if err != nil || payload.DateLabel != label {
+			continue
+		}
+		keys = append(keys, intent.DedupKey)
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+func (e *Evaluator) cancelOlderTomorrowRevisions(ctx context.Context, pending []Intent, label, digest string, report *Report) error {
+	var keys []string
+	for _, intent := range pending {
+		if intent.State != StatePending || intent.Kind != KindTomorrowRevision {
+			continue
+		}
+		payload, err := intent.Decode()
+		if err != nil || payload.DateLabel != label || payload.SnapshotDigest == digest {
+			continue
+		}
+		keys = append(keys, intent.DedupKey)
+	}
+	return e.cancelKeys(ctx, keys, report)
+}
+
+// --- durable revision history ----------------------------------------------
+
+func (e *Evaluator) scopeHistories(ctx context.Context, profile Profile, today string) (map[string]ScopeHistory, error) {
+	source, ok := e.schedules.(RevisionSource)
+	if !ok {
+		return nil, nil
+	}
+	out := make(map[string]ScopeHistory, 3)
+	labels := []string{shiftLabel(today, -1, e.kyiv), today, shiftLabel(today, 1, e.kyiv)}
+	for _, label := range labels {
+		history, found, err := source.ScopeHistory(ctx, profile, label)
+		if err != nil {
+			return nil, failStage("load scope history", err)
+		}
+		if found {
+			out[label] = history
+		}
+	}
+	return out, nil
+}
+
+func (e *Evaluator) baselines(histories map[string]ScopeHistory) map[string]time.Time {
+	out := make(map[string]time.Time, len(histories))
+	for label, history := range histories {
+		switch {
+		case !history.BaselineAt.IsZero():
+			out[label] = history.BaselineAt
+		case e.cfg.BaselineAt.IsZero():
+			// Migration 009 leaves baseline_at empty when an already-advanced
+			// watermark's original observation instant is unrecoverable. Do
+			// not fabricate one from journal acceptance or later writes:
+			// anchor suppression at this process's observation boundary so an
+			// interval already under way is never replayed as a start, late
+			// warning, or restoration.
+			out[label] = e.observedFrom
+		}
+	}
+	return out
+}
+
+func (e *Evaluator) previousRevision(profile Profile, label string, current model.Snapshot, history ScopeHistory) (model.Snapshot, bool) {
+	revision, found := currentRevision(history, current.Provenance.Digest)
+	if !found {
+		return model.Snapshot{}, false
+	}
+	return e.previousRevisionIn(profile, label, revision, history)
+}
+
+// currentRevision returns the journal revision matching the current snapshot.
+// A newer journal entry than the snapshot means the evaluator would otherwise
+// diff against stale history, so it reports no match.
+func currentRevision(history ScopeHistory, digest string) (Revision, bool) {
+	if len(history.Revisions) == 0 {
+		return Revision{}, false
+	}
+	latest := history.Revisions[len(history.Revisions)-1]
+	if latest.Digest != digest {
+		return Revision{}, false
+	}
+	return latest, true
+}
+
+// previousRevisionIn returns the newest usable revision before current that is
+// at or after the scope's activation baseline. The baseline revision itself is
+// a valid predecessor; revisions before it belong to a different source era
+// and never produce a change, cancellation, or revision alert.
+func (e *Evaluator) previousRevisionIn(profile Profile, label string, current Revision, history ScopeHistory) (model.Snapshot, bool) {
+	var previous Revision
+	found := false
+	for _, revision := range history.Revisions {
+		if revision.Seq >= current.Seq {
+			break
+		}
+		if history.BaselineSeq > 0 && revision.Seq < history.BaselineSeq {
+			continue
+		}
+		if !revision.usable() {
+			continue
+		}
+		previous = revision
+		found = true
+	}
+	if !found {
+		return model.Snapshot{}, false
+	}
+	return e.revisionSnapshot(profile, label, previous), true
+}
+
+func (e *Evaluator) revisionSnapshot(profile Profile, label string, revision Revision) model.Snapshot {
+	return model.Snapshot{
+		Source:    profile.Source,
+		Region:    profile.Region,
+		Operator:  profile.Operator,
+		Queue:     profile.Queue,
+		DateLabel: label,
+		State:     revision.State,
+		Stale:     revision.Stale,
+		Intervals: e.revisionIntervals(profile.Queue, label, revision.Intervals),
+		Provenance: model.Provenance{
+			Source:          string(profile.Source),
+			Digest:          revision.Digest,
+			FetchedAt:       revision.ObservedAt,
+			FirstObservedAt: revision.ObservedAt,
+			PublishedAt:     revision.PublishedAt,
+			HasPublishedAt:  revision.HasPublishedAt,
+		},
+	}
+}
+
+// revisionIntervals restores scope fields and the deterministic interval
+// identity the journal deliberately does not persist.
+func (e *Evaluator) revisionIntervals(queue model.QueueKey, label string, windows []model.Interval) []model.Interval {
+	out := make([]model.Interval, 0, len(windows))
+	for _, window := range windows {
+		iv := window
+		iv.Queue = queue
+		iv.DateLabel = label
+		if iv.ID == "" {
+			iv.ID = e.intervalIdentity(queue, label, iv.Start, iv.End)
+		}
+		out = append(out, iv)
+	}
+	return out
+}
+
+func (e *Evaluator) intervalIdentity(queue model.QueueKey, label string, start, end time.Time) string {
+	date, err := time.Parse("2006-01-02", label)
+	if err != nil {
+		return ""
+	}
+	midnight := time.Date(date.Year(), date.Month(), date.Day(), 0, 0, 0, 0, e.kyiv)
+	return fmt.Sprintf("%s/%s/%d-%d", queue, label, int(start.Sub(midnight)/time.Minute), int(end.Sub(midnight)/time.Minute))
+}
+
+// --- helpers ----------------------------------------------------------------
+
+func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key string, payload Payload, notBefore, expiresAt, now time.Time, report *Report) error {
+	exists, err := e.exists(ctx, key)
+	if err != nil {
+		return err
+	}
+	if exists {
+		return nil
+	}
+	intent, err := newIntent(profile, kind, key, payload, notBefore, expiresAt, now)
+	if err != nil {
+		return failStage("build intent", err)
+	}
+	inserted, err := e.intents.Insert(ctx, intent)
+	if err != nil {
+		return failStage("insert intent", err)
+	}
+	if inserted {
+		report.Created++
+	}
+	return nil
+}
+
+func (e *Evaluator) exists(ctx context.Context, key string) (bool, error) {
+	exists, err := e.intents.Exists(ctx, key)
+	if err != nil {
+		return false, failStage("check intent", err)
+	}
+	return exists, nil
+}
+
+func (e *Evaluator) itemOf(iv model.Interval) Item {
+	return Item{
+		ID:         iv.ID,
+		Start:      iv.Start.UTC(),
+		End:        iv.End.UTC(),
+		StartLocal: iv.Start.In(e.kyiv).Format("15:04"),
+		EndLocal:   iv.End.In(e.kyiv).Format("15:04"),
+		Certainty:  iv.Certainty,
+	}
+}
+
+func (e *Evaluator) itemsOf(intervals []model.Interval) []Item {
+	items := make([]Item, 0, len(intervals))
+	sorted := append([]model.Interval(nil), intervals...)
+	sort.Slice(sorted, func(i, j int) bool {
+		if !sorted[i].Start.Equal(sorted[j].Start) {
+			return sorted[i].Start.Before(sorted[j].Start)
+		}
+		return sorted[i].End.Before(sorted[j].End)
+	})
+	for _, iv := range sorted {
+		items = append(items, e.itemOf(iv))
+	}
+	return items
+}
+
+func (e *Evaluator) itemFromView(view *status.IntervalView) *Item {
+	if view == nil {
+		return nil
+	}
+	item := e.itemOf(view.Interval)
+	return &item
+}
+
+func (e *Evaluator) changeNotes(changes []status.Change) []ChangeNote {
+	notes := make([]ChangeNote, 0, len(changes))
+	for _, change := range changes {
+		note := ChangeNote{Kind: string(change.Kind)}
+		iv := change.Interval
+		if iv == nil {
+			iv = change.Previous
+		}
+		if iv == nil {
+			continue
+		}
+		note.DateLabel = iv.DateLabel
+		note.Start = iv.Start.UTC()
+		note.End = iv.End.UTC()
+		note.StartLocal = iv.Start.In(e.kyiv).Format("15:04")
+		note.EndLocal = iv.End.In(e.kyiv).Format("15:04")
+		note.Certainty = iv.Certainty
+		notes = append(notes, note)
+	}
+	return notes
+}
+
+func (e *Evaluator) relevanceHorizon(view status.NowView, now time.Time) time.Time {
+	horizon := now
+	consider := func(item *status.IntervalView) {
+		if item != nil && item.End.After(horizon) {
+			horizon = item.End
+		}
+	}
+	consider(view.Current)
+	consider(view.PossibleCurrent)
+	consider(view.Next)
+	consider(view.NextPossible)
+	if horizon.Equal(now) {
+		horizon = now.Add(e.cfg.Lead)
+	}
+	return horizon
+}
+
+func changeRelevant(change status.Change, now, horizon time.Time) bool {
+	start, end := changeSpan(change)
+	if start.IsZero() || end.IsZero() {
+		return false
+	}
+	return start.Before(horizon) && end.After(now)
+}
+
+func changeSpan(change status.Change) (time.Time, time.Time) {
+	var start, end time.Time
+	for _, iv := range []*model.Interval{change.Previous, change.Interval} {
+		if iv == nil {
+			continue
+		}
+		if start.IsZero() || iv.Start.Before(start) {
+			start = iv.Start
+		}
+		if end.IsZero() || iv.End.After(end) {
+			end = iv.End
+		}
+	}
+	return start, end
+}
+
+func changeAlertable(change status.Change, next model.Interval) bool {
+	switch change.Kind {
+	case status.ChangeAdded:
+		return next.Certainty == model.CertaintyDefinite
+	case status.ChangeCertainty:
+		return true
+	case status.ChangeRescheduled:
+		if next.Certainty == model.CertaintyDefinite {
+			return true
+		}
+		return change.Previous != nil && change.Previous.Certainty == model.CertaintyDefinite
+	default:
+		return false
+	}
+}
+
+func certaintyOf(iv *model.Interval) model.Certainty {
+	if iv == nil {
+		return ""
+	}
+	return iv.Certainty
+}

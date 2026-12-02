@@ -1,0 +1,37 @@
+{{define "content"}}
+<h1>Користувач {{.Support.User.ID}}</h1>
+<p class="muted">Доступ записано в журнал аудиту. Історія повідомлень не зберігається і не показується.</p>
+{{if .Support.User.PhotoURL}}<p><img class="photo" src="{{.Support.User.PhotoURL}}" alt="Фото профілю Telegram"></p>{{end}}
+<h2>Метадані</h2>
+<table>
+<tbody>
+<tr><th>Ідентифікатор</th><td>{{.Support.User.ID}}</td></tr>
+<tr><th>Чат</th><td>{{.Support.User.ChatID}}</td></tr>
+<tr><th>Username</th><td>{{if .Support.User.Username}}{{.Support.User.Username}}{{else}}—{{end}}</td></tr>
+<tr><th>Ім'я</th><td>{{if .Support.User.DisplayName}}{{.Support.User.DisplayName}}{{else}}—{{end}}</td></tr>
+<tr><th>Мова</th><td>{{if .Support.User.LanguageCode}}{{.Support.User.LanguageCode}}{{else}}—{{end}}</td></tr>
+<tr><th>Стан</th><td>{{.Support.User.Status}}</td></tr>
+<tr><th>Створено</th><td>{{.Support.User.CreatedAt}}</td></tr>
+<tr><th>Оновлено</th><td>{{.Support.User.UpdatedAt}}</td></tr>
+</tbody>
+</table>
+<h2>Профілі</h2>
+{{range .Support.Profiles}}
+<h3>{{.Name}}</h3>
+<table>
+<tbody>
+<tr><th>Регіон</th><td>{{.Region}}</td></tr>
+<tr><th>Оператор</th><td>{{.Operator}}</td></tr>
+<tr><th>Черга</th><td>{{.Queue}}</td></tr>
+<tr><th>Населені пункти</th><td>{{.Localities}}</td></tr>
+<tr><th>Попередження, хв</th><td>{{.LeadMinutes}}</td></tr>
+<tr><th>Оповіщення</th><td>{{.Alerts}}</td></tr>
+<tr><th>Аварійний обхід</th><td>{{.EmergencyBypass}}</td></tr>
+<tr><th>Тихі години</th><td>{{.QuietHours}}</td></tr>
+<tr><th>Тиша</th><td>{{.Silenced}}</td></tr>
+<tr><th>Створено</th><td>{{.CreatedAt}}</td></tr>
+<tr><th>Оновлено</th><td>{{.UpdatedAt}}</td></tr>
+</tbody>
+</table>
+{{else}}<p class="muted">Активних профілів немає.</p>{{end}}
+{{end}}

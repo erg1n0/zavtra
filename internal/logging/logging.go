@@ -1,0 +1,269 @@
+// Package logging provides the service-wide structured logger, correlation
+// helpers, a component health registry, and panic recovery for goroutine and
+// HTTP boundaries.
+//
+// Logs are JSON through log/slog. An error is either returned or logged, never
+// both: terminating boundaries such as the scheduler, delivery workers, and
+// the HTTP server log once and attach low-cardinality attributes. Panic
+// recovery logs the panic with a stack and marks the owning component
+// degraded; it never turns a failed operation into apparent success.
+package logging
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"runtime/debug"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Attribute keys shared by every boundary so log aggregation stays queryable.
+const (
+	AttrComponent     = "component"
+	AttrCorrelationID = "correlation_id"
+	AttrRequestID     = "request_id"
+	AttrJobID         = "job_id"
+	AttrLease         = "lease"
+	AttrPanic         = "panic"
+	AttrStack         = "stack"
+)
+
+// Component names used by the runtime boundaries.
+const (
+	ComponentHTTP      = "http"
+	ComponentPoller    = "poller"
+	ComponentEvaluator = "evaluator"
+	ComponentDelivery  = "delivery"
+)
+
+// New builds a JSON slog logger writing to w at the given level. Supported
+// levels are debug, info, warn, and error.
+func New(w io.Writer, level string) (*slog.Logger, error) {
+	parsed, err := parseLevel(level)
+	if err != nil {
+		return nil, err
+	}
+	if w == nil {
+		return nil, fmt.Errorf("logging: nil writer")
+	}
+	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: parsed})), nil
+}
+
+func parseLevel(level string) (slog.Level, error) {
+	switch strings.ToLower(strings.TrimSpace(level)) {
+	case "", "info":
+		return slog.LevelInfo, nil
+	case "debug":
+		return slog.LevelDebug, nil
+	case "warn":
+		return slog.LevelWarn, nil
+	case "error":
+		return slog.LevelError, nil
+	default:
+		return 0, fmt.Errorf("logging: unsupported level %q", level)
+	}
+}
+
+// WithComponent returns a logger that stamps the component on every entry.
+func WithComponent(log *slog.Logger, component string) *slog.Logger {
+	if log == nil {
+		log = slog.Default()
+	}
+	return log.With(AttrComponent, component)
+}
+
+// WithJob returns a logger correlated with one scheduler job round.
+func WithJob(log *slog.Logger, jobID string) *slog.Logger {
+	if log == nil {
+		log = slog.Default()
+	}
+	return log.With(AttrJobID, jobID)
+}
+
+// NewID returns a random, opaque correlation identifier. It carries no user or
+// host identifying information.
+func NewID() string {
+	var raw [8]byte
+	if _, err := rand.Read(raw[:]); err != nil {
+		// crypto/rand does not fail on supported platforms; a timestamp keeps
+		// correlation working instead of panicking or dropping the log.
+		return fmt.Sprintf("%x", time.Now().UnixNano())
+	}
+	return hex.EncodeToString(raw[:])
+}
+
+type contextKey struct{}
+
+// WithLogger stores a correlated logger in ctx.
+func WithLogger(ctx context.Context, log *slog.Logger) context.Context {
+	return context.WithValue(ctx, contextKey{}, log)
+}
+
+// FromContext returns the logger stored in ctx, or fallback when none is set.
+func FromContext(ctx context.Context, fallback *slog.Logger) *slog.Logger {
+	if log, ok := ctx.Value(contextKey{}).(*slog.Logger); ok && log != nil {
+		return log
+	}
+	if fallback == nil {
+		return slog.Default()
+	}
+	return fallback
+}
+
+type requestIDKey struct{}
+
+// WithRequestID stores the HTTP request correlation identifier in ctx.
+func WithRequestID(ctx context.Context, id string) context.Context {
+	return context.WithValue(ctx, requestIDKey{}, id)
+}
+
+// RequestIDFromContext returns the request correlation identifier, if any.
+func RequestIDFromContext(ctx context.Context) string {
+	id, _ := ctx.Value(requestIDKey{}).(string)
+	return id
+}
+
+// ComponentState reports why a component is degraded.
+type ComponentState struct {
+	Component string    `json:"component"`
+	Reason    string    `json:"reason"`
+	Since     time.Time `json:"since"`
+}
+
+// Health is a concurrency-safe registry of degraded components. Degradation is
+// sticky for the lifetime of the process: a recovered panic means an invariant
+// was violated, so the component is not reported healthy again until restart.
+type Health struct {
+	mu       sync.Mutex
+	degraded map[string]ComponentState
+}
+
+// NewHealth returns an empty, healthy registry.
+func NewHealth() *Health {
+	return &Health{degraded: make(map[string]ComponentState)}
+}
+
+// Degrade records component as degraded. The first reason and time are kept.
+func (h *Health) Degrade(component string, err error) {
+	if h == nil || component == "" {
+		return
+	}
+	reason := "degraded"
+	if err != nil {
+		reason = err.Error()
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.degraded == nil {
+		h.degraded = make(map[string]ComponentState)
+	}
+	if _, exists := h.degraded[component]; exists {
+		return
+	}
+	h.degraded[component] = ComponentState{Component: component, Reason: reason, Since: time.Now().UTC()}
+}
+
+// Healthy reports whether no component is degraded.
+func (h *Health) Healthy() bool {
+	if h == nil {
+		return true
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	return len(h.degraded) == 0
+}
+
+// Degraded returns the degraded components sorted by name.
+func (h *Health) Degraded() []ComponentState {
+	if h == nil {
+		return nil
+	}
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	out := make([]ComponentState, 0, len(h.degraded))
+	for _, state := range h.degraded {
+		out = append(out, state)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Component < out[j].Component })
+	return out
+}
+
+// Recover is the deferred panic boundary for worker goroutines. It logs the
+// panic exactly once with its stack and marks the component degraded. Normal
+// returns are left untouched.
+func Recover(log *slog.Logger, health *Health, component string) {
+	recovered := recover()
+	if recovered == nil {
+		return
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	err := fmt.Errorf("panic: %v", recovered)
+	log.Error("panic recovered",
+		AttrComponent, component,
+		AttrPanic, fmt.Sprint(recovered),
+		AttrStack, string(debug.Stack()),
+	)
+	if health != nil {
+		health.Degrade(component, err)
+	}
+}
+
+// Middleware correlates each HTTP request with a generated request id, exposes
+// a correlated logger through the request context, and recovers handler panics
+// with a single ERROR log entry, a degraded component, and a generic 500.
+func Middleware(log *slog.Logger, health *Health, component string, next http.Handler) http.Handler {
+	if log == nil {
+		log = slog.Default()
+	}
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := NewID()
+		log := log.With(AttrComponent, component, AttrRequestID, id)
+		ctx := WithLogger(r.Context(), log)
+		ctx = WithRequestID(ctx, id)
+		w.Header().Set("X-Request-ID", id)
+
+		tracked := &trackingWriter{ResponseWriter: w}
+		defer func() {
+			recovered := recover()
+			if recovered == nil {
+				return
+			}
+			log.Error("panic recovered",
+				AttrPanic, fmt.Sprint(recovered),
+				AttrStack, string(debug.Stack()),
+			)
+			if health != nil {
+				health.Degrade(component, fmt.Errorf("panic: %v", recovered))
+			}
+			if !tracked.wrote {
+				tracked.WriteHeader(http.StatusInternalServerError)
+				_, _ = tracked.Write([]byte(`{"error":"internal"}`))
+			}
+		}()
+		next.ServeHTTP(tracked, r.WithContext(ctx))
+	})
+}
+
+type trackingWriter struct {
+	http.ResponseWriter
+	wrote bool
+}
+
+func (w *trackingWriter) WriteHeader(status int) {
+	w.wrote = true
+	w.ResponseWriter.WriteHeader(status)
+}
+
+func (w *trackingWriter) Write(body []byte) (int, error) {
+	w.wrote = true
+	return w.ResponseWriter.Write(body)
+}

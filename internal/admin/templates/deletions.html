@@ -1,0 +1,24 @@
+{{define "content"}}
+<h1>Видалення</h1>
+<p class="muted">Завершення видаляє профіль, пов'язані записи доставки та мапінг суб'єкта аудиту. Незмінні записи аудиту залишаються.</p>
+{{if .Deletions.Requests}}
+<table>
+<thead><tr><th>Запит</th><th>Користувач</th><th>Отримано</th><th>Стан</th><th>Дія</th></tr></thead>
+<tbody>
+{{range .Deletions.Requests}}<tr>
+<td>{{.ID}}</td>
+<td>{{.UserID}}</td>
+<td>{{.RequestedAt}}</td>
+<td>{{.State}}</td>
+<td>
+<form method="post" action="/admin/deletions/{{.UserID}}/complete">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<label><input type="checkbox" name="confirm" value="yes"> Підтверджую остаточне видалення</label>
+<button type="submit" class="danger">Завершити видалення</button>
+</form>
+</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">Немає запитів на видалення.</p>{{end}}
+{{end}}

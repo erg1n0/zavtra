@@ -1,0 +1,37 @@
+# Local environments, credentials, keys, and certificates
+.env
+.env.*
+**/.env
+**/.env.*
+**/.env_vars
+**/.ssh
+**/credentials.json
+**/service-account*.json
+**/secrets.json
+**/secrets.yaml
+**/secrets.yml
+**/*.pem
+**/*.key
+**/*.crt
+**/*.cer
+**/*.p12
+**/*.pfx
+**/*.jks
+**/*.keystore
+**/id_rsa*
+**/id_ed25519*
+
+# Persistent database files and sidecars
+**/*.db
+**/*.db-*
+**/*.sqlite
+**/*.sqlite-*
+**/*.sqlite3
+**/*.sqlite3-*
+**/*-wal
+**/*-shm
+**/*-journal
+
+# Local runtime state and repository metadata
+temp/
+.git/

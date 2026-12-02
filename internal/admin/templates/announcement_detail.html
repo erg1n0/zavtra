@@ -1,0 +1,42 @@
+{{define "content"}}
+<h1>Оголошення</h1>
+<h2>Текст</h2>
+<pre class="announcement-body">{{.Announcement.Body}}</pre>
+<p class="muted">Аудиторія: {{.Announcement.Audience}}{{if .Announcement.AudienceCount}} · отримувачів: {{.Announcement.AudienceCount}}{{end}}{{if .Announcement.Emergency}} · аварійне{{end}}</p>
+<p>Стан: <span class="state {{.Announcement.StateKey}}">{{.Announcement.State}}</span></p>
+<table>
+<tbody>
+<tr><th>Заплановано</th><td>{{.Announcement.ScheduledAt}}</td></tr>
+<tr><th>Дійсне до</th><td>{{.Announcement.ExpiresAt}}</td></tr>
+<tr><th>Створено</th><td>{{.Announcement.CreatedAt}}</td></tr>
+<tr><th>Оновлено</th><td>{{.Announcement.UpdatedAt}}</td></tr>
+<tr><th>Попередній перегляд</th><td>{{if .Announcement.PreviewRecorded}}записано{{else}}ще не зроблено{{end}}</td></tr>
+<tr><th>Доставка</th><td>{{.Announcement.Progress}}</td></tr>
+</tbody>
+</table>
+{{if .Announcement.PreviewShown}}<h2>Попередній перегляд</h2><pre class="preview">{{.Announcement.PreviewText}}</pre>{{end}}
+<h2>Дії</h2>
+{{if .Announcement.CanEdit}}<p><a href="/admin/announcements/{{.Announcement.ID}}/edit">Редагувати</a> · <a href="/admin/announcements/{{.Announcement.ID}}/duplicate">Дублювати…</a></p>{{end}}
+<form method="post" action="/admin/announcements/{{.Announcement.ID}}/preview">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<button type="submit" class="secondary">Попередній перегляд</button>
+</form>
+{{if .Announcement.CanSchedule}}
+<form method="post" action="/admin/announcements/{{.Announcement.ID}}/schedule">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label>Час надсилання (Київ)
+<input type="datetime-local" name="scheduled_at" value="{{.Announcement.DefaultSchedule}}">
+</label>
+<label><input type="checkbox" name="confirm" value="yes"> Підтверджую планування розсилки</label>
+<label><input type="checkbox" name="confirm_duplicate" value="yes"> Підтверджую, якщо це дубль активного оголошення</label>
+<button type="submit">Запланувати</button>
+</form>
+{{end}}
+{{if .Announcement.CanCancel}}
+<form method="post" action="/admin/announcements/{{.Announcement.ID}}/cancel">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label><input type="checkbox" name="confirm" value="yes"> Підтверджую скасування та зупинку ненадісланих доставок</label>
+<button type="submit" class="danger">Скасувати розсилку</button>
+</form>
+{{end}}
+{{end}}

@@ -1,0 +1,5 @@
+[
+  {"id":1,"name":"1","type_id":1,"enabled":0},
+  {"id":2,"name":"2","type_id":1,"enabled":1},
+  {"id":3,"name":"3","type_id":1,"enabled":0}
+]

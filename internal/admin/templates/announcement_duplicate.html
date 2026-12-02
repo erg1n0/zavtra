@@ -1,0 +1,11 @@
+{{define "content"}}
+<h1>Дублювати оголошення</h1>
+<p>Буде створено нову чернетку з наведеним текстом і аудиторією. Підтвердьте дію.</p>
+<pre class="announcement-body">{{.Duplicate.Announcement.Body}}</pre>
+<p class="muted">Аудиторія: {{.Duplicate.Announcement.Audience}} · стан: {{.Duplicate.Announcement.State}}</p>
+<form method="post" action="/admin/announcements/{{.Duplicate.Announcement.ID}}/duplicate">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label><input type="checkbox" name="confirm" value="yes"> Підтверджую створення дубля</label>
+<button type="submit">Дублювати</button>
+</form>
+{{end}}

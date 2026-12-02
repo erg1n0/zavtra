@@ -1,0 +1,613 @@
+// Package status resolves stored, normalized schedule snapshots into the
+// schedule-derived status shown to users and consumed by alerting.
+//
+// All resolution is pure: the caller supplies snapshots and the resolver holds
+// only an injected clock and the Europe/Kyiv location. Nothing is derived from
+// measured household power, and no function mutates its inputs.
+package status
+
+import (
+	"fmt"
+	"sort"
+	"time"
+
+	"energy-mk/internal/clock"
+	"energy-mk/internal/schedule/model"
+)
+
+const (
+	dateLayout = "2006-01-02"
+	timeLayout = "15:04"
+	// KyivZone is the IANA zone used for every schedule calendar operation.
+	KyivZone = "Europe/Kyiv"
+)
+
+// Position describes where an interval sits relative to the resolver's clock.
+type Position string
+
+const (
+	// PositionPast marks an interval that already ended.
+	PositionPast Position = "past"
+	// PositionCurrent marks an interval covering the current instant.
+	PositionCurrent Position = "current"
+	// PositionUpcoming marks an interval that has not started yet.
+	PositionUpcoming Position = "upcoming"
+)
+
+// IntervalView is one interval with its Kyiv local labels and current position.
+type IntervalView struct {
+	model.Interval
+	// StartLocal and EndLocal render the boundaries as 24-hour Kyiv HH:MM.
+	StartLocal string
+	EndLocal   string
+	Position   Position
+	// Snapshot is the identity of the snapshot that supplied this interval;
+	// the zero value means the supplying snapshot is unknown.
+	Snapshot model.SnapshotRef
+}
+
+// Possible reports whether the interval is a possible, not definite, outage.
+func (v IntervalView) Possible() bool { return v.Certainty == model.CertaintyPossible }
+
+// DaySegmentKind identifies whether a day-view entry is a scheduled outage or
+// the trustworthy uncovered remainder of the day.
+type DaySegmentKind string
+
+const (
+	// DaySegmentOutage marks a definite or possible scheduled outage.
+	DaySegmentOutage DaySegmentKind = "outage"
+	// DaySegmentPowerGap marks a gap between scheduled outages. It describes
+	// published schedule coverage only, never measured supply.
+	DaySegmentPowerGap DaySegmentKind = "power_gap"
+)
+
+// DaySegment is one chronological entry in a resolved day view. Certainty is
+// meaningful only for outage segments; a power gap carries none.
+type DaySegment struct {
+	Kind       DaySegmentKind
+	StartLocal string
+	EndLocal   string
+	Certainty  model.Certainty
+	Position   Position
+}
+
+// DayView is the resolved schedule for one queue and one literal Kyiv date
+// label. Segments are only present when the day resolves to scheduled.
+type DayView struct {
+	Queue    model.QueueKey
+	Region   model.RegionID
+	Operator model.OperatorID
+	Source   model.SourceID
+	Label    string
+	State    model.PublicationState
+	Stale    bool
+	Segments []DaySegment
+}
+
+// NowView is the resolved current and next schedule state for one queue.
+// Current is a definite interval only; a possible interval covering the
+// current instant is reported separately in PossibleCurrent and never as a
+// current outage. PreviousDayCovered reports whether the previous Kyiv day's
+// loaded snapshot is trustworthy, so an all-clear can be distinguished from a
+// previous day that is missing, stale, unpublished, or unknown.
+type NowView struct {
+	Queue              model.QueueKey
+	Region             model.RegionID
+	Operator           model.OperatorID
+	Source             model.SourceID
+	Label              string
+	State              model.PublicationState
+	Stale              bool
+	PreviousDayCovered bool
+	// Snapshot is the identity of today's snapshot; the zero value means no
+	// today snapshot supplied the view.
+	Snapshot        model.SnapshotRef
+	Current         *IntervalView
+	PossibleCurrent *IntervalView
+	Next            *IntervalView
+	NextPossible    *IntervalView
+}
+
+// QueueRef names one queue and its operator for the region-wide summary.
+type QueueRef struct {
+	Queue    model.QueueKey
+	Operator model.OperatorID
+}
+
+// OperatorGroup is the region summary section for one operator.
+type OperatorGroup struct {
+	Operator model.OperatorID
+	Queues   []NowView
+}
+
+// RegionSummary is the region-wide status grouped by operator.
+type RegionSummary struct {
+	Region model.RegionID
+	Label  string
+	Groups []OperatorGroup
+}
+
+// Resolver resolves snapshots against one injected clock and the Europe/Kyiv
+// calendar.
+type Resolver struct {
+	clock clock.Clock
+	kyiv  *time.Location
+}
+
+// New builds a resolver for the given clock. The Kyiv location is loaded once
+// so every caller shares identical calendar semantics.
+func New(c clock.Clock) (*Resolver, error) {
+	if c == nil {
+		return nil, fmt.Errorf("status: missing clock")
+	}
+	loc, err := time.LoadLocation(KyivZone)
+	if err != nil {
+		return nil, fmt.Errorf("status: load %s: %w", KyivZone, err)
+	}
+	return &Resolver{clock: c, kyiv: loc}, nil
+}
+
+// NowTime reports the injected instant.
+func (r *Resolver) NowTime() time.Time { return r.clock.Now() }
+
+// DateLabel renders the Kyiv calendar date of t as YYYY-MM-DD.
+func (r *Resolver) DateLabel(t time.Time) string { return t.In(r.kyiv).Format(dateLayout) }
+
+// TodayLabel is the literal label of the current Kyiv date.
+func (r *Resolver) TodayLabel() string { return r.DateLabel(r.clock.Now()) }
+
+// TomorrowLabel is the literal label of the next Kyiv calendar date. It is
+// computed by calendar arithmetic, so it stays correct across DST changes.
+func (r *Resolver) TomorrowLabel() string { return r.shiftLabel(r.TodayLabel(), 1) }
+
+// YesterdayLabel is the literal label of the previous Kyiv calendar date.
+func (r *Resolver) YesterdayLabel() string { return r.shiftLabel(r.TodayLabel(), -1) }
+
+func (r *Resolver) shiftLabel(label string, days int) string {
+	day, err := time.ParseInLocation(dateLayout, label, r.kyiv)
+	if err != nil {
+		return label
+	}
+	return time.Date(day.Year(), day.Month(), day.Day()+days, 0, 0, 0, 0, r.kyiv).Format(dateLayout)
+}
+
+// Now resolves the current and next schedule state for a queue.
+func (r *Resolver) Now(snapshots []model.Snapshot, queue model.QueueKey) NowView {
+	label := r.TodayLabel()
+	return r.nowFor(snapshots, queue, label)
+}
+
+// Today resolves the full day view for the current Kyiv date.
+func (r *Resolver) Today(snapshots []model.Snapshot, queue model.QueueKey) DayView {
+	return r.Day(snapshots, queue, r.TodayLabel())
+}
+
+// Tomorrow resolves the full day view for the next Kyiv date.
+func (r *Resolver) Tomorrow(snapshots []model.Snapshot, queue model.QueueKey) DayView {
+	return r.Day(snapshots, queue, r.TomorrowLabel())
+}
+
+// Day resolves the full day view for one literal date label. Outage segments
+// come from the fresh selected-day snapshot plus any fresh previous-day
+// interval that crosses the selected midnight, shown whole, and only while the
+// previous day is trusted. Emitted green gaps are the complement of the known
+// selected-day intervals clipped to consecutive local Kyiv midnights: interior
+// and trailing gaps need only the selected published schedule, while the
+// leading window is emitted only when the previous day is trustworthy. With an
+// untrusted previous day the leading window stays unmarked because it starts
+// before any known selected-day schedule bound and an unknown previous-day
+// interval may reach into it. Green never means measured supply and never
+// proves the absence of an unknown previous-day outage.
+func (r *Resolver) Day(snapshots []model.Snapshot, queue model.QueueKey, label string) DayView {
+	now := r.clock.Now()
+	snap, ok := latestFor(snapshots, queue, label)
+	view := DayView{Queue: queue, Label: label}
+	if ok {
+		view.Region = snap.Region
+		view.Operator = snap.Operator
+		view.Source = snap.Source
+	}
+	state, stale := resolvedState(snap, ok)
+	view.State = state
+	view.Stale = stale
+	if state != model.StateScheduled {
+		return view
+	}
+
+	dayStart := r.midnight(label)
+	dayEnd := r.midnight(r.shiftLabel(label, 1))
+
+	previousLabel := r.shiftLabel(label, -1)
+	previousSnap, previousOK := latestFor(snapshots, queue, previousLabel)
+	previousState, _ := resolvedState(previousSnap, previousOK)
+	previousTrusted := previousState == model.StateScheduled ||
+		previousState == model.StateNoScheduledOutages
+
+	selected := overlappingIntervals(snap.Intervals, dayStart, dayEnd)
+	var crossing []model.Interval
+	if previousState == model.StateScheduled {
+		for _, iv := range previousSnap.Intervals {
+			if !iv.Start.After(dayStart) && iv.End.After(dayStart) {
+				crossing = append(crossing, iv)
+			}
+		}
+	}
+
+	timeline := outageSegments(selected, now, r.kyiv)
+	timeline = append(timeline, outageSegments(crossing, now, r.kyiv)...)
+	union := make([]model.Interval, 0, len(selected)+len(crossing))
+	union = append(union, selected...)
+	union = append(union, crossing...)
+	timeline = append(timeline, gapSegments(union, dayStart, dayEnd, now, r.kyiv, previousTrusted)...)
+	sortTimeline(timeline)
+	view.Segments = make([]DaySegment, 0, len(timeline))
+	for _, entry := range timeline {
+		view.Segments = append(view.Segments, entry.segment)
+	}
+	return view
+}
+
+func (r *Resolver) nowFor(snapshots []model.Snapshot, queue model.QueueKey, label string) NowView {
+	return r.nowSelected(func(label string) (model.Snapshot, bool) {
+		return latestFor(snapshots, queue, label)
+	}, queue, label)
+}
+
+// nowScoped resolves a queue whose snapshot selection is limited to one region
+// and operator, as in a region-wide summary where sibling operators publish the
+// same queue key.
+func (r *Resolver) nowScoped(snapshots []model.Snapshot, region model.RegionID, operator model.OperatorID, queue model.QueueKey, label string) NowView {
+	return r.nowSelected(func(label string) (model.Snapshot, bool) {
+		return latestForScoped(snapshots, region, operator, queue, label)
+	}, queue, label)
+}
+
+func (r *Resolver) nowSelected(selectSnapshot func(label string) (model.Snapshot, bool), queue model.QueueKey, label string) NowView {
+	now := r.clock.Now()
+	view := NowView{Queue: queue, Label: label}
+
+	todaySnap, todayOK := selectSnapshot(label)
+	if todayOK {
+		view.Region = todaySnap.Region
+		view.Operator = todaySnap.Operator
+		view.Source = todaySnap.Source
+		view.Snapshot = todaySnap.Ref()
+	}
+	state, stale := resolvedState(todaySnap, todayOK)
+	view.State = state
+	view.Stale = stale
+
+	// Coverage of the previous Kyiv day is projected from the snapshots already
+	// loaded: only a trustworthy publication (fresh with usable intervals or an
+	// explicit no-outage day) counts. It is computed before any early return so
+	// callers can tell a missing previous day from a genuinely clear one.
+	previousLabel := r.shiftLabel(label, -1)
+	previousSnap, previousOK := selectSnapshot(previousLabel)
+	previousState, _ := resolvedState(previousSnap, previousOK)
+	previousScheduled := previousState == model.StateScheduled
+	view.PreviousDayCovered = previousScheduled || previousState == model.StateNoScheduledOutages
+
+	// Unknown or stale today data means no current or upcoming schedule is
+	// trustworthy; cached intervals are deliberately not presented.
+	if state == model.StateUnknown {
+		return view
+	}
+
+	var todayIntervals []model.Interval
+	if state == model.StateScheduled {
+		todayIntervals = todaySnap.Intervals
+	}
+
+	// An interval labelled yesterday can still be running after Kyiv midnight.
+	var currentPool []IntervalView
+	if state == model.StateScheduled {
+		currentPool = append(currentPool, renderIntervals(todayIntervals, now, r.kyiv, todaySnap.Ref())...)
+	}
+	if previousScheduled {
+		currentPool = append(currentPool, renderIntervals(previousSnap.Intervals, now, r.kyiv, previousSnap.Ref())...)
+	}
+
+	view.Current = firstWhere(currentPool, func(v IntervalView) bool {
+		return v.Position == PositionCurrent && !v.Possible()
+	})
+	view.PossibleCurrent = firstWhere(currentPool, func(v IntervalView) bool {
+		return v.Position == PositionCurrent && v.Possible()
+	})
+
+	upcoming := renderIntervals(todayIntervals, now, r.kyiv, todaySnap.Ref())
+	view.Next = earliestStarting(upcoming, now, false)
+	view.NextPossible = earliestStarting(upcoming, now, true)
+	return view
+}
+
+// RegionSummary resolves the current status of every provided queue in a
+// region, grouping queues by operator. Queues without a publication are kept
+// and reported with their unpublished or unknown state.
+func (r *Resolver) RegionSummary(snapshots []model.Snapshot, region model.RegionID, queues []QueueRef) RegionSummary {
+	label := r.TodayLabel()
+	summary := RegionSummary{Region: region, Label: label}
+
+	byOperator := make(map[model.OperatorID][]NowView)
+	for _, ref := range queues {
+		view := r.nowScoped(snapshots, region, ref.Operator, ref.Queue, label)
+		view.Region = region
+		view.Operator = ref.Operator
+		byOperator[ref.Operator] = append(byOperator[ref.Operator], view)
+	}
+
+	operators := make([]string, 0, len(byOperator))
+	for operator := range byOperator {
+		operators = append(operators, string(operator))
+	}
+	sort.Strings(operators)
+	for _, operator := range operators {
+		key := model.OperatorID(operator)
+		queues := byOperator[key]
+		sort.Slice(queues, func(i, j int) bool { return queues[i].Queue < queues[j].Queue })
+		summary.Groups = append(summary.Groups, OperatorGroup{Operator: key, Queues: queues})
+	}
+	return summary
+}
+
+// resolvedState maps a snapshot to exactly one canonical state. Missing
+// publications are unpublished; stale or malformed scheduled data is unknown.
+func resolvedState(snap model.Snapshot, ok bool) (model.PublicationState, bool) {
+	if !ok {
+		return model.StateUnpublished, false
+	}
+	if snap.Stale {
+		return model.StateUnknown, true
+	}
+	if !snap.State.Valid() {
+		return model.StateUnknown, false
+	}
+	if snap.State == model.StateScheduled && len(snap.Intervals) == 0 {
+		return model.StateUnknown, false
+	}
+	return snap.State, false
+}
+
+// latestFor selects the newest snapshot for one queue and literal label.
+func latestFor(snapshots []model.Snapshot, queue model.QueueKey, label string) (model.Snapshot, bool) {
+	var best model.Snapshot
+	found := false
+	for _, snap := range snapshots {
+		if snap.Queue != queue || snap.DateLabel != label {
+			continue
+		}
+		if !found || newer(snap, best) {
+			best = snap
+			found = true
+		}
+	}
+	return best, found
+}
+
+// latestForScoped selects the newest snapshot for one queue and literal label
+// within one region and operator, so a sibling operator publishing the same
+// queue key can never supply another queue's status.
+func latestForScoped(snapshots []model.Snapshot, region model.RegionID, operator model.OperatorID, queue model.QueueKey, label string) (model.Snapshot, bool) {
+	var best model.Snapshot
+	found := false
+	for _, snap := range snapshots {
+		if snap.Region != region || snap.Operator != operator || snap.Queue != queue || snap.DateLabel != label {
+			continue
+		}
+		if !found || newer(snap, best) {
+			best = snap
+			found = true
+		}
+	}
+	return best, found
+}
+
+func newer(a, b model.Snapshot) bool {
+	if !a.Provenance.FetchedAt.Equal(b.Provenance.FetchedAt) {
+		return a.Provenance.FetchedAt.After(b.Provenance.FetchedAt)
+	}
+	if !a.Provenance.PublishedAt.Equal(b.Provenance.PublishedAt) {
+		return a.Provenance.PublishedAt.After(b.Provenance.PublishedAt)
+	}
+	return a.ID > b.ID
+}
+
+// renderIntervals returns sorted interval views with Kyiv local labels and
+// relative positions. Ordering follows the schedule, not the payload order.
+func renderIntervals(intervals []model.Interval, now time.Time, kyiv *time.Location, ref model.SnapshotRef) []IntervalView {
+	views := make([]IntervalView, 0, len(intervals))
+	for _, iv := range intervals {
+		views = append(views, IntervalView{
+			Interval:   iv,
+			StartLocal: iv.Start.In(kyiv).Format(timeLayout),
+			EndLocal:   iv.End.In(kyiv).Format(timeLayout),
+			Position:   positionOf(iv, now),
+			Snapshot:   ref,
+		})
+	}
+	sort.Slice(views, func(i, j int) bool {
+		if !views[i].Start.Equal(views[j].Start) {
+			return views[i].Start.Before(views[j].Start)
+		}
+		if !views[i].End.Equal(views[j].End) {
+			return views[i].End.Before(views[j].End)
+		}
+		return views[i].Certainty < views[j].Certainty
+	})
+	return views
+}
+
+func positionOf(iv model.Interval, now time.Time) Position {
+	return positionFor(iv.Start, iv.End, now)
+}
+
+func positionFor(start, end, now time.Time) Position {
+	if now.Before(start) {
+		return PositionUpcoming
+	}
+	if !now.Before(end) {
+		return PositionPast
+	}
+	return PositionCurrent
+}
+
+// midnight returns the start of the literal Kyiv date label.
+func (r *Resolver) midnight(label string) time.Time {
+	day, err := time.ParseInLocation(dateLayout, label, r.kyiv)
+	if err != nil {
+		return time.Time{}
+	}
+	return time.Date(day.Year(), day.Month(), day.Day(), 0, 0, 0, 0, r.kyiv)
+}
+
+// overlappingIntervals keeps only intervals that overlap the half-open local
+// day, so a payload anomaly cannot leak a neighbouring day into the timeline.
+func overlappingIntervals(intervals []model.Interval, dayStart, dayEnd time.Time) []model.Interval {
+	kept := make([]model.Interval, 0, len(intervals))
+	for _, iv := range intervals {
+		if iv.End.After(dayStart) && iv.Start.Before(dayEnd) {
+			kept = append(kept, iv)
+		}
+	}
+	return kept
+}
+
+// timedSegment pairs a rendered segment with its absolute boundaries so the
+// full timeline can be ordered chronologically, including previous-day
+// intervals that start before the selected local midnight.
+type timedSegment struct {
+	segment DaySegment
+	start   time.Time
+	end     time.Time
+}
+
+func newTimedSegment(kind DaySegmentKind, certainty model.Certainty, start, end, now time.Time, kyiv *time.Location) timedSegment {
+	return timedSegment{
+		segment: DaySegment{
+			Kind:       kind,
+			StartLocal: start.In(kyiv).Format(timeLayout),
+			EndLocal:   end.In(kyiv).Format(timeLayout),
+			Certainty:  certainty,
+			Position:   positionFor(start, end, now),
+		},
+		start: start,
+		end:   end,
+	}
+}
+
+// outageSegments renders outage intervals whole, without clipping their labels.
+func outageSegments(intervals []model.Interval, now time.Time, kyiv *time.Location) []timedSegment {
+	segments := make([]timedSegment, 0, len(intervals))
+	for _, iv := range intervals {
+		segments = append(segments, newTimedSegment(DaySegmentOutage, iv.Certainty, iv.Start, iv.End, now, kyiv))
+	}
+	return segments
+}
+
+// gapSegments derives green windows from the absolute-time union of the
+// known selected-day outage intervals clipped to consecutive local Kyiv
+// midnights. Adjacent or overlapping intervals merge, so they can never create
+// a zero-width gap. includeLeading controls whether the complement from
+// dayStart is emitted: when it is false and the union is non-empty, the cursor
+// starts at the first merged occupied span, so gaps still appear after every
+// known interval while the leading window stays unmarked. With an empty union
+// and includeLeading false nothing is emitted. The emitted windows are the
+// complement of the known selected-day schedule only; they are not measured
+// supply and do not establish that an unknown previous-day interval cannot
+// overlap them.
+func gapSegments(intervals []model.Interval, dayStart, dayEnd time.Time, now time.Time, kyiv *time.Location, includeLeading bool) []timedSegment {
+	type span struct{ start, end time.Time }
+	spans := make([]span, 0, len(intervals))
+	for _, iv := range intervals {
+		start := iv.Start
+		if start.Before(dayStart) {
+			start = dayStart
+		}
+		end := iv.End
+		if end.After(dayEnd) {
+			end = dayEnd
+		}
+		if end.After(start) {
+			spans = append(spans, span{start: start, end: end})
+		}
+	}
+	sort.Slice(spans, func(i, j int) bool {
+		if !spans[i].start.Equal(spans[j].start) {
+			return spans[i].start.Before(spans[j].start)
+		}
+		return spans[i].end.Before(spans[j].end)
+	})
+	merged := spans[:0]
+	for _, current := range spans {
+		if len(merged) > 0 && !current.start.After(merged[len(merged)-1].end) {
+			if current.end.After(merged[len(merged)-1].end) {
+				merged[len(merged)-1].end = current.end
+			}
+			continue
+		}
+		merged = append(merged, current)
+	}
+
+	if !includeLeading && len(merged) == 0 {
+		return nil
+	}
+	var gaps []timedSegment
+	cursor := dayStart
+	if !includeLeading {
+		cursor = merged[0].start
+	}
+	for _, occupied := range merged {
+		if occupied.start.After(cursor) {
+			gaps = append(gaps, newTimedSegment(DaySegmentPowerGap, "", cursor, occupied.start, now, kyiv))
+		}
+		if occupied.end.After(cursor) {
+			cursor = occupied.end
+		}
+	}
+	if cursor.Before(dayEnd) {
+		gaps = append(gaps, newTimedSegment(DaySegmentPowerGap, "", cursor, dayEnd, now, kyiv))
+	}
+	return gaps
+}
+
+func sortTimeline(timeline []timedSegment) {
+	sort.Slice(timeline, func(i, j int) bool {
+		if !timeline[i].start.Equal(timeline[j].start) {
+			return timeline[i].start.Before(timeline[j].start)
+		}
+		if !timeline[i].end.Equal(timeline[j].end) {
+			return timeline[i].end.Before(timeline[j].end)
+		}
+		if timeline[i].segment.Kind != timeline[j].segment.Kind {
+			return timeline[i].segment.Kind < timeline[j].segment.Kind
+		}
+		return timeline[i].segment.Certainty < timeline[j].segment.Certainty
+	})
+}
+
+func firstWhere(views []IntervalView, keep func(IntervalView) bool) *IntervalView {
+	for i := range views {
+		if keep(views[i]) {
+			found := views[i]
+			return &found
+		}
+	}
+	return nil
+}
+
+func earliestStarting(views []IntervalView, now time.Time, possible bool) *IntervalView {
+	var best *IntervalView
+	for i := range views {
+		view := views[i]
+		if !view.Start.After(now) {
+			continue
+		}
+		if view.Possible() != possible {
+			continue
+		}
+		if best == nil || view.Start.Before(best.Start) {
+			candidate := view
+			best = &candidate
+		}
+	}
+	return best
+}

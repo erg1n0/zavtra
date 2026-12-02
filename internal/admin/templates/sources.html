@@ -1,0 +1,57 @@
+{{define "content"}}
+<h1>Джерела</h1>
+<p class="muted">Перевірено {{.Sources.CheckedAt}}. Вимкнені регіони не опитуються, тому не вважаються збійними чи застарілими.</p>
+<p class="muted">Активне джерело визначається окремо для кожного регіону: спочатку береться регіональний рядок активації, а якщо його немає — загальний (legacy) рядок. Записи неактивних джерел збережено як історію.</p>
+<h2>Покриття оголошених регіонів</h2>
+<table>
+<thead><tr><th>Регіон</th><th>Увімкнено</th><th>Стан</th><th>Активне джерело</th><th>Останній успіх</th><th>Збої</th><th>Клас помилки</th><th>Версія даних</th></tr></thead>
+<tbody>
+{{range .Sources.Regions}}<tr>
+<td>{{.Name}}</td>
+<td>{{if .Enabled}}так{{else}}ні{{end}}</td>
+<td><span class="state {{.StateKey}}">{{.State}}</span></td>
+<td>{{if .ActiveSourceKnown}}{{.ActiveSource}}{{else}}не визначено{{end}}</td>
+<td>{{if .Enabled}}{{.LastSuccess}} <span class="muted">{{.Age}}</span>{{else}}—{{end}}</td>
+<td>{{if .Enabled}}{{.Failures}}{{else}}—{{end}}</td>
+<td>{{if .Enabled}}{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}{{else}}—{{end}}</td>
+<td>{{if .Enabled}}{{if .PayloadVersion}}{{.PayloadVersion}}{{else}}—{{end}}{{else}}—{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+<h2>Стан джерел</h2>
+{{if .Sources.Sources}}
+<table>
+<thead><tr><th>Джерело</th><th>Вибір</th><th>Регіон</th><th>Оператор</th><th>Роль</th><th>Причина переходу</th><th>Стан</th><th>Останній успіх</th><th>Збої</th><th>Клас помилки</th><th>Застаріле</th><th>Несумісні</th><th>Причина</th><th>Проблеми відображення</th><th>Екстрена ситуація</th><th>GAV</th><th>Вік GAV</th><th>SGAV</th><th>Вік SGAV</th></tr></thead>
+<tbody>
+{{range .Sources.Sources}}<tr>
+<td>{{.Source}}</td>
+<td><span class="state {{.SelectionKey}}">{{.SelectionLabel}}</span></td>
+<td>{{.RegionName}}</td>
+<td>{{if .OperatorName}}{{.OperatorName}}{{if .Operator}} <span class="muted">{{.Operator}}</span>{{end}}{{else}}—{{end}}</td>
+<td>{{if .Role}}{{.Role}}{{else}}—{{end}}</td>
+<td>{{if .FallbackReason}}{{.FallbackReason}}{{else}}—{{end}}</td>
+<td><span class="state {{.StateKey}}">{{.State}}</span></td>
+<td>{{if .Enabled}}{{.LastSuccess}}{{else}}—{{end}}</td>
+<td>{{.Failures}}</td>
+<td>{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}</td>
+<td>{{if .Stale}}так{{else}}ні{{end}}</td>
+<td>{{.IncompatibleCount}}</td>
+<td>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</td>
+<td>{{if .MappingGaps}}<ul class="gaps">{{range .MappingGaps}}<li>{{.}}</li>{{end}}</ul>{{else}}—{{end}}</td>
+<td>{{if .EmergencyState}}{{.EmergencyState}}{{else}}—{{end}}</td>
+<td>{{if .GAVState}}{{.GAVState}}{{else}}—{{end}}</td>
+<td>{{if .Enabled}}{{.GAVFetched}} <span class="muted">{{.GAVAge}}</span>{{else}}—{{end}}</td>
+<td>{{if .SGAVState}}{{.SGAVState}}{{else}}—{{end}}</td>
+<td>{{if .Enabled}}{{.SGAVFetched}} <span class="muted">{{.SGAVAge}}</span>{{else}}—{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{else}}<p class="muted">Записів про стан джерел немає.</p>{{end}}
+<h2>Прогалини в мапінгу черг</h2>
+{{if .Sources.Gaps}}
+<table>
+<thead><tr><th>Регіон</th><th>Оператор / ідентифікатор</th></tr></thead>
+<tbody>{{range .Sources.Gaps}}<tr><td>{{.RegionName}}</td><td>{{.Gap}}</td></tr>{{end}}</tbody>
+</table>
+{{else}}<p class="muted">Прогалин немає.</p>{{end}}
+{{end}}

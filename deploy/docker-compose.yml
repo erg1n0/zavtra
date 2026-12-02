@@ -1,0 +1,48 @@
+services:
+  bot:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: localhost/energymk:latest
+    restart: unless-stopped
+    env_file:
+      - /opt/deploy/energy-mk/.env
+    environment:
+      ENERGYMK_DB_PATH: /data/energy.db
+      ENERGYMK_HTTP_ADDR: 0.0.0.0:8080
+      ENERGYMK_ADMIN_TRANSPORT: proxy
+      ENERGYMK_TRUSTED_PROXY_CIDR: 172.29.99.2/32
+    volumes:
+      - /opt/deploy/energy-mk/data:/data:Z
+    networks:
+      - private
+    healthcheck:
+      test: ["CMD", "curl", "--fail", "--silent", "--show-error", "http://127.0.0.1:8080/healthz"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    stop_grace_period: 30s
+
+  proxy:
+    build:
+      context: ..
+      dockerfile: deploy/nginx.Dockerfile
+    image: localhost/energymk-proxy:1.27.5
+    restart: unless-stopped
+    ports:
+      # - "127.0.0.1:8443:443"
+      - "192.168.122.119:8443:443"
+    volumes:
+      - /opt/deploy/energy-mk/tls:/etc/nginx/tls:ro,Z
+    networks:
+      private:
+        ipv4_address: 172.29.99.2
+
+networks:
+  private:
+    driver: bridge
+    ipam:
+      config:
+        - subnet: 172.29.99.0/24
+          ip_range: 172.29.99.128/25

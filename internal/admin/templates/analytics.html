@@ -1,0 +1,20 @@
+{{define "content"}}
+<h1>Аналітика</h1>
+<p class="muted">Лише анонімні агрегати. Групи, менші за {{.Analytics.MinGroup}}, приховуються; персональної стрічки активності немає.</p>
+<ul class="stats">
+<li><strong>{{.Analytics.ActiveProfiles}}</strong>активні профілі{{if .Analytics.ProfilesSuppressed}} <span class="muted">(мало даних)</span>{{end}}</li>
+<li><strong>{{.Analytics.AlertsSent}}</strong>надісланих оповіщень{{if .Analytics.AlertsSuppressed}} <span class="muted">(мало даних)</span>{{end}}</li>
+<li><strong>{{.Analytics.SuccessRate}}</strong>успішність доставки{{if .Analytics.RateSuppressed}} <span class="muted">(мало даних)</span>{{end}}</li>
+<li><strong>{{.Analytics.SourceFailures}}</strong>збоїв джерел</li>
+</ul>
+<h2>Розподіл за регіонами</h2>
+<table>
+<thead><tr><th>Регіон</th><th>Профілі</th></tr></thead>
+<tbody>
+{{range .Analytics.Regions}}<tr>
+<td>{{.Region}}</td>
+<td>{{.Profiles}}{{if .Suppressed}} <span class="muted">(мало даних)</span>{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{end}}

@@ -1,0 +1,410 @@
+// Command bot runs the single-instance service: it loads configuration, opens
+// and migrates the embedded database, starts the scheduler cadences, and serves
+// liveness and readiness endpoints until it receives a shutdown signal.
+package main
+
+import (
+	"context"
+	"database/sql"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net"
+	"net/http"
+	"sync"
+	"time"
+
+	"energy-mk/internal/app"
+	"energy-mk/internal/config"
+	"energy-mk/internal/logging"
+	"energy-mk/internal/scheduler"
+)
+
+const (
+	startupTimeout  = 2 * time.Minute
+	shutdownTimeout = 15 * time.Second
+	probeTimeout    = 2 * time.Second
+)
+
+// Dependencies injects the domain services that are wired into the runtime.
+// They are narrow hooks so the scheduler and HTTP server do not import domain
+// packages; a nil hook leaves that capability inactive.
+type Dependencies struct {
+	// Pipeline is the composed serving application. When nil, Run builds it
+	// from configuration; tests inject a fake to observe the wiring.
+	Pipeline Runtime
+	// Poller runs one source polling round per five-minute cycle. When nil the
+	// runtime supplies the pipeline poller.
+	Poller scheduler.Job
+	// Evaluator runs one alert/summary evaluation per one-minute cycle. When
+	// nil the runtime supplies the pipeline evaluator.
+	Evaluator scheduler.Job
+	// Admin serves the administration console at the root path when non-nil.
+	Admin http.Handler
+	// Listen overrides the network listener, mainly for tests.
+	Listen func(network, addr string) (net.Listener, error)
+}
+
+// Runtime is the serving application wired into the scheduler and HTTP server.
+// It is the composition of the ingestion, alerting, delivery, Telegram, and
+// administration surfaces.
+type Runtime interface {
+	PollRound(ctx context.Context) error
+	Evaluate(ctx context.Context) error
+	RunTelegram(ctx context.Context) error
+	RunDelivery(ctx context.Context) error
+	RunScheduledJobs(ctx context.Context) error
+	Admin() http.Handler
+	DB() *sql.DB
+}
+
+// application adapts the composed app.App to Runtime.
+type application struct{ app *app.App }
+
+func (a application) PollRound(ctx context.Context) error { return a.app.Pipeline.PollRound(ctx) }
+func (a application) Evaluate(ctx context.Context) error  { return a.app.Pipeline.Evaluate(ctx) }
+func (a application) NextScheduledEnd() time.Time         { return a.app.Pipeline.NextScheduledEnd() }
+func (a application) RunTelegram(ctx context.Context) error {
+	return a.app.Pipeline.RunTelegram(ctx)
+}
+func (a application) RunDelivery(ctx context.Context) error {
+	return a.app.Pipeline.RunDelivery(ctx)
+}
+func (a application) RunScheduledJobs(ctx context.Context) error {
+	return a.app.Pipeline.RunScheduledJobs(ctx)
+}
+func (a application) Admin() http.Handler { return a.app.Admin }
+func (a application) DB() *sql.DB         { return a.app.DB() }
+
+// jobFunc adapts a pipeline pass to a scheduler job.
+type jobFunc func(context.Context) error
+
+func (f jobFunc) Run(ctx context.Context, _ scheduler.Cycle) error { return f(ctx) }
+
+// refreshJob runs the pipeline's fenced source-poll round. It owns the
+// scheduler lease itself, so the scheduler must not acquire source_poll too.
+type refreshJob struct{ runtime Runtime }
+
+func (j refreshJob) Run(ctx context.Context, _ scheduler.Cycle) error {
+	return j.runtime.PollRound(ctx)
+}
+
+func (j refreshJob) OwnsLease() bool { return true }
+
+type evaluationJob struct{ runtime Runtime }
+
+func (j evaluationJob) Run(ctx context.Context, _ scheduler.Cycle) error {
+	return j.runtime.Evaluate(ctx)
+}
+
+func (j evaluationJob) NextWake() time.Time {
+	if source, ok := j.runtime.(interface{ NextScheduledEnd() time.Time }); ok {
+		return source.NextScheduledEnd()
+	}
+	return time.Time{}
+}
+
+// Run starts the service and blocks until ctx is canceled or a fatal runtime
+// error occurs. Configuration and startup failures are returned, never served.
+func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps Dependencies) error {
+	cfg, err := config.LoadFrom(lookup)
+	if err != nil {
+		return err
+	}
+	log, err := logging.New(stdout, cfg.LogLevel)
+	if err != nil {
+		return err
+	}
+	health := logging.NewHealth()
+
+	runtime := deps.Pipeline
+	if runtime == nil {
+		startupCtx, cancelStartup := context.WithTimeout(ctx, startupTimeout)
+		service, openErr := app.New(startupCtx, cfg, log)
+		cancelStartup()
+		if openErr != nil {
+			return fmt.Errorf("start service: %w", openErr)
+		}
+		defer func() {
+			if err := service.Close(); err != nil {
+				log.Warn("close application failed", "error", err.Error())
+			}
+		}()
+		runtime = application{app: service}
+	}
+
+	db := runtime.DB()
+	if db == nil {
+		return fmt.Errorf("start service: runtime has no database")
+	}
+
+	readiness, err := newReadiness(ctx, db, health, stdout)
+	if err != nil {
+		return fmt.Errorf("start service: %w", err)
+	}
+
+	poller, evaluator := deps.Poller, deps.Evaluator
+	if poller == nil {
+		poller = refreshJob{runtime: runtime}
+	}
+	if evaluator == nil {
+		evaluator = evaluationJob{runtime: runtime}
+	}
+
+	sched, err := scheduler.New(scheduler.Options{
+		DB:           db,
+		Poller:       poller,
+		Evaluator:    evaluator,
+		PollInterval: cfg.PollInterval,
+		EvalInterval: cfg.EvalInterval,
+		Logger:       log,
+		Health:       health,
+	})
+	if err != nil {
+		return fmt.Errorf("start service: %w", err)
+	}
+
+	admin := deps.Admin
+	if admin == nil {
+		admin = runtime.Admin()
+	}
+
+	mux := http.NewServeMux()
+	mux.Handle("/healthz", livenessHandler())
+	mux.Handle("/readyz", readiness)
+	if admin != nil {
+		mux.Handle("/", admin)
+	}
+	handler := logging.Middleware(log, health, logging.ComponentHTTP, mux)
+
+	listen := deps.Listen
+	if listen == nil {
+		listen = net.Listen
+	}
+	listener, err := listen("tcp", cfg.HTTPAddr)
+	if err != nil {
+		return fmt.Errorf("start service: listen: %w", err)
+	}
+	server := &http.Server{
+		Handler:           handler,
+		ReadHeaderTimeout: 10 * time.Second,
+		ReadTimeout:       15 * time.Second,
+		WriteTimeout:      30 * time.Second,
+		IdleTimeout:       60 * time.Second,
+	}
+
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	schedDone := make(chan error, 1)
+	go func() { schedDone <- sched.Run(runCtx) }()
+
+	type pipelineStop struct {
+		component string
+		err       error
+	}
+	var (
+		stopMu  sync.Mutex
+		stops   []pipelineStop
+		pipeWG  sync.WaitGroup
+		stopSig = make(chan struct{}, 3)
+	)
+	startComponent := func(component string, run func(context.Context) error) {
+		pipeWG.Add(1)
+		go func() {
+			defer pipeWG.Done()
+			err := run(runCtx)
+			stopMu.Lock()
+			stops = append(stops, pipelineStop{component: component, err: err})
+			stopMu.Unlock()
+			select {
+			case stopSig <- struct{}{}:
+			default:
+			}
+		}()
+	}
+	startComponent("telegram", runtime.RunTelegram)
+	startComponent("delivery", runtime.RunDelivery)
+	startComponent("scheduled_jobs", runtime.RunScheduledJobs)
+
+	serveDone := make(chan error, 1)
+	go func() {
+		err := server.Serve(listener)
+		if err != nil && !errors.Is(err, http.ErrServerClosed) {
+			serveDone <- err
+			return
+		}
+		serveDone <- nil
+	}()
+
+	log.Info("service started",
+		"http_addr", listener.Addr().String(),
+		"db_path", cfg.DBPath,
+		"poll_interval", cfg.PollInterval.String(),
+		"eval_interval", cfg.EvalInterval.String(),
+		"admin_transport", string(cfg.AdminTransport),
+		"admin_bind", cfg.AdminBind,
+	)
+
+	var runErr error
+	select {
+	case <-ctx.Done():
+		log.Info("shutdown requested")
+	case err := <-serveDone:
+		if err != nil {
+			runErr = fmt.Errorf("serve http: %w", err)
+			log.Error("http server failed", "error", err.Error())
+		}
+	case <-stopSig:
+		stopMu.Lock()
+		last := stops[len(stops)-1]
+		stopMu.Unlock()
+		if ctx.Err() == nil {
+			if last.err != nil {
+				runErr = fmt.Errorf("%s pipeline stopped: %w", last.component, last.err)
+			} else {
+				runErr = fmt.Errorf("%s pipeline stopped unexpectedly", last.component)
+			}
+			log.Error("pipeline component stopped", "component", last.component, "error", runErr.Error())
+		}
+	}
+
+	cancelRun()
+	if err := <-schedDone; err != nil && runErr == nil {
+		runErr = fmt.Errorf("stop scheduler: %w", err)
+	}
+
+	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		log.Warn("http shutdown failed", "error", err.Error())
+		if runErr == nil {
+			runErr = fmt.Errorf("shutdown http server: %w", err)
+		}
+	}
+	cancelShutdown()
+
+	pipelinesDone := make(chan struct{})
+	go func() {
+		pipeWG.Wait()
+		close(pipelinesDone)
+	}()
+	select {
+	case <-pipelinesDone:
+	case <-time.After(shutdownTimeout):
+		log.Warn("pipeline shutdown timed out")
+	}
+
+	stopMu.Lock()
+	for _, stop := range stops {
+		if stop.err == nil {
+			continue
+		}
+		if ctx.Err() != nil && errors.Is(stop.err, context.Canceled) {
+			continue
+		}
+		if runErr == nil {
+			runErr = fmt.Errorf("%s pipeline: %w", stop.component, stop.err)
+			continue
+		}
+		log.Warn("pipeline component stopped", "component", stop.component, "error", stop.err.Error())
+	}
+	stopMu.Unlock()
+
+	if runErr == nil {
+		log.Info("service stopped")
+	}
+	return runErr
+}
+
+func livenessHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodGet && r.Method != http.MethodHead {
+			w.Header().Set("Allow", "GET, HEAD")
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+}
+
+// readiness reports whether the process can serve: the database is reachable,
+// the migration ledger is intact, and no component is degraded by a recovered
+// panic or worker failure.
+type readiness struct {
+	db         *sql.DB
+	migrations int
+	health     *logging.Health
+	log        *slog.Logger
+}
+
+func newReadiness(ctx context.Context, db *sql.DB, health *logging.Health, stdout io.Writer) (*readiness, error) {
+	log, err := logging.New(stdout, "info")
+	if err != nil {
+		return nil, err
+	}
+	if health == nil {
+		health = logging.NewHealth()
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
+	defer cancel()
+	var applied int
+	if err := db.QueryRowContext(probeCtx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
+		return nil, fmt.Errorf("read migration state: %w", err)
+	}
+	if applied == 0 {
+		return nil, fmt.Errorf("read migration state: no migrations applied")
+	}
+	return &readiness{db: db, migrations: applied, health: health, log: log}, nil
+}
+
+func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	if req.Method != http.MethodGet && req.Method != http.MethodHead {
+		w.Header().Set("Allow", "GET, HEAD")
+		http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		return
+	}
+	ctx, cancel := context.WithTimeout(req.Context(), probeTimeout)
+	defer cancel()
+
+	checks := map[string]string{"database": "ok", "migrations": "ok", "components": "ok"}
+	if err := r.db.PingContext(ctx); err != nil {
+		checks["database"] = "unavailable"
+		checks["migrations"] = "unknown"
+	} else {
+		var applied int
+		if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
+			checks["migrations"] = "unreadable"
+		} else if applied != r.migrations {
+			checks["migrations"] = "incomplete"
+		}
+	}
+	if !r.health.Healthy() {
+		checks["components"] = "degraded"
+	}
+
+	status := "ready"
+	code := http.StatusOK
+	for _, state := range checks {
+		if state != "ok" {
+			status = "not_ready"
+			code = http.StatusServiceUnavailable
+			break
+		}
+	}
+	if code != http.StatusOK {
+		r.log.Warn("readiness check failed",
+			"database", checks["database"],
+			"migrations", checks["migrations"],
+			"components", checks["components"],
+		)
+	}
+	writeJSON(w, code, map[string]any{"status": status, "checks": checks})
+}
+
+func writeJSON(w http.ResponseWriter, code int, payload any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(payload)
+}

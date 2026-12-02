@@ -1,0 +1,24 @@
+{{define "content"}}
+<h1>{{if .AnnouncementForm.IsEdit}}Редагувати оголошення{{else}}Нове оголошення{{end}}</h1>
+{{if .AnnouncementForm.Duplicate}}<p class="error" role="alert">Існує ідентичне активне оголошення «{{.AnnouncementForm.Duplicate.Body}}» ({{.AnnouncementForm.Duplicate.State}}). Позначте підтвердження, щоб створити ще одне.</p>{{end}}
+<form method="post" action="{{.AnnouncementForm.Action}}">
+<input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
+<label>Текст оголошення
+<textarea name="body" required>{{.AnnouncementForm.Body}}</textarea>
+</label>
+<label>Аудиторія
+<select name="audience">
+{{range .AnnouncementForm.Options}}<option value="{{.Value}}"{{if .Selected}} selected{{end}}>{{.Label}}</option>
+{{end}}</select>
+</label>
+<label><input type="checkbox" name="emergency" value="1"{{if .AnnouncementForm.Emergency}} checked{{end}}> Аварійне (обходить тихі години для згодих користувачів)</label>
+<label>Заплановано на (Київ)
+<input type="datetime-local" name="scheduled_at" value="{{.AnnouncementForm.ScheduledAt}}">
+</label>
+<label>Дійсне до (Київ)
+<input type="datetime-local" name="expires_at" value="{{.AnnouncementForm.ExpiresAt}}">
+</label>
+{{if .AnnouncementForm.Duplicate}}<label><input type="checkbox" name="confirm_duplicate" value="yes"> Підтверджую дубль</label>{{end}}
+<button type="submit">Зберегти</button>
+</form>
+{{end}}

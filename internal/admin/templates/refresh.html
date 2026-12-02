@@ -1,0 +1,5 @@
+{{define "content"}}
+<h1>{{.Refresh.Heading}}</h1>
+<p class="{{if eq .Refresh.StateKey "conflict"}}error{{else}}notice{{end}}" role="status">{{.Refresh.Message}}</p>
+<p><a href="/admin/">Повернутися на панель</a></p>
+{{end}}

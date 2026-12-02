@@ -1,0 +1,31 @@
+{{define "layout"}}<!DOCTYPE html>
+<html lang="uk">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>{{.Title}} — Energy MK</title>
+<link rel="stylesheet" href="/admin/static/admin.css">
+</head>
+<body>
+<header>
+<strong>Energy MK · адміністрування</strong>
+<nav>
+<a href="/admin/"{{if eq .Nav "dashboard"}} class="active"{{end}}>Панель</a>
+<a href="/admin/sources"{{if eq .Nav "sources"}} class="active"{{end}}>Джерела</a>
+<a href="/admin/announcements"{{if eq .Nav "announcements"}} class="active"{{end}}>Оголошення</a>
+<a href="/admin/support"{{if eq .Nav "support"}} class="active"{{end}}>Підтримка</a>
+<a href="/admin/deletions"{{if eq .Nav "deletions"}} class="active"{{end}}>Видалення</a>
+<a href="/admin/retention"{{if eq .Nav "retention"}} class="active"{{end}}>Збереження</a>
+<a href="/admin/analytics"{{if eq .Nav "analytics"}} class="active"{{end}}>Аналітика</a>
+<a href="/admin/audit"{{if eq .Nav "audit"}} class="active"{{end}}>Журнал</a>
+</nav>
+<span class="who">Адміністратор: {{.Username}}</span>
+</header>
+<main>
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}
+{{template "content" .}}
+</main>
+<footer><p>Розклади мають довідковий характер і не є вимірюванням фактичної наявності електроенергії.</p></footer>
+</body>
+</html>{{end}}

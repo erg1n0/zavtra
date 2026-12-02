@@ -1,0 +1,2 @@
+-- The migration runner repairs legacy provenance using the same Go subject
+-- builder as migration 008 and live alerts. No schema changes are needed.

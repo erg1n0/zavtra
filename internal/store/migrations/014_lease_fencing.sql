@@ -1,0 +1,1 @@
+ALTER TABLE scheduler_leases ADD COLUMN generation INTEGER NOT NULL DEFAULT 0;

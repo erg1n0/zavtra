@@ -1,0 +1,24 @@
+{{define "content"}}
+<h1>Журнал</h1>
+<p class="muted">Журнал лише для читання, спочатку новіші. Записи незмінні; для видалених користувачів залишається непрозоре посилання без розкриття особи.</p>
+<form method="get" action="/admin/audit">
+<label>Адміністратор <input type="text" name="actor" value="{{.Audit.Actor}}"></label>
+<label>Дія <input type="text" name="action" value="{{.Audit.Action}}"></label>
+<label>Від <input type="date" name="from" value="{{.Audit.From}}"></label>
+<label>До <input type="date" name="to" value="{{.Audit.To}}"></label>
+<button type="submit">Фільтрувати</button>
+</form>
+<table>
+<thead><tr><th>Час</th><th>Адміністратор</th><th>Дія</th><th>Результат</th><th>Суб'єкт</th></tr></thead>
+<tbody>
+{{range .Audit.Rows}}<tr>
+<td>{{.CreatedAt}}</td>
+<td>{{.Actor}}</td>
+<td>{{.Action}}</td>
+<td>{{.Outcome}}</td>
+<td>{{if .SubjectRef}}{{.SubjectRef}}{{else}}—{{end}}</td>
+</tr>{{end}}
+</tbody>
+</table>
+{{if not .Audit.Rows}}<p class="muted">Записів за цим фільтром немає.</p>{{end}}
+{{end}}
