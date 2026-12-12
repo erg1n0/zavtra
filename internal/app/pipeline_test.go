@@ -38,17 +38,18 @@ type pipelineFixture struct {
 }
 
 type fakeTransport struct {
-	t          *testing.T
-	pages      map[string][]byte
-	pageStatus int
-	mu         sync.Mutex
-	sends      []fakeSend
-	editTexts  []string
-	menus      int
-	menuStatus int
-	menuBody   []byte
-	updates    int
-	edits      int
+	t           *testing.T
+	pages       map[string][]byte
+	pageStatus  int
+	mu          sync.Mutex
+	sends       []fakeSend
+	editTexts   []string
+	answerTexts []string
+	menus       int
+	menuStatus  int
+	menuBody    []byte
+	updates     int
+	edits       int
 }
 
 type fakeSend struct {
@@ -118,8 +119,20 @@ func (f *fakeTransport) telegram(request *http.Request) (*http.Response, error) 
 		f.editTexts = append(f.editTexts, body.Text)
 		f.mu.Unlock()
 		return response(request, http.StatusOK, "application/json", []byte(`{"ok":true,"result":true}`)), nil
-	case "editMessageReplyMarkup", "answerCallbackQuery":
+	case "editMessageReplyMarkup":
 		f.mu.Lock()
+		f.edits++
+		f.mu.Unlock()
+		return response(request, http.StatusOK, "application/json", []byte(`{"ok":true,"result":true}`)), nil
+	case "answerCallbackQuery":
+		var body struct {
+			Text string `json:"text"`
+		}
+		if err := json.NewDecoder(request.Body).Decode(&body); err != nil {
+			return nil, fmt.Errorf("fake transport: decode answerCallbackQuery: %w", err)
+		}
+		f.mu.Lock()
+		f.answerTexts = append(f.answerTexts, body.Text)
 		f.edits++
 		f.mu.Unlock()
 		return response(request, http.StatusOK, "application/json", []byte(`{"ok":true,"result":true}`)), nil
@@ -189,6 +202,11 @@ func openTestDB(t *testing.T, cfg config.Config) *sql.DB {
 
 func newPipelineFixture(t *testing.T) *pipelineFixture {
 	t.Helper()
+	return newPipelineFixtureWithLogger(t, nil)
+}
+
+func newPipelineFixtureWithLogger(t *testing.T, logger *slog.Logger) *pipelineFixture {
+	t.Helper()
 	cfg := pipelineConfig(t)
 	db := openTestDB(t, cfg)
 
@@ -202,6 +220,7 @@ func newPipelineFixture(t *testing.T) *pipelineFixture {
 		DB:         db,
 		Clock:      now,
 		HTTPClient: &http.Client{Transport: fake},
+		Logger:     logger,
 	})
 	if err != nil {
 		t.Fatalf("build pipeline: %v", err)
@@ -220,12 +239,12 @@ func readFixture(t *testing.T, name string) []byte {
 }
 
 // miyinvertorFixtures serves the two observed operator pages. The DNEM page
-// shares the CEK layout and differs only by title, exactly as the observed
-// source does.
+// shares the CEK layout and differs by the operator identity in its title and
+// identity heading, exactly as the observed source does.
 func miyinvertorFixtures(t *testing.T) map[string][]byte {
 	t.Helper()
 	cek := readFixture(t, "dnipro-cek.html")
-	dnem := strings.Replace(string(cek), "Дніпропетровська область (ЦЕК)", "Дніпропетровська область", 1)
+	dnem := strings.ReplaceAll(string(cek), "Дніпропетровська область (ЦЕК)", "Дніпропетровська область (ДнЕМ)")
 	if dnem == string(cek) {
 		t.Fatal("dnipro-cek fixture does not name the ЦЕК operator page")
 	}
@@ -496,6 +515,7 @@ func (f *pipelineFixture) press(t *testing.T, userID int64, action, target strin
 // only the catalogue seeded at construction and the supported callback flow.
 func TestPipelineOnboardingGuidesNewUserFromSeededCatalog(t *testing.T) {
 	f := newPipelineFixture(t)
+	replaceDNEMMenuPublication(t, f.db, f.now.Now(), "initial", "1.1")
 	const userID = int64(9001)
 
 	start := f.dispatchText(t, userID, "/start")
@@ -794,15 +814,13 @@ func TestPipelineRunLoopsStopOnCancellation(t *testing.T) {
 }
 
 func TestPipelineRunTelegramSanitizesMenuSetupFailure(t *testing.T) {
-	f := newPipelineFixture(t)
+	var logs bytes.Buffer
+	f := newPipelineFixtureWithLogger(t, slog.New(slog.NewJSONHandler(&logs, nil)))
 	const description = "Bad Request: command menu rejected for internal-review"
 	f.fake.mu.Lock()
 	f.fake.menuStatus = http.StatusBadRequest
 	f.fake.menuBody = []byte(`{"ok":false,"error_code":400,"description":"` + description + `"}`)
 	f.fake.mu.Unlock()
-
-	var logs bytes.Buffer
-	f.pipe.logger = slog.New(slog.NewJSONHandler(&logs, nil))
 
 	err := f.pipe.RunTelegram(context.Background())
 	if err == nil {
@@ -828,14 +846,20 @@ func TestPipelineRunTelegramSanitizesMenuSetupFailure(t *testing.T) {
 		}
 	}
 	for _, want := range []string{
-		`"msg":"telegram menu setup failed"`,
-		`"stage":"set_my_commands"`,
-		`"result":"error"`,
+		`"msg":"outbound request failed"`,
+		`"method":"setMyCommands"`,
+		`"stage":"status"`,
 		`"error_class":"telegram_api"`,
-		`"api_code":400`,
+		`"status":400`,
 	} {
 		if !strings.Contains(event, want) {
 			t.Fatalf("menu setup event %q does not contain %q", event, want)
 		}
+	}
+	if got := strings.Count(event, `"msg":"outbound request failed"`); got != 1 {
+		t.Fatalf("setMyCommands attempt records = %d, want exactly 1: %q", got, event)
+	}
+	if strings.Contains(event, `"telegram menu setup failed"`) {
+		t.Fatalf("menu setup duplicated the exchange record: %q", event)
 	}
 }

@@ -10,9 +10,9 @@ import (
 )
 
 type batchRow struct {
-	dateLabel  string
-	source     string
-	state      string
+	dateLabel   string
+	source      string
+	state       string
 	closeReason string
 }
 
@@ -60,10 +60,10 @@ VALUES ('p','mk','obl','1.1',?,?,?,1,'[]',?,?,?)`,
 
 	assertBatchRows(t, f.db,
 		map[string]string{
-			"2026-11-23/ranok":    "closed/source_switch",
-			"2026-11-24/ranok":    "closed/source_switch",
-			"2026-11-25/ranok":    "closed/source_switch",
-			"2026-11-26/ranok":    "closed/sent",
+			"2026-11-23/ranok":       "closed/source_switch",
+			"2026-11-24/ranok":       "closed/source_switch",
+			"2026-11-25/ranok":       "closed/source_switch",
+			"2026-11-26/ranok":       "closed/sent",
 			"2026-11-27/miyinvertor": "open/",
 		})
 	var switched int
@@ -87,12 +87,43 @@ VALUES ('p','mk','obl','1.1',?,?,?,1,'[]',?,?,?)`,
 	}
 	assertBatchRows(t, f.db,
 		map[string]string{
-			"2026-11-23/ranok":    "closed/source_switch",
-			"2026-11-24/ranok":    "closed/source_switch",
-			"2026-11-25/ranok":    "closed/source_switch",
-			"2026-11-26/ranok":    "closed/sent",
+			"2026-11-23/ranok":       "closed/source_switch",
+			"2026-11-24/ranok":       "closed/source_switch",
+			"2026-11-25/ranok":       "closed/source_switch",
+			"2026-11-26/ranok":       "closed/sent",
 			"2026-11-27/miyinvertor": "open/",
 		})
+}
+
+func TestActivationBatchClosureFailureRollsBackActivation(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	seedBatchProfile(t, f.db, 7)
+	stamp := f.clock.Now().UTC().Format(time.RFC3339)
+	if _, err := f.db.Exec(`INSERT INTO source_activation(id,source_id,activated_at,epoch) VALUES (1,'ranok',?,1)`, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`INSERT INTO change_batches(profile_id,region,operator,queue,date_label,source,state,baseline_seq,baseline_windows,first_edit_at,deadline)
+VALUES ('p','mk','obl','1.1','2026-11-23','ranok','open',1,'[]',?,?)`, stamp, stamp); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`CREATE TRIGGER reject_activation_close BEFORE UPDATE OF state ON change_batches
+WHEN NEW.state='closed' BEGIN SELECT RAISE(ABORT,'injected failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.outbox.ActivateSource(context.Background(), "miyinvertor"); err == nil {
+		t.Fatal("closure failure must fail activation")
+	}
+	var source, state string
+	var epoch int
+	if err := f.db.QueryRow(`SELECT source_id,epoch FROM source_activation WHERE region_id=''`).Scan(&source, &epoch); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.db.QueryRow(`SELECT state FROM change_batches`).Scan(&state); err != nil {
+		t.Fatal(err)
+	}
+	if source != "ranok" || epoch != 1 || state != "open" {
+		t.Fatalf("rollback source=%s epoch=%d batch=%s", source, epoch, state)
+	}
 }
 
 func assertBatchRows(t *testing.T, db *sql.DB, want map[string]string) {

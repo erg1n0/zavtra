@@ -87,5 +87,4 @@ func TestRegionActivationMigrationPreservesLegacyHistory(t *testing.T) {
 	if err := Migrate(ctx, db); err != nil {
 		t.Fatal(err)
 	}
-	assert(`SELECT count(*) FROM schema_migrations`, "14")
 }

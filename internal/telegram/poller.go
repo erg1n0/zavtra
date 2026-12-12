@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"log/slog"
 	"time"
+
+	"energy-mk/internal/logging"
 )
 
 const (
@@ -16,9 +18,6 @@ const (
 	defaultBaseBackoff = time.Second
 	defaultMaxBackoff  = 30 * time.Second
 	pendingBatch       = 100
-	// maxLoggedUpdateIDs bounds diagnostic update ID lists to one Telegram
-	// getUpdates result, so logs stay small even if the client is misconfigured.
-	maxLoggedUpdateIDs = 100
 )
 
 // ackStage labels inbox acknowledgement failures at the poll loop boundary.
@@ -135,13 +134,18 @@ func (p *Poller) Run(ctx context.Context) error {
 			failures = 0
 			continue
 		}
-		failure := []any{"stage", errorStage(err), "result", "error"}
-		if updateID, ok := errorUpdateID(err); ok {
-			failure = append(failure, "update_id", updateID)
-		}
-		failure = append(failure, logErrorAttrs(err)...)
-		p.logger.Error("telegram poll failed", failure...)
 		failures++
+		// A Bot API exchange failure already produced its attempt record at the
+		// API boundary. The loop records only failures it owns itself: offset,
+		// commit, inbox, acknowledgement, or a non-exchange handler failure.
+		if !isExchangeFailure(err) {
+			failure := []any{"stage", errorStage(err), "result", "error"}
+			if updateID, ok := errorUpdateID(err); ok {
+				failure = append(failure, "update_id", updateID)
+			}
+			failure = append(failure, logErrorAttrs(err)...)
+			p.logger.Error("telegram poll failed", failure...)
+		}
 		if !p.wait(ctx, p.backoff(failures, err)) {
 			return nil
 		}
@@ -171,15 +175,10 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, withStage("poll", err)
 	}
-	updateIDs := loggedUpdateIDs(updates)
-	// Log the successful poll before committing so a commit failure still leaves
-	// evidence of which updates were fetched. An empty result is logged too:
-	// otherwise a stalled poll cannot be distinguished from an idle bot.
-	p.logger.Info("telegram poll result",
-		"stage", "poll",
-		"result", "ok",
-		"count", len(updates),
-		"update_ids", updateIDs)
+	if p.logger.Enabled(ctx, slog.LevelDebug) {
+		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgTelegramPollCompleted,
+			logging.Component("telegram"), logging.Stage("poll"), logging.Count(int64(len(updates))))
+	}
 	if len(updates) == 0 {
 		return 0, nil
 	}
@@ -192,28 +191,11 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 	if err := p.inbox.Commit(ctx, updates, next); err != nil {
 		return 0, withStage("commit", err)
 	}
-	p.logger.Info("telegram updates committed",
-		"stage", "commit",
-		"result", "ok",
-		"count", len(updates),
-		"update_ids", updateIDs)
+	if p.logger.Enabled(ctx, slog.LevelDebug) {
+		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgTelegramPollCompleted,
+			logging.Component("telegram"), logging.Stage("commit"), logging.Count(int64(len(updates))))
+	}
 	return len(updates), nil
-}
-
-// loggedUpdateIDs returns at most maxLoggedUpdateIDs update IDs for diagnostics.
-func loggedUpdateIDs(updates []Update) []int64 {
-	capacity := len(updates)
-	if capacity > maxLoggedUpdateIDs {
-		capacity = maxLoggedUpdateIDs
-	}
-	ids := make([]int64, 0, capacity)
-	for _, update := range updates {
-		if len(ids) == maxLoggedUpdateIDs {
-			break
-		}
-		ids = append(ids, update.UpdateID)
-	}
-	return ids
 }
 
 // ProcessPending handles every unprocessed inbox update in order. A failed
@@ -227,6 +209,14 @@ func (p *Poller) ProcessPending(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
+		current, found, err := p.inbox.PendingEntry(ctx, entry.UpdateID)
+		if err != nil {
+			return withStage("inbox", err)
+		}
+		if !found {
+			continue
+		}
+		entry = current
 		var update Update
 		if err := json.Unmarshal(entry.Payload, &update); err != nil {
 			// A corrupt payload can never succeed; acknowledge it and keep the
@@ -242,21 +232,14 @@ func (p *Poller) ProcessPending(ctx context.Context) error {
 			}
 			continue
 		}
-		p.logger.Info("telegram update draining",
-			"stage", "drain",
-			"result", "start",
-			"update_id", entry.UpdateID)
+		if p.logger.Enabled(ctx, slog.LevelDebug) {
+			p.logger.DebugContext(ctx, "telegram update draining", "stage", "drain", "result", "start")
+		}
 		if err := p.handler.Handle(ctx, update); err != nil {
 			p.attempts[entry.UpdateID]++
 			attempt := p.attempts[entry.UpdateID]
-			failure := []any{
-				"stage", "drain",
-				"result", "error",
-				"update_id", entry.UpdateID,
-				"attempt", attempt,
-			}
-			failure = append(failure, logErrorAttrs(err)...)
-			p.logger.Error("telegram update handling failed", failure...)
+			// A handler failure is a Bot API exchange failure whose attempt was
+			// already recorded. Only the terminal drop below is owned here.
 			if attempt < p.maxAttempts {
 				return withStage("drain", err)
 			}
@@ -278,10 +261,9 @@ func (p *Poller) ProcessPending(ctx context.Context) error {
 		if err := p.inbox.MarkProcessed(ctx, entry.UpdateID); err != nil {
 			return withUpdateStage(ackStage, entry.UpdateID, err)
 		}
-		p.logger.Info("telegram update processed",
-			"stage", "drain",
-			"result", "ok",
-			"update_id", entry.UpdateID)
+		if p.logger.Enabled(ctx, slog.LevelDebug) {
+			p.logger.DebugContext(ctx, "telegram update processed", "stage", "drain", "result", "ok")
+		}
 	}
 	return nil
 }

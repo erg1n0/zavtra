@@ -7,7 +7,6 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
-	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -62,7 +61,7 @@ type fakeMenuStore struct {
 	button MenuButton
 
 	resolveErr, advanceErr, expireErr, removeErr, transactErr error
-	createErr, bindErr                                        error
+	createErr, bindErr, deleteErr                             error
 	unbound                                                   bool
 
 	resolveCalls, advanceCalls, expireCalls, removeCalls, transactCalls int
@@ -191,6 +190,9 @@ func (s *fakeMenuStore) CreatePending(_ context.Context, _ *sql.Tx, userID, chat
 func (s *fakeMenuStore) DeletePending(_ context.Context, _ *sql.Tx, _ MenuEntry) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.deleteErr != nil {
+		return s.deleteErr
+	}
 	if s.createErr != nil {
 		return s.createErr
 	}
@@ -707,10 +709,11 @@ func TestMenuStaleCatalogChoiceRefreshesOptions(t *testing.T) {
 	}
 }
 
-// TestMenuFailureLoggingIsStructuredAndRedacted proves task 5.3: a terminal
-// failure logs stage, result, update_id, error_class, and bounded attempt data
-// once, and never the callback data, handle, token, message body, or name.
-func TestMenuFailureLoggingIsStructuredAndRedacted(t *testing.T) {
+// TestMenuSendFailureIsNotRepeatedLocally proves the Bot API exchange is the
+// sole owner of a failed send attempt: the handler handles the error without
+// writing a second failure record, and never leaks the callback handle, token,
+// message body, or identity.
+func TestMenuSendFailureIsNotRepeatedLocally(t *testing.T) {
 	var logs bytes.Buffer
 	handler, _, transport, _ := newFailureMenuHandler(t, new([]string), &logs)
 	transport.editErr = decodeAPIError(t, http.StatusForbidden, "Forbidden: bot was blocked")
@@ -718,21 +721,7 @@ func TestMenuFailureLoggingIsStructuredAndRedacted(t *testing.T) {
 	if err := handler.Handle(context.Background(), failureMenuUpdate(12)); err != nil {
 		t.Fatalf("handle: %v", err)
 	}
-	output := logs.String()
-	if output == "" {
-		t.Fatal("a terminal edit failure must produce a structured log entry")
-	}
-	for _, key := range []string{`"stage"`, `"result"`, `"update_id"`, `"error_class"`, `"attempt"`} {
-		if !strings.Contains(output, key) {
-			t.Fatalf("log %q is missing %s", output, key)
-		}
-	}
-	if !strings.Contains(output, `"update_id":12`) {
-		t.Fatalf("log %q does not carry the update id", output)
-	}
-	for _, secret := range []string{failureHandle, failureToken, "Оксана", "olena_k", "minutes:30"} {
-		if strings.Contains(output, secret) {
-			t.Fatalf("log %q leaks %q", output, secret)
-		}
+	if output := logs.String(); output != "" {
+		t.Fatalf("handler repeated the exchange failure: %s", output)
 	}
 }

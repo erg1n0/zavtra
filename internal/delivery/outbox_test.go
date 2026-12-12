@@ -4,12 +4,14 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"log/slog"
 	"path/filepath"
 	"strings"
 	"sync"
+	"syscall"
 	"testing"
 	"time"
 
@@ -17,6 +19,8 @@ import (
 	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
 	"energy-mk/internal/store"
+	"energy-mk/internal/telegram"
+	turso "turso.tech/database/tursogo"
 )
 
 type fakeSender struct {
@@ -32,6 +36,12 @@ type fakeSender struct {
 func (f *fakeSender) Send(ctx context.Context, request delivery.SendRequest) (delivery.SendResult, error) {
 	f.mu.Lock()
 	chat := int64(request.ChatID)
+	if f.active == nil {
+		f.active = map[int64]int{}
+	}
+	if f.maxActive == nil {
+		f.maxActive = map[int64]int{}
+	}
 	f.active[chat]++
 	if f.active[chat] > f.maxActive[chat] {
 		f.maxActive[chat] = f.active[chat]
@@ -70,10 +80,11 @@ func (f *fakeSender) sentCount() int {
 }
 
 type fakeRecipients struct {
-	mu      sync.Mutex
-	state   map[identity.UserID]delivery.Recipient
-	blocked []identity.UserID
-	onRead  func()
+	mu       sync.Mutex
+	state    map[identity.UserID]delivery.Recipient
+	blocked  []identity.UserID
+	blockErr error
+	onRead   func()
 }
 
 func newFakeRecipients(users ...identity.UserID) *fakeRecipients {
@@ -103,10 +114,17 @@ func (f *fakeRecipients) Recipient(_ context.Context, userID identity.UserID, _ 
 	return state, nil
 }
 
+func (f *fakeRecipients) RecipientTx(ctx context.Context, _ *sql.Tx, userID identity.UserID, profileID string) (delivery.Recipient, error) {
+	return f.Recipient(ctx, userID, profileID)
+}
+
 func (f *fakeRecipients) MarkBlocked(_ context.Context, userID identity.UserID) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.blocked = append(f.blocked, userID)
+	if f.blockErr != nil {
+		return f.blockErr
+	}
 	state := f.state[userID]
 	state.Blocked = true
 	f.state[userID] = state
@@ -126,6 +144,88 @@ func (f *fakeRecipients) blockedCount() int {
 	defer f.mu.Unlock()
 	return len(f.blocked)
 }
+func TestBlockedRecipientLogsEveryCommittedCascade(t *testing.T) {
+	f := newFixture(t, fixtureOptions{
+		users: []identity.UserID{7},
+		behaviour: []func() (delivery.SendResult, error){
+			func() (delivery.SendResult, error) {
+				return delivery.SendResult{}, delivery.FromStatus(403, "Forbidden: bot was blocked by the user", 0, errors.New("403"))
+			},
+		},
+	})
+	for i := range 204 {
+		f.enqueue(t, fmt.Sprintf("cascade-%03d", i), 7, nil)
+	}
+	if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	logged := captureLogs(f)
+	var unique []string
+	seen := make(map[string]bool)
+	for _, line := range strings.Split(logged, "\n") {
+		if !strings.Contains(line, "delivery terminal failure") {
+			continue
+		}
+		start := strings.Index(line, "delivery_id=")
+		if start < 0 {
+			continue
+		}
+		id := strings.Fields(line[start:])[0]
+		if seen[id] {
+			t.Fatalf("duplicate terminal record for %s", id)
+		}
+		seen[id] = true
+		unique = append(unique, id)
+	}
+	if len(unique) != 204 {
+		t.Fatalf("terminal records = %d, want 204 including the claimed delivery:\n%s", len(unique), logged)
+	}
+	for _, id := range unique {
+		var terminal string
+		if err := f.db.QueryRow(`SELECT state FROM deliveries WHERE id=?`, strings.TrimPrefix(id, "delivery_id=")).Scan(&terminal); err != nil {
+			t.Fatalf("logged delivery %s: %v", id, err)
+		}
+		if terminal != "blocked" {
+			t.Fatalf("logged delivery %s has state %s, want blocked", id, terminal)
+		}
+	}
+}
+
+type failingLogHandler struct{}
+
+func (failingLogHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (failingLogHandler) Handle(context.Context, slog.Record) error {
+	return errors.New("log sink unavailable")
+}
+func (f failingLogHandler) WithAttrs([]slog.Attr) slog.Handler { return f }
+func (f failingLogHandler) WithGroup(string) slog.Handler      { return f }
+
+func TestBlockedRecipientLoggerFailureDoesNotChangeOutcome(t *testing.T) {
+	f := newFixture(t, fixtureOptions{
+		users: []identity.UserID{7},
+		behaviour: []func() (delivery.SendResult, error){
+			func() (delivery.SendResult, error) {
+				return delivery.SendResult{}, delivery.FromStatus(403, "Forbidden: bot was blocked by the user", 0, errors.New("403"))
+			},
+		},
+		logger: slog.New(failingLogHandler{}),
+	})
+	f.enqueue(t, "logger-primary", 7, nil)
+	f.enqueue(t, "logger-cascade", 7, nil)
+	if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatalf("logger failure changed the process result: %v", err)
+	}
+	for _, key := range []string{"logger-primary", "logger-cascade"} {
+		if intent, state := deliveryState(t, f.db, key); intent != "blocked" || state != "blocked" {
+			t.Fatalf("%s states = %s/%s, want blocked/blocked", key, intent, state)
+		}
+	}
+	f.clock.Advance(time.Hour)
+	mustProcess(t, f.outbox)
+	if f.sender.sentCount() != 1 {
+		t.Fatalf("logger failure caused a retry: %d sends", f.sender.sentCount())
+	}
+}
 
 type fakeSchedule struct {
 	usable bool
@@ -137,6 +237,17 @@ func (f *fakeSchedule) ScheduleUsable(context.Context, string) (bool, error) {
 	f.calls++
 	return f.usable, f.err
 }
+
+type reasonSchedule struct {
+	validation delivery.ScheduleValidation
+	err        error
+}
+
+func (s reasonSchedule) ValidateSchedule(context.Context, *sql.Tx, string, string, time.Time) (delivery.ScheduleValidation, error) {
+	return s.validation, s.err
+}
+
+func (reasonSchedule) RefreshSchedule(context.Context, string, string) error { return nil }
 
 type unlimitedPacer struct{}
 
@@ -178,6 +289,7 @@ type fixtureOptions struct {
 	jitter    func() float64
 	schedule  *fakeSchedule
 	pacer     delivery.Pacer
+	logger    *slog.Logger
 }
 
 func newFixture(t *testing.T, opts fixtureOptions) *fixture {
@@ -192,6 +304,9 @@ func newFixture(t *testing.T, opts fixtureOptions) *fixture {
 	fakeClock := clock.NewFakeClock(start)
 	var logs bytes.Buffer
 	logger := slog.New(slog.NewTextHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug}))
+	if opts.logger != nil {
+		logger = opts.logger
+	}
 	cfg := opts.config
 	if cfg.Location == nil {
 		cfg.Location = kyivLocation(t)
@@ -255,6 +370,262 @@ func (f *fixture) enqueue(t *testing.T, key string, user identity.UserID, mutate
 	return result
 }
 
+// TestFractionalNotBeforeDelivery exercises both historical app-written
+// RFC3339Nano timestamps and the outbox's own enqueue path.
+func TestFractionalNotBeforeDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		offset    time.Duration
+		persisted bool
+	}{
+		{"due restoration", 433 * time.Millisecond, true},
+		{"future restoration", 700 * time.Millisecond, true},
+		{"whole second legacy", 0, true},
+		{"fractional enqueue", 700 * time.Millisecond, false},
+		{"nanosecond boundary", 500*time.Millisecond + time.Nanosecond, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+			base := f.clock.Now()
+			due := base.Add(tc.offset)
+			f.enqueue(t, "precision", 7, func(req *delivery.EnqueueRequest) {
+				req.Kind = "restoration"
+				if !tc.persisted {
+					req.NotBefore = due
+				}
+			})
+			if tc.persisted {
+				_, err := f.db.Exec(`UPDATE intents SET not_before=? WHERE dedup_key='precision'`, due.UTC().Format(time.RFC3339Nano))
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			f.clock.Advance(500 * time.Millisecond)
+			mustProcess(t, f.outbox)
+			if tc.offset > 500*time.Millisecond {
+				intent, state := deliveryState(t, f.db, "precision")
+				if intent != "pending" || state != "pending" || f.sender.sentCount() != 0 || attemptCount(t, f.db, "precision") != 0 {
+					t.Fatalf("future intent=%s delivery=%s sends=%d attempts=%d", intent, state, f.sender.sentCount(), attemptCount(t, f.db, "precision"))
+				}
+				f.clock.Advance(tc.offset - 500*time.Millisecond)
+				mustProcess(t, f.outbox)
+			}
+			intent, state := deliveryState(t, f.db, "precision")
+			if intent != "sent" || state != "sent" || f.sender.sentCount() != 1 || attemptCount(t, f.db, "precision") != 1 {
+				t.Fatalf("due intent=%s delivery=%s sends=%d attempts=%d", intent, state, f.sender.sentCount(), attemptCount(t, f.db, "precision"))
+			}
+			mustProcess(t, f.outbox)
+			if f.sender.sentCount() != 1 {
+				t.Fatalf("sent %d times, want once", f.sender.sentCount())
+			}
+		})
+	}
+}
+
+func TestTransportAttemptDiagnostics(t *testing.T) {
+	tests := []struct {
+		name                                             string
+		err                                              error
+		state, reason, stage, class, transmission, retry string
+	}{
+		{"retry", delivery.Unreachable(errors.New("private")), "pending", "", "transport", "network_unavailable", "pre_transmission_failure", "retry_scheduled"},
+		{"ambiguous", delivery.Ambiguous(errors.New("private")), "uncertain", "send_outcome_uncertain", "transport", "unknown", "acceptance_unknown", "no_retry_possible_acceptance"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{1}, behaviour: []func() (delivery.SendResult, error){func() (delivery.SendResult, error) { return delivery.SendResult{}, tt.err }}})
+			f.enqueue(t, "diagnostic", 1, nil)
+			if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var state, stage, class, transmission, retry string
+			var reason sql.NullString
+			var httpStatus, apiStatus sql.NullInt64
+			err := f.db.QueryRow(`SELECT d.state,d.terminal_reason_code,a.transport_stage,a.transport_class,a.transmission_knowledge,a.retry_disposition,a.http_status,a.api_status FROM deliveries d JOIN delivery_attempts a ON a.delivery_id=d.id`).Scan(&state, &reason, &stage, &class, &transmission, &retry, &httpStatus, &apiStatus)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if state != tt.state || reason.String != tt.reason || stage != tt.stage || class != tt.class || transmission != tt.transmission || retry != tt.retry || httpStatus.Valid || apiStatus.Valid {
+				t.Fatalf("got %q %q %q %q %q %q status %v/%v", state, reason.String, stage, class, transmission, retry, httpStatus, apiStatus)
+			}
+			if tt.state == "uncertain" {
+				f.clock.Advance(24 * time.Hour)
+				if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				if f.sender.sentCount() != 1 {
+					t.Fatalf("uncertain send repeated")
+				}
+			}
+		})
+	}
+}
+
+func TestTransportObservedResponseStatus(t *testing.T) {
+	apiErr := &telegram.APIError{HTTPStatus: 429, Code: 429, CodeFromAPI: true}
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{1}, behaviour: []func() (delivery.SendResult, error){
+		func() (delivery.SendResult, error) {
+			return delivery.SendResult{}, delivery.FromStatus(apiErr.Code, "", time.Second, apiErr)
+		},
+	}})
+	f.enqueue(t, "response", 1, nil)
+	if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var httpStatus, apiStatus sql.NullInt64
+	if err := f.db.QueryRow(`SELECT http_status,api_status FROM delivery_attempts`).Scan(&httpStatus, &apiStatus); err != nil {
+		t.Fatal(err)
+	}
+	if !httpStatus.Valid || httpStatus.Int64 != 429 || !apiStatus.Valid || apiStatus.Int64 != 429 {
+		t.Fatalf("observed statuses = %v/%v", httpStatus, apiStatus)
+	}
+}
+
+// TestAttemptFactsUseOnlyObservedTransportEvidence pins the attempt diagnostic
+// contract: a received Bot API response is the only evidence for
+// response_received, a locally decided rejection never claims one, and a
+// timeout or reset leaves acceptance unknown rather than inventing a response.
+func TestAttemptFactsUseOnlyObservedTransportEvidence(t *testing.T) {
+	observedReject := &telegram.APIError{HTTPStatus: 400, Code: 400, CodeFromAPI: true}
+	observedGateway := &telegram.APIError{HTTPStatus: 502}
+	observedLimit := &telegram.APIError{HTTPStatus: 429, Code: 429, CodeFromAPI: true, RetryAfter: time.Second}
+
+	tests := []struct {
+		name                              string
+		err                               error
+		state, reason                     string
+		stage, class, transmission, retry string
+		httpStatus, apiStatus             int
+	}{
+		{
+			name:  "local permanent rejection is pre-transmission",
+			err:   delivery.Permanent(errors.New("locally rejected")),
+			state: "failed", reason: "delivery_rejected",
+			stage: "transport", class: "none", transmission: "pre_transmission_failure", retry: "no_retry_known_failure",
+		},
+		{
+			name:  "local message-too-long rejection is pre-transmission",
+			err:   delivery.Permanent(fmt.Errorf("oversized: %w", telegram.ErrMessageTooLong)),
+			state: "failed", reason: "delivery_rejected",
+			stage: "transport", class: "none", transmission: "pre_transmission_failure", retry: "no_retry_known_failure",
+		},
+		{
+			name:  "observed API rejection reports response and codes",
+			err:   delivery.FromStatus(observedReject.Code, "", 0, observedReject),
+			state: "failed", reason: "delivery_rejected",
+			stage: "response", class: "api_rejection", transmission: "response_received", retry: "no_retry_known_failure",
+			httpStatus: 400, apiStatus: 400,
+		},
+		{
+			name:  "observed HTTP status without an API code reports http_response",
+			err:   delivery.FromStatus(observedGateway.HTTPStatus, "", 0, observedGateway),
+			state: "uncertain", reason: "send_outcome_uncertain",
+			stage: "response", class: "http_response", transmission: "response_received", retry: "no_retry_possible_acceptance",
+			httpStatus: 502,
+		},
+		{
+			name:  "timeout leaves acceptance unknown",
+			err:   fmt.Errorf("send: %w", context.DeadlineExceeded),
+			state: "uncertain", reason: "send_outcome_uncertain",
+			stage: "transport", class: "timeout", transmission: "acceptance_unknown", retry: "no_retry_possible_acceptance",
+		},
+		{
+			name:  "reset leaves acceptance unknown",
+			err:   fmt.Errorf("send: %w", syscall.ECONNRESET),
+			state: "uncertain", reason: "send_outcome_uncertain",
+			stage: "transport", class: "connection_reset", transmission: "acceptance_unknown", retry: "no_retry_possible_acceptance",
+		},
+		{
+			name:  "observed rate limit records a scheduled retry",
+			err:   delivery.FromStatus(observedLimit.Code, "", time.Second, observedLimit),
+			state: "pending",
+			stage: "response", class: "api_rejection", transmission: "response_received", retry: "retry_scheduled",
+			httpStatus: 429, apiStatus: 429,
+		},
+	}
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{1}, behaviour: []func() (delivery.SendResult, error){
+				func() (delivery.SendResult, error) { return delivery.SendResult{}, test.err },
+			}})
+			f.enqueue(t, "attempt-facts", 1, nil)
+			if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			var state string
+			var reason sql.NullString
+			var stage, class, transmission, retry string
+			var httpStatus, apiStatus sql.NullInt64
+			if err := f.db.QueryRow(`
+SELECT d.state, d.terminal_reason_code, a.transport_stage, a.transport_class, a.transmission_knowledge, a.retry_disposition, a.http_status, a.api_status
+FROM intents i JOIN deliveries d ON d.intent_id=i.id JOIN delivery_attempts a ON a.delivery_id=d.id
+WHERE i.dedup_key='attempt-facts'`).Scan(&state, &reason, &stage, &class, &transmission, &retry, &httpStatus, &apiStatus); err != nil {
+				t.Fatal(err)
+			}
+			if state != test.state || reason.String != test.reason || stage != test.stage || class != test.class ||
+				transmission != test.transmission || retry != test.retry {
+				t.Fatalf("facts = %q %q %q %q %q %q, want %q %q %q %q %q %q",
+					state, reason.String, stage, class, transmission, retry,
+					test.state, test.reason, test.stage, test.class, test.transmission, test.retry)
+			}
+			if got := int(httpStatus.Int64); got != test.httpStatus || httpStatus.Valid != (test.httpStatus != 0) {
+				t.Fatalf("http status = %v (%v), want %d", httpStatus.Int64, httpStatus.Valid, test.httpStatus)
+			}
+			if got := int(apiStatus.Int64); got != test.apiStatus || apiStatus.Valid != (test.apiStatus != 0) {
+				t.Fatalf("api status = %v (%v), want %d", apiStatus.Int64, apiStatus.Valid, test.apiStatus)
+			}
+		})
+	}
+}
+
+// TestRetryableAttemptStaysNonterminalUntilAccepted proves the retry path keeps
+// the first attempt's observed facts, assigns no terminal reason while the
+// delivery is pending, and records a second accepted attempt only after the
+// retry succeeds.
+func TestRetryableAttemptStaysNonterminalUntilAccepted(t *testing.T) {
+	limit := &telegram.APIError{HTTPStatus: 429, Code: 429, CodeFromAPI: true, RetryAfter: time.Second}
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{1}, behaviour: []func() (delivery.SendResult, error){
+		func() (delivery.SendResult, error) {
+			return delivery.SendResult{}, delivery.FromStatus(429, "", time.Second, limit)
+		},
+	}})
+	f.enqueue(t, "retry-facts", 1, nil)
+	if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var state string
+	var reason sql.NullString
+	var outcome, retry string
+	if err := f.db.QueryRow(`
+SELECT d.state, d.terminal_reason_code, a.outcome, a.retry_disposition
+FROM intents i JOIN deliveries d ON d.intent_id=i.id JOIN delivery_attempts a ON a.delivery_id=d.id
+WHERE i.dedup_key='retry-facts' AND a.attempt=1`).Scan(&state, &reason, &outcome, &retry); err != nil {
+		t.Fatal(err)
+	}
+	if state != "pending" || reason.Valid || outcome != "undelivered" || retry != "retry_scheduled" {
+		t.Fatalf("retry attempt = %q reason=%v outcome=%q retry=%q, want pending with no terminal reason", state, reason, outcome, retry)
+	}
+
+	f.clock.Advance(3 * time.Second)
+	if _, err := f.outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	var secondRetry, secondOutcome string
+	if err := f.db.QueryRow(`
+SELECT a.outcome, a.retry_disposition FROM intents i JOIN deliveries d ON d.intent_id=i.id
+JOIN delivery_attempts a ON a.delivery_id=d.id WHERE i.dedup_key='retry-facts' AND a.attempt=2`).
+		Scan(&secondOutcome, &secondRetry); err != nil {
+		t.Fatal(err)
+	}
+	if secondOutcome != "accepted" || secondRetry != "not_applicable" {
+		t.Fatalf("accepted attempt = %q/%q", secondOutcome, secondRetry)
+	}
+	if f.sender.sentCount() != 2 {
+		t.Fatalf("sender calls = %d, want the original and one retry", f.sender.sentCount())
+	}
+}
+
 func mustProcess(t *testing.T, outbox *delivery.Outbox) delivery.Batch {
 	t.Helper()
 	batch, err := outbox.ProcessOnce(context.Background())
@@ -286,6 +657,16 @@ SELECT COUNT(*) FROM delivery_attempts a JOIN deliveries d ON d.id=a.delivery_id
 	return count
 }
 
+func deliveryIDForKey(t *testing.T, db *sql.DB, key string) string {
+	t.Helper()
+	var id string
+	if err := db.QueryRow(`SELECT d.id FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key=?`, key).
+		Scan(&id); err != nil {
+		t.Fatalf("read delivery id for %s: %v", key, err)
+	}
+	return id
+}
+
 func TestRestartBeforeSendDeliversPersistedIntent(t *testing.T) {
 	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
 	f.enqueue(t, "restart-1", 7, nil)
@@ -300,6 +681,9 @@ func TestRestartBeforeSendDeliversPersistedIntent(t *testing.T) {
 	}
 	if intent, delivery := deliveryState(t, f.db, "restart-1"); intent != "sent" || delivery != "sent" {
 		t.Fatalf("states = %s/%s, want sent/sent", intent, delivery)
+	}
+	if logged := f.logs.String(); logged != "" {
+		t.Fatalf("a successful send wrote a delivery record:\n%s", logged)
 	}
 }
 
@@ -347,8 +731,8 @@ func TestDuplicateKeySuppressed(t *testing.T) {
 	if err := f.db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action='delivery_duplicate' AND outcome='suppressed'`).Scan(&suppressions); err != nil {
 		t.Fatalf("count suppressions: %v", err)
 	}
-	if suppressions != 1 {
-		t.Fatalf("recorded suppressions = %d, want 1", suppressions)
+	if suppressions != 0 {
+		t.Fatalf("recorded suppressions = %d, want 0", suppressions)
 	}
 	mustProcess(t, f.outbox)
 	if f.sender.sentCount() != 1 {
@@ -543,6 +927,13 @@ func TestExhaustedRetryBudgetFailsWithoutSend(t *testing.T) {
 	}
 	if intent, deliveryState := deliveryState(t, f.db, "budget-spent"); intent != "failed" || deliveryState != "failed" {
 		t.Fatalf("states = %s/%s, want failed/failed", intent, deliveryState)
+	}
+	var terminalReason sql.NullString
+	if err := f.db.QueryRow(`SELECT d.terminal_reason_code FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='budget-spent'`).Scan(&terminalReason); err != nil {
+		t.Fatal(err)
+	}
+	if !terminalReason.Valid || terminalReason.String != "retry_exhausted" {
+		t.Fatalf("terminal reason = %v, want retry_exhausted", terminalReason)
 	}
 	if got := attemptCount(t, f.db, "budget-spent"); got != 3 {
 		t.Fatalf("recorded attempts = %d, want the spent ledger preserved at 3", got)
@@ -809,9 +1200,67 @@ func TestBlockedRecipientMarksBlockedAndStopsFurtherSends(t *testing.T) {
 		if intent, delivery := deliveryState(t, f.db, key); intent != "blocked" || delivery != "blocked" {
 			t.Fatalf("%s states = %s/%s, want blocked/blocked", key, intent, delivery)
 		}
+		var reason sql.NullString
+		if err := f.db.QueryRow(`SELECT d.terminal_reason_code FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key=?`, key).Scan(&reason); err != nil {
+			t.Fatal(err)
+		}
+		if !reason.Valid || reason.String != "recipient_blocked" {
+			t.Fatalf("%s terminal reason = %v, want recipient_blocked", key, reason)
+		}
 	}
 	if f.sender.sentCount() != 1 {
 		t.Fatalf("sender calls = %d, want 1", f.sender.sentCount())
+	}
+	logged := captureLogs(f)
+	if got := strings.Count(logged, "delivery terminal failure"); got != 2 {
+		t.Fatalf("terminal entries = %d, want one per blocked delivery:\n%s", got, logged)
+	}
+	if got := strings.Count(logged, "cleanup failed"); got != 0 {
+		t.Fatalf("cleanup entries = %d, want none after a successful cleanup:\n%s", got, logged)
+	}
+}
+
+// TestBlockedRecipientCleanupFailureKeepsCommittedOutcome pins the independence
+// of the committed blocked outcome from the recipient-store cleanup: the
+// terminal blocked record is written from the committed transition even when
+// MarkBlocked fails, and the cleanup failure gets its own record without
+// changing the returned error.
+func TestBlockedRecipientCleanupFailureKeepsCommittedOutcome(t *testing.T) {
+	errMarkBlocked := errors.New("recipient store unavailable")
+	f := newFixture(t, fixtureOptions{
+		users: []identity.UserID{7},
+		behaviour: []func() (delivery.SendResult, error){
+			func() (delivery.SendResult, error) {
+				return delivery.SendResult{}, delivery.FromStatus(403, "Forbidden: bot was blocked by the user", 0, errors.New("403"))
+			},
+		},
+	})
+	f.recipients.blockErr = errMarkBlocked
+	f.enqueue(t, "blocked-cleanup", 7, nil)
+
+	if _, err := f.outbox.ProcessOnce(context.Background()); !errors.Is(err, errMarkBlocked) {
+		t.Fatalf("process error = %v, want the MarkBlocked failure", err)
+	}
+	if intent, delivery := deliveryState(t, f.db, "blocked-cleanup"); intent != "blocked" || delivery != "blocked" {
+		t.Fatalf("states = %s/%s, want the committed blocked outcome", intent, delivery)
+	}
+
+	logged := captureLogs(f)
+	if got := strings.Count(logged, "delivery terminal failure"); got != 1 {
+		t.Fatalf("terminal entries = %d, want 1:\n%s", got, logged)
+	}
+	if got := strings.Count(logged, "cleanup failed"); got != 1 {
+		t.Fatalf("cleanup entries = %d, want 1:\n%s", got, logged)
+	}
+	for _, required := range []string{"delivery_state=blocked", "reason=recipient_blocked"} {
+		if !strings.Contains(logged, required) {
+			t.Fatalf("terminal record missing %q:\n%s", required, logged)
+		}
+	}
+	for _, required := range []string{"reason=cleanup_failed", "error_class=internal", "stage=persist"} {
+		if !strings.Contains(logged, required) {
+			t.Fatalf("cleanup record missing %q:\n%s", required, logged)
+		}
 	}
 }
 
@@ -909,6 +1358,292 @@ func TestRecoveryTerminalUpdatesAreAtomic(t *testing.T) {
 	}
 }
 
+type failingPacer struct{ err error }
+
+func (p failingPacer) Wait(context.Context, identity.ChatID) error { return p.err }
+
+func TestPacingFailurePreservesPrimaryAndCleanupError(t *testing.T) {
+	primary := errors.New("pacing interrupted")
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}, pacer: failingPacer{err: primary}})
+	f.enqueue(t, "pacing-failure", 7, nil)
+	if _, err := f.db.Exec(`CREATE TRIGGER fail_release BEFORE UPDATE OF state ON deliveries WHEN NEW.state='cancelled' BEGIN SELECT RAISE(ABORT, 'cleanup injected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	_, err := f.outbox.ProcessOnce(context.Background())
+	if !errors.Is(err, primary) || !strings.Contains(fmt.Sprint(err), "cleanup injected") {
+		t.Fatalf("expected primary and cleanup errors, got %v", err)
+	}
+	if f.sender.sentCount() != 0 {
+		t.Fatal("transport called after pacing failure")
+	}
+}
+
+func TestSendStartAndSettlementStorageFailures(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		trigger    string
+		wantSends  int
+		settlement bool
+		sendErr    error
+	}{
+		{"send_start", `CREATE TRIGGER inject_failure BEFORE UPDATE OF send_started_at ON intents WHEN NEW.send_started_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'injected'); END`, 0, false, nil},
+		{"accepted_attempt", `CREATE TRIGGER inject_failure BEFORE UPDATE OF outcome ON delivery_attempts WHEN NEW.outcome='accepted' BEGIN SELECT RAISE(ABORT, 'injected'); END`, 1, true, nil},
+		{"accepted_terminal", `CREATE TRIGGER inject_failure BEFORE UPDATE OF state ON intents WHEN NEW.state='sent' BEGIN SELECT RAISE(ABORT, 'injected'); END`, 1, true, nil},
+		{"unknown_timeout", `CREATE TRIGGER inject_failure BEFORE UPDATE OF outcome ON delivery_attempts WHEN NEW.outcome='uncertain' BEGIN SELECT RAISE(ABORT, 'injected'); END`, 1, true, context.DeadlineExceeded},
+		{"cancelled_transport", `CREATE TRIGGER inject_failure BEFORE UPDATE OF outcome ON delivery_attempts WHEN NEW.outcome='uncertain' BEGIN SELECT RAISE(ABORT, 'injected'); END`, 1, true, context.Canceled},
+		{"rejected_response", `CREATE TRIGGER inject_failure BEFORE UPDATE OF outcome ON delivery_attempts WHEN NEW.outcome='rejected' BEGIN SELECT RAISE(ABORT, 'injected'); END`, 1, true, delivery.Permanent(errors.New("rejected"))},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+			if tc.sendErr != nil {
+				f.sender.behaviour = []func() (delivery.SendResult, error){func() (delivery.SendResult, error) { return delivery.SendResult{}, tc.sendErr }}
+			}
+			f.enqueue(t, "fault", 7, nil)
+			if _, err := f.db.Exec(tc.trigger); err != nil {
+				t.Fatal(err)
+			}
+			_, err := f.outbox.ProcessOnce(context.Background())
+			if err == nil {
+				t.Fatal("expected storage failure")
+			}
+			var storage interface{ DiagnosticStorageFailure() }
+			var settlement interface{ SettlementFailure() }
+			if tc.settlement {
+				if !errors.As(err, &settlement) {
+					t.Fatalf("expected typed settlement error, got %v", err)
+				}
+			} else if !errors.As(err, &storage) {
+				t.Fatalf("expected typed storage error, got %v", err)
+			}
+			if got := f.sender.sentCount(); got != tc.wantSends {
+				t.Fatalf("sends=%d, want %d", got, tc.wantSends)
+			}
+			if tc.settlement {
+				if intent, state := deliveryState(t, f.db, "fault"); intent != "sending" || state != "in_flight" {
+					t.Fatalf("states=%s/%s", intent, state)
+				}
+				if _, err := f.db.Exec(`DROP TRIGGER inject_failure`); err != nil {
+					t.Fatal(err)
+				}
+				restarted := f.restart(t)
+				if _, err := restarted.Recover(context.Background()); err != nil {
+					t.Fatal(err)
+				}
+				mustProcess(t, restarted)
+				if intent, state := deliveryState(t, f.db, "fault"); intent != "uncertain" || state != "uncertain" {
+					t.Fatalf("recovered states=%s/%s", intent, state)
+				}
+				if got := f.sender.sentCount(); got != 1 {
+					t.Fatalf("resent: %d sends", got)
+				}
+			}
+		})
+	}
+}
+
+type failingLogWriter struct{}
+
+func (failingLogWriter) Write([]byte) (int, error) {
+	return 0, errors.New("injected log failure")
+}
+
+func TestTerminalLogFailureDoesNotChangeOutcomeOrRepeatSend(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(failingLogWriter{}, nil))
+	f := newFixture(t, fixtureOptions{
+		users:  []identity.UserID{7},
+		logger: logger,
+		behaviour: []func() (delivery.SendResult, error){func() (delivery.SendResult, error) {
+			return delivery.SendResult{}, delivery.Permanent(errors.New("rejected"))
+		}},
+	})
+	f.enqueue(t, "log-failure", 7, nil)
+	mustProcess(t, f.outbox)
+	restarted := f.restart(t)
+	if _, err := restarted.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mustProcess(t, restarted)
+	if intent, state := deliveryState(t, f.db, "log-failure"); intent != "failed" || state != "failed" {
+		t.Fatalf("states=%s/%s, want failed/failed", intent, state)
+	}
+	if got := f.sender.sentCount(); got != 1 {
+		t.Fatalf("transport calls=%d, want 1", got)
+	}
+}
+
+func TestCancellationDuringTransportDoesNotRepeatAfterShutdown(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.sender.onSend = cancel
+	f.sender.behaviour = []func() (delivery.SendResult, error){func() (delivery.SendResult, error) {
+		return delivery.SendResult{}, context.Canceled
+	}}
+	f.enqueue(t, "cancel-during-send", 7, nil)
+	_, err := f.outbox.ProcessOnce(ctx)
+	var settlement *delivery.SettlementError
+	if !errors.As(err, &settlement) {
+		t.Fatalf("expected settlement failure on cancelled context, got %v", err)
+	}
+	if intent, state := deliveryState(t, f.db, "cancel-during-send"); intent != "sending" || state != "in_flight" {
+		t.Fatalf("states=%s/%s, want sending/in_flight", intent, state)
+	}
+	restarted := f.restart(t)
+	if _, err := restarted.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mustProcess(t, restarted)
+	if intent, state := deliveryState(t, f.db, "cancel-during-send"); intent != "uncertain" || state != "uncertain" {
+		t.Fatalf("states=%s/%s, want uncertain/uncertain", intent, state)
+	}
+	if got := f.sender.sentCount(); got != 1 {
+		t.Fatalf("transport calls=%d, want 1", got)
+	}
+}
+
+var errSafetyCommit = errors.New("injected applied commit failure")
+var errSafetyRollback = errors.New("injected rollback failure")
+
+type safetyConnector struct {
+	base     driver.Connector
+	match    string
+	rollback bool
+}
+
+func (c safetyConnector) Driver() driver.Driver { return c.base.Driver() }
+func (c safetyConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.base.Connect(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return &safetyConn{Conn: conn, match: c.match, rollback: c.rollback}, nil
+}
+
+type safetyConn struct {
+	driver.Conn
+	match    string
+	rollback bool
+	matched  bool
+}
+
+func (c *safetyConn) Prepare(query string) (driver.Stmt, error) {
+	if strings.Contains(query, c.match) {
+		c.matched = true
+	}
+	return c.Conn.Prepare(query)
+}
+
+func (c *safetyConn) Begin() (driver.Tx, error) {
+	tx, err := c.Conn.Begin()
+	if err != nil {
+		return nil, err
+	}
+	c.matched = false
+	return &safetyTx{Tx: tx, conn: c}, nil
+}
+
+type safetyTx struct {
+	driver.Tx
+	conn *safetyConn
+}
+
+func (t *safetyTx) Commit() error {
+	if err := t.Tx.Commit(); err != nil {
+		return err
+	}
+	if t.conn.matched && !t.conn.rollback {
+		return errSafetyCommit
+	}
+	return nil
+}
+
+func (t *safetyTx) Rollback() error {
+	err := t.Tx.Rollback()
+	if t.conn.matched && t.conn.rollback {
+		return errors.Join(err, errSafetyRollback)
+	}
+	return err
+}
+
+func safetyFaultOutbox(t *testing.T, f *fixture, match string, rollback bool) *delivery.Outbox {
+	t.Helper()
+	var path string
+	if err := f.db.QueryRow(`SELECT file FROM pragma_database_list WHERE name='main'`).Scan(&path); err != nil {
+		t.Fatal(err)
+	}
+	base, err := turso.NewConnector(path + "?_busy_timeout=5000")
+	if err != nil {
+		t.Fatal(err)
+	}
+	db := sql.OpenDB(safetyConnector{base: base, match: match, rollback: rollback})
+	t.Cleanup(func() { _ = db.Close() })
+	outbox, err := delivery.NewOutbox(db, delivery.Options{Clock: f.clock, Sender: f.sender, Recipients: f.recipients, Pacer: unlimitedPacer{}, Config: delivery.Config{Location: kyivLocation(t)}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return outbox
+}
+
+func TestSendStartAppliedCommitErrorNeverCallsTransport(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "send-start-applied", 7, nil)
+	outbox := safetyFaultOutbox(t, f, "UPDATE intents SET state='sending', send_started_at=", false)
+	_, err := outbox.ProcessOnce(context.Background())
+	var storage *delivery.DiagnosticStorageError
+	if !errors.As(err, &storage) || !errors.Is(err, errSafetyCommit) {
+		t.Fatalf("expected diagnostic commit error, got %v", err)
+	}
+	if f.sender.sentCount() != 0 {
+		t.Fatal("transport called after indeterminate send-start commit")
+	}
+	restarted := f.restart(t)
+	if _, err := restarted.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mustProcess(t, restarted)
+	if f.sender.sentCount() != 0 {
+		t.Fatal("transport called after recovery of indeterminate send-start")
+	}
+}
+
+func TestAcceptedSettlementAppliedCommitErrorDoesNotRepeat(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "accepted-applied", 7, nil)
+	outbox := safetyFaultOutbox(t, f, "UPDATE deliveries SET state=?,diagnostic_version=1,terminal_at=?", false)
+	_, err := outbox.ProcessOnce(context.Background())
+	var settlement *delivery.SettlementError
+	if !errors.As(err, &settlement) || !errors.Is(err, errSafetyCommit) {
+		t.Fatalf("expected settlement commit error, got %v", err)
+	}
+	restarted := f.restart(t)
+	if _, err := restarted.Recover(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	mustProcess(t, restarted)
+	if intent, state := deliveryState(t, f.db, "accepted-applied"); intent != "sent" || state != "sent" {
+		t.Fatalf("states=%s/%s, want sent/sent", intent, state)
+	}
+	if got := f.sender.sentCount(); got != 1 {
+		t.Fatalf("transport calls=%d, want 1", got)
+	}
+}
+
+func TestSendStartWriteAndRollbackErrorsAreBothPreserved(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "send-start-rollback", 7, nil)
+	if _, err := f.db.Exec(`CREATE TRIGGER fail_start BEFORE UPDATE OF send_started_at ON intents WHEN NEW.send_started_at IS NOT NULL BEGIN SELECT RAISE(ABORT, 'primary start failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	outbox := safetyFaultOutbox(t, f, "UPDATE intents SET state='sending', send_started_at=", true)
+	_, err := outbox.ProcessOnce(context.Background())
+	var storage *delivery.DiagnosticStorageError
+	if !errors.As(err, &storage) || !errors.Is(err, errSafetyRollback) || !strings.Contains(fmt.Sprint(err), "primary start failure") {
+		t.Fatalf("expected primary and rollback errors, got %v", err)
+	}
+	if f.sender.sentCount() != 0 {
+		t.Fatal("transport called after failed send-start")
+	}
+}
+
 func TestCancelUpdatesAreAtomic(t *testing.T) {
 	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
 	f.enqueue(t, "cancel-atomic", 7, nil)
@@ -936,6 +1671,245 @@ func TestCancelUpdatesAreAtomic(t *testing.T) {
 	}
 	if intent, delivery := deliveryState(t, f.db, "cancel-atomic"); intent != "cancelled" || delivery != "cancelled" {
 		t.Fatalf("states after retried cancel = %s/%s, want cancelled/cancelled", intent, delivery)
+	}
+}
+
+func TestPreflightBatchReasonMapping(t *testing.T) {
+	for _, tc := range []struct{ input, want string }{
+		{"missing_authoritative_snapshot", "missing_fetch"},
+		{"stale_schedule", "stale_schedule"},
+		{"unusable_schedule", "source_unusable"},
+		{"urgent_only", "urgent_only"},
+		{"emergency", "emergency_active"},
+		{"digest_no_net_changes", "digest_no_net_changes"},
+		{"batch_not_reserved", "batch_reserved"},
+		{"settings_off", "batch_settings_off"},
+		{"batch_closed", "batch_closed"},
+		{"no_network", "batch_no_network"},
+		{"noop", "digest_no_net_changes"},
+		{"unknown_applicability", "applicability_unknown"},
+		{"stale_fetch", "stale_schedule"},
+		{"not_due", "boundary_timing_invalid"},
+		{"cancelled", "shutdown"},
+		{"scope_changed", "scope_changed"},
+	} {
+		t.Run(tc.input, func(t *testing.T) {
+			f := newBatchFixture(t, &fakeBatchHook{prepared: delivery.BatchPrepare{Suppress: true, Reason: tc.input}})
+			outbox := f.outbox(t)
+			enqueueBatch(t, outbox)
+			mustProcess(t, outbox)
+			var reason, started sql.NullString
+			if err := f.db.QueryRow(`SELECT d.terminal_reason_code,i.send_started_at FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='batch:1'`).Scan(&reason, &started); err != nil {
+				t.Fatal(err)
+			}
+			if !reason.Valid || reason.String != tc.want || started.Valid || f.sender.sentCount() != 0 {
+				t.Fatalf("reason=%v started=%v sends=%d, want %q without send-start or transport", reason, started, f.sender.sentCount(), tc.want)
+			}
+		})
+	}
+}
+
+func TestMissingBatchHookHasTerminalReason(t *testing.T) {
+	f := newBatchFixture(t, nil)
+	outbox := f.outbox(t)
+	enqueueBatch(t, outbox)
+	mustProcess(t, outbox)
+	var reason string
+	var started sql.NullString
+	if err := f.db.QueryRow(`SELECT d.terminal_reason_code,i.send_started_at FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='batch:1'`).Scan(&reason, &started); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "batch_hook_missing" || started.Valid || f.sender.sentCount() != 0 {
+		t.Fatalf("reason=%q started=%v sends=%d, want batch_hook_missing and no send", reason, started, f.sender.sentCount())
+	}
+}
+
+func TestSendStartRevalidatesRecipientAfterPacing(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "send-start-recipient", 7, nil)
+	reads := 0
+	f.recipients.onRead = func() {
+		reads++
+		if reads == 2 {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.DeletionRequested = true })
+		}
+	}
+	mustProcess(t, f.outbox)
+	var reason string
+	if err := f.db.QueryRow(`SELECT d.terminal_reason_code FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key=?`, "send-start-recipient").Scan(&reason); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "deletion_requested" || f.sender.sentCount() != 0 {
+		t.Fatalf("reason=%q sends=%d, want deletion_requested and no send", reason, f.sender.sentCount())
+	}
+}
+
+func TestTransportObservesCommittedSendStart(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "committed-send-start", 7, nil)
+	f.sender.onSend = func() {
+		var state string
+		var started sql.NullString
+		if err := f.db.QueryRow(`SELECT state, send_started_at FROM intents WHERE dedup_key=?`, "committed-send-start").Scan(&state, &started); err != nil {
+			t.Errorf("read send-start from independent connection: %v", err)
+			return
+		}
+		if state != "sending" || !started.Valid {
+			t.Errorf("transport observed state=%q started=%v", state, started)
+		}
+	}
+	mustProcess(t, f.outbox)
+	if f.sender.sentCount() != 1 {
+		t.Fatalf("sends=%d, want 1", f.sender.sentCount())
+	}
+}
+
+func TestPreflightTerminalReasons(t *testing.T) {
+	tests := []struct {
+		name   string
+		reason string
+		setup  func(*testing.T, *fixture)
+	}{
+		{"blocked recipient", "recipient_blocked", func(_ *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.Blocked = true })
+		}},
+		{"disabled", "manual_pause", func(_ *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.NotificationsEnabled = false })
+		}},
+		{"deletion", "deletion_requested", func(_ *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.DeletionRequested = true })
+		}},
+		{"missing recipient", "recipient_missing", func(_ *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.Found = false })
+		}},
+		{"quiet hours", "quiet_hours", func(_ *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) {
+				r.QuietHours = &delivery.QuietWindow{StartMinute: 11 * 60, EndMinute: 13 * 60}
+			})
+		}},
+		{"pause with defer", "manual_pause", func(t *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) { r.NotificationsEnabled = false })
+			if _, err := f.db.Exec(`UPDATE intents SET payload=json_set(payload,'$.quiet','defer') WHERE dedup_key='reason'`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"expiry before quiet end", "expired_before_window_end", func(t *testing.T, f *fixture) {
+			f.recipients.set(7, func(r *delivery.Recipient) {
+				r.QuietHours = &delivery.QuietWindow{StartMinute: 11 * 60, EndMinute: 17 * 60}
+			})
+			if _, err := f.db.Exec(`UPDATE intents SET payload=json_set(payload,'$.quiet','defer') WHERE dedup_key='reason'`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"expired", "expired", func(_ *testing.T, f *fixture) { f.clock.Advance(5 * time.Hour) }},
+		{"stale schedule", "stale_schedule", func(t *testing.T, f *fixture) {
+			if _, err := f.db.Exec(`UPDATE intents SET payload=json_set(payload,'$.requires_fresh_schedule',json('true')) WHERE dedup_key='reason'`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{"malformed", "malformed_payload", func(t *testing.T, f *fixture) {
+			if _, err := f.db.Exec(`UPDATE intents SET payload='{' WHERE dedup_key='reason'`); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			opts := fixtureOptions{users: []identity.UserID{7}}
+			if tt.name == "stale schedule" {
+				opts.schedule = &fakeSchedule{usable: false}
+			}
+			f := newFixture(t, opts)
+			f.enqueue(t, "reason", 7, nil)
+			tt.setup(t, f)
+			mustProcess(t, f.outbox)
+			var reason sql.NullString
+			var started sql.NullString
+			if err := f.db.QueryRow(`SELECT d.terminal_reason_code,i.send_started_at FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='reason'`).Scan(&reason, &started); err != nil {
+				t.Fatal(err)
+			}
+			if !reason.Valid || reason.String != tt.reason {
+				t.Fatalf("reason = %v, want %s", reason, tt.reason)
+			}
+			if started.Valid || f.sender.sentCount() != 0 {
+				t.Fatal("preflight failure reached send-start or transport")
+			}
+		})
+	}
+}
+
+func TestStrictSchedulePreflightReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		validation delivery.ScheduleValidation
+		err        error
+		want       string
+	}{
+		{"unusable", delivery.ScheduleValidation{}, nil, "source_unusable"},
+		{"incompatible", delivery.ScheduleValidation{Reason: delivery.ScheduleFailureIncompatible}, nil, "incompatible_source"},
+		{"applicability", delivery.ScheduleValidation{Reason: delivery.ScheduleFailureUnknownApplicability}, nil, "applicability_unknown"},
+		{"scope", delivery.ScheduleValidation{Usable: true}, nil, "scope_mismatch"},
+		{"missing fetch", delivery.ScheduleValidation{Usable: true, RegionID: "r", OperatorID: "o", QueueKey: "q"}, nil, "missing_fetch"},
+		{"future fetch", delivery.ScheduleValidation{Usable: true, RegionID: "r", OperatorID: "o", QueueKey: "q", FetchedAt: time.Date(2099, 1, 1, 0, 0, 0, 0, time.UTC)}, nil, "future_fetch"},
+		{"stale fetch", delivery.ScheduleValidation{Usable: true, RegionID: "r", OperatorID: "o", QueueKey: "q", FetchedAt: time.Date(2000, 1, 1, 0, 0, 0, 0, time.UTC)}, nil, "stale_schedule"},
+		{"validation error", delivery.ScheduleValidation{}, errors.New("validation failed"), "validation_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+			outbox, err := delivery.NewOutbox(f.db, delivery.Options{
+				Clock: f.clock, Sender: f.sender, Recipients: f.recipients,
+				StrictSchedule: reasonSchedule{validation: tc.validation, err: tc.err},
+				Config: delivery.Config{Location: kyivLocation(t)}, Pacer: unlimitedPacer{},
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			f.outbox = outbox
+			f.enqueue(t, "strict-reason", 7, func(req *delivery.EnqueueRequest) { req.RequiresFreshSchedule = true })
+			mustProcess(t, outbox)
+			var reason string
+			var started sql.NullString
+			if err := f.db.QueryRow(`SELECT d.terminal_reason_code,i.send_started_at FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='strict-reason'`).Scan(&reason, &started); err != nil {
+				t.Fatal(err)
+			}
+			if reason != tc.want || started.Valid || f.sender.sentCount() != 0 {
+				t.Fatalf("reason=%q started=%v sends=%d, want %q without send-start", reason, started, f.sender.sentCount(), tc.want)
+			}
+		})
+	}
+}
+
+func TestSendStartRevalidationReasons(t *testing.T) {
+	for _, tc := range []struct {
+		name, reason, update string
+	}{
+		{"scope changed", "scope_changed", `UPDATE intents SET kind='other' WHERE dedup_key='revalidate'`},
+		{"not due", "boundary_timing_invalid", `UPDATE intents SET not_before='2099-01-01T00:00:00Z' WHERE dedup_key='revalidate'`},
+		{"malformed live payload", "source_unusable", `UPDATE intents SET payload='{' WHERE dedup_key='revalidate'`},
+		{"expired", "expired", `UPDATE intents SET expires_at='2000-01-01T00:00:00Z' WHERE dedup_key='revalidate'`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+			f.enqueue(t, "revalidate", 7, nil)
+			reads := 0
+			f.recipients.onRead = func() {
+				reads++
+				if reads == 2 {
+					if _, err := f.db.Exec(tc.update); err != nil {
+						t.Fatalf("change intent before send-start: %v", err)
+					}
+				}
+			}
+			mustProcess(t, f.outbox)
+			var reason string
+			var started sql.NullString
+			if err := f.db.QueryRow(`SELECT d.terminal_reason_code,i.send_started_at FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='revalidate'`).Scan(&reason, &started); err != nil {
+				t.Fatal(err)
+			}
+			if reason != tc.reason || started.Valid || f.sender.sentCount() != 0 {
+				t.Fatalf("reason=%q started=%v sends=%d, want %q and no send-start or transport", reason, started, f.sender.sentCount(), tc.reason)
+			}
+		})
 	}
 }
 
@@ -1085,7 +2059,7 @@ func TestTerminalFailureLoggedOnceWithoutBodyOrToken(t *testing.T) {
 			t.Fatalf("log contains forbidden value %q:\n%s", forbidden, logged)
 		}
 	}
-	for _, required := range []string{"intent_key=log-1", "attempt=1", "error_class=ambiguous"} {
+	for _, required := range []string{"delivery_id=", "attempt=1", "error_class=ambiguous", "delivery_state=uncertain"} {
 		if !strings.Contains(logged, required) {
 			t.Fatalf("log missing %q:\n%s", required, logged)
 		}
@@ -1154,6 +2128,30 @@ func TestCancelPreventsPendingDelivery(t *testing.T) {
 	}
 	if intent, delivery := deliveryState(t, f.db, "cancel-1"); intent != "cancelled" || delivery != "cancelled" {
 		t.Fatalf("states = %s/%s, want cancelled/cancelled", intent, delivery)
+	}
+	var version, descriptionVersion int
+	var reason string
+	if err := f.db.QueryRow(`SELECT d.diagnostic_version,d.terminal_reason_code,d.terminal_description_version
+FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE i.dedup_key='cancel-1'`).Scan(&version, &reason, &descriptionVersion); err != nil {
+		t.Fatalf("read cancellation facts: %v", err)
+	}
+	if version != 1 || reason != "cancelled_at_dispatch" || descriptionVersion != 1 {
+		t.Fatalf("cancellation facts = %d/%s/%d", version, reason, descriptionVersion)
+	}
+}
+
+func TestCancelPreservesPendingDeliveryWithSendStart(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	f.enqueue(t, "cancel-started", 7, nil)
+	if _, err := f.db.Exec(`UPDATE intents SET send_started_at=? WHERE dedup_key='cancel-started'`, time.Now().UTC().Format(time.RFC3339)); err != nil {
+		t.Fatal(err)
+	}
+	cancelled, err := f.outbox.Cancel(context.Background(), "cancel-started")
+	if err != nil || cancelled {
+		t.Fatalf("cancel = %v, %v; want protected send-start", cancelled, err)
+	}
+	if intent, delivery := deliveryState(t, f.db, "cancel-started"); intent != "pending" || delivery != "pending" {
+		t.Fatalf("states = %s/%s, want unchanged", intent, delivery)
 	}
 }
 

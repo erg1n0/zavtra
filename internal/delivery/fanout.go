@@ -103,10 +103,9 @@ func (f *Fanout) Dispatch(ctx context.Context, request FanoutRequest) (FanoutRep
 	}
 
 	type prepared struct {
-		user     identity.UserID
-		chat     identity.ChatID
-		skip     bool
-		ledgerID string
+		user   identity.UserID
+		chat   identity.ChatID
+		reason store.ReasonCode
 	}
 	for start := 0; start < len(request.Recipients); start += chunkSize {
 		end := start + chunkSize
@@ -124,24 +123,31 @@ func (f *Fanout) Dispatch(ctx context.Context, request FanoutRequest) (FanoutRep
 				return report, fmt.Errorf("read fan-out recipient %d: %w", user, err)
 			}
 			entry := prepared{user: user, chat: state.ChatID}
-			if !state.Found || state.Blocked || state.DeletionRequested || !state.ChatID.Valid() {
-				entry.skip = true
+			switch {
+			case state.DeletionRequested:
+				entry.reason = "deletion_requested"
+			case state.Blocked:
+				entry.reason = "recipient_blocked"
+			case !state.Found || !state.ChatID.Valid():
+				entry.reason = "announcement_recipient_ineligible"
 			}
 			preparedChunk = append(preparedChunk, entry)
 		}
 
 		now := f.now()
+		if !request.ExpiresAt.After(now) {
+			for i := range preparedChunk {
+				if preparedChunk[i].reason == "" {
+					preparedChunk[i].reason = "expired"
+				}
+			}
+		}
+		var chunkReport FanoutReport
+		var committed []store.TerminalChange
 		err := store.WithTx(ctx, f.db, func(tx *sql.Tx) error {
 			for index := range preparedChunk {
 				entry := &preparedChunk[index]
-				ledgerID, err := newID()
-				if err != nil {
-					return err
-				}
 				initial := "pending"
-				if entry.skip {
-					initial = "skipped"
-				}
 				inserted, err := tx.ExecContext(ctx, `
 INSERT INTO announcement_recipients(announcement_id,user_id,intent_id,state,updated_at)
 VALUES (?,?,?,?,?)
@@ -155,12 +161,7 @@ ON CONFLICT(announcement_id,user_id) DO NOTHING`,
 					return fmt.Errorf("count announcement recipients: %w", err)
 				}
 				if affected == 0 {
-					report.Existing++
-					continue
-				}
-				entry.ledgerID = ledgerID
-				if entry.skip {
-					report.Skipped++
+					chunkReport.Existing++
 					continue
 				}
 
@@ -178,20 +179,21 @@ ON CONFLICT(announcement_id,user_id) DO NOTHING`,
 				if err != nil {
 					return err
 				}
-				insertedIntent, err := tx.ExecContext(ctx, `
-INSERT INTO intents(id,dedup_key,user_id,profile_id,kind,payload,payload_hash,state,not_before,expires_at,created_at,updated_at)
-VALUES (?,?,?,NULL,?,?,?,'pending',?,?,?,?)
-ON CONFLICT(dedup_key) DO NOTHING`,
-					intentID, key, int64(entry.user), request.Kind, payload, request.PayloadHash,
-					formatTime(request.NotBefore), formatTime(request.ExpiresAt), formatTime(now), formatTime(now))
+				deliveryID, err := newID()
 				if err != nil {
-					return fmt.Errorf("insert fan-out intent: %w", store.Translate(err))
+					return err
 				}
-				affectedIntent, err := insertedIntent.RowsAffected()
+				duplicate, err := store.InsertPlannedIntentTx(ctx, tx, key, store.FrozenIntent{
+					IntentID: intentID, DeliveryID: deliveryID, UserID: int64(entry.user), ChatID: int64(entry.chat),
+					Kind: request.Kind, Payload: payload, PayloadHash: request.PayloadHash,
+					NotBefore: formatTime(request.NotBefore), ExpiresAt: formatTime(request.ExpiresAt), CreatedAt: formatTime(now),
+				}, store.PlannedFacts{
+					PlannedAt: now, Trigger: store.TriggerAnnouncementDispatch, Basis: store.BasisDispatchNow, TriggerAt: now,
+				})
 				if err != nil {
-					return fmt.Errorf("count fan-out intents: %w", err)
+					return fmt.Errorf("insert fan-out intent: %w", err)
 				}
-				if affectedIntent == 0 {
+				if duplicate {
 					if err := tx.QueryRowContext(ctx, `SELECT id FROM intents WHERE dedup_key=?`, key).Scan(&intentID); err != nil {
 						return fmt.Errorf("read existing fan-out intent: %w", store.Translate(err))
 					}
@@ -199,30 +201,39 @@ ON CONFLICT(dedup_key) DO NOTHING`,
 						intentID, request.AnnouncementID, int64(entry.user)); err != nil {
 						return fmt.Errorf("link existing fan-out intent: %w", store.Translate(err))
 					}
-					report.Existing++
+					chunkReport.Existing++
 					continue
-				}
-				deliveryID, err := newID()
-				if err != nil {
-					return err
-				}
-				if _, err := tx.ExecContext(ctx, `
-INSERT INTO deliveries(id,intent_id,user_id,chat_id,state,created_at,updated_at)
-VALUES (?,?,?,?,'pending',?,?)`,
-					deliveryID, intentID, int64(entry.user), int64(entry.chat), formatTime(now), formatTime(now)); err != nil {
-					return fmt.Errorf("insert fan-out delivery: %w", store.Translate(err))
 				}
 				if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET intent_id=? WHERE announcement_id=? AND user_id=?`,
 					intentID, request.AnnouncementID, int64(entry.user)); err != nil {
 					return fmt.Errorf("link fan-out intent: %w", store.Translate(err))
 				}
-				report.Created++
+				if entry.reason != "" {
+					changed, err := store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{{
+						DeliveryID: deliveryID, FromState: "pending", State: "skipped",
+						Reason: entry.reason, Retry: "not_retryable_before_send", At: now,
+					}}, nil)
+					if err != nil {
+						return fmt.Errorf("settle ineligible fan-out recipient: %w", err)
+					}
+					if len(changed) != 1 {
+						return fmt.Errorf("settle ineligible fan-out recipient: delivery not pending")
+					}
+					chunkReport.Skipped++
+					committed = append(committed, changed...)
+					continue
+				}
+				chunkReport.Created++
 			}
 			return nil
 		})
 		if err != nil {
 			return report, err
 		}
+		emitCommittedDecisions(ctx, f.log, f.db, committed, decisionRecord{kind: request.Kind})
+		report.Created += chunkReport.Created
+		report.Skipped += chunkReport.Skipped
+		report.Existing += chunkReport.Existing
 	}
 	return report, nil
 }
@@ -285,19 +296,19 @@ SELECT state, COUNT(*) FROM announcement_recipients WHERE announcement_id=? GROU
 // left to finish; delivered and uncertain recipients keep their records.
 func (f *Fanout) Cancel(ctx context.Context, announcementID string) (int, error) {
 	rows, err := f.db.QueryContext(ctx, `
-SELECT intent_id FROM announcement_recipients
-WHERE announcement_id=? AND state='pending' AND intent_id IS NOT NULL`, announcementID)
+SELECT d.id FROM announcement_recipients a JOIN deliveries d ON d.intent_id=a.intent_id
+WHERE a.announcement_id=? AND a.state='pending' AND d.state='pending'`, announcementID)
 	if err != nil {
 		return 0, fmt.Errorf("find pending fan-out intents: %w", store.Translate(err))
 	}
-	var intentIDs []string
+	var deliveryIDs []string
 	for rows.Next() {
-		var intentID string
-		if err := rows.Scan(&intentID); err != nil {
+		var deliveryID string
+		if err := rows.Scan(&deliveryID); err != nil {
 			rows.Close()
-			return 0, fmt.Errorf("scan pending fan-out intent: %w", err)
+			return 0, fmt.Errorf("scan pending fan-out delivery: %w", err)
 		}
-		intentIDs = append(intentIDs, intentID)
+		deliveryIDs = append(deliveryIDs, deliveryID)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
@@ -305,25 +316,23 @@ WHERE announcement_id=? AND state='pending' AND intent_id IS NOT NULL`, announce
 	}
 	rows.Close()
 
-	now := formatTime(f.now())
+	now := f.now()
 	cancelled := 0
-	for _, intentID := range intentIDs {
-		err := store.WithTx(ctx, f.db, func(tx *sql.Tx) error {
-			if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='cancelled', updated_at=? WHERE id=? AND state='pending'`, now, intentID); err != nil {
-				return fmt.Errorf("cancel fan-out intent: %w", store.Translate(err))
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='cancelled', claimed_by=NULL, claimed_until=NULL, updated_at=? WHERE intent_id=? AND state='pending'`, now, intentID); err != nil {
-				return fmt.Errorf("cancel fan-out delivery: %w", store.Translate(err))
-			}
-			return nil
-		})
-		if err != nil {
-			return cancelled, err
+	for start := 0; start < len(deliveryIDs); start += 100 {
+		end := min(start+100, len(deliveryIDs))
+		transitions := make([]store.TerminalTransition, 0, end-start)
+		for _, id := range deliveryIDs[start:end] {
+			transitions = append(transitions, store.TerminalTransition{
+				DeliveryID: id, FromState: "pending", State: "cancelled",
+				Reason: "announcement_cancelled", Retry: "not_retryable_before_send", At: now,
+			})
 		}
-		cancelled++
-	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE announcement_recipients SET state='cancelled', updated_at=? WHERE announcement_id=? AND state='pending'`, now, announcementID); err != nil {
-		return cancelled, fmt.Errorf("cancel fan-out ledger: %w", store.Translate(err))
+		changed, err := store.SettleNotifications(ctx, f.db, transitions, nil)
+		if err != nil {
+			return cancelled, fmt.Errorf("cancel fan-out deliveries: %w", err)
+		}
+		cancelled += len(changed)
+		emitCommittedDecisions(ctx, f.log, f.db, changed, decisionRecord{kind: "announcement"})
 	}
 	return cancelled, nil
 }

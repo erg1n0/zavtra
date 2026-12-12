@@ -552,7 +552,9 @@ func TestMenuAcknowledgementDoesNotHoldDatabaseConnection(t *testing.T) {
 	// transaction must complete now: before the fix the acknowledgement ran
 	// inside the write transaction and held the pool's single connection.
 	otherDone := make(chan error, 1)
-	go func() { otherDone <- handler.Open(ctx, identity.UserID(otherUserID), identity.ChatID(otherUserID), MenuOpenConfig) }()
+	go func() {
+		otherDone <- handler.Open(ctx, identity.UserID(otherUserID), identity.ChatID(otherUserID), MenuOpenConfig)
+	}()
 	if err := guardWait(t, otherDone, "independent member's menu transaction"); err != nil {
 		t.Fatalf("independent member's menu transaction: %v", err)
 	}

@@ -1,0 +1,67 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+)
+
+// ErrReadOnlyUnavailable means the engine could not establish verified query_only.
+var ErrReadOnlyUnavailable = errors.New("verified read-only database unavailable")
+
+// ReadOnlyDB pins every preview statement to Conn. Callers must use only SELECT
+// statements and Check immediately before and after the read phase. Never return
+// Conn to the pool independently; Close owns both connection and database.
+type ReadOnlyDB struct {
+	Conn *sql.Conn
+	db   *sql.DB
+}
+
+// readOnlyOpener builds the database handle for an open. Production always
+// selects the turso driver; focused tests inject an alternative engine to
+// prove an unhonoured read-only setting fails closed and to audit the exact
+// statements issued on the dedicated connection.
+type readOnlyOpener func(dsn string) (*sql.DB, error)
+
+func OpenReadOnly(ctx context.Context, path string) (*ReadOnlyDB, error) {
+	return openReadOnly(ctx, path, func(dsn string) (*sql.DB, error) { return sql.Open("turso", dsn) })
+}
+
+func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (*ReadOnlyDB, error) {
+	if path == "" {
+		return nil, errors.New("open read-only database: empty path")
+	}
+	db, err := open(path + "?_busy_timeout=5000")
+	if err != nil {
+		return nil, fmt.Errorf("open read-only database: %w", err)
+	}
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return nil, errors.Join(ErrReadOnlyUnavailable, fmt.Errorf("open read-only connection: %w", err), db.Close())
+	}
+	ro := &ReadOnlyDB{Conn: conn, db: db}
+	if _, err := conn.ExecContext(ctx, "PRAGMA query_only=1"); err != nil {
+		return nil, errors.Join(ErrReadOnlyUnavailable, fmt.Errorf("enable read-only database: %w", err), ro.Close())
+	}
+	if err := ro.Check(ctx); err != nil {
+		return nil, errors.Join(ErrReadOnlyUnavailable, err, ro.Close())
+	}
+	return ro, nil
+}
+
+// Check verifies the actual dedicated connection remains read-only.
+func (r *ReadOnlyDB) Check(ctx context.Context) error {
+	var enabled int
+	if err := r.Conn.QueryRowContext(ctx, "SELECT query_only FROM pragma_query_only").Scan(&enabled); err != nil {
+		return fmt.Errorf("verify read-only database: %w", err)
+	}
+	if enabled != 1 {
+		return errors.New("database did not honor query_only")
+	}
+	return nil
+}
+
+func (r *ReadOnlyDB) Close() error {
+	return errors.Join(r.Conn.Close(), r.db.Close())
+}

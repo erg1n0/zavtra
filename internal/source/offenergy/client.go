@@ -5,13 +5,16 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
 	"sync"
 	"time"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/source"
 )
@@ -71,6 +74,14 @@ func WithNow(now func() time.Time) Option {
 	}
 }
 
+// WithLogger injects the operational logger. A nil logger is safe: records are
+// discarded and request behavior is unchanged.
+func WithLogger(log *slog.Logger) Option {
+	return func(c *Client) {
+		c.logger = log
+	}
+}
+
 // Client is the narrow, operator-isolated reader of the five observed public
 // endpoints. It implements source.OperatorSource and issues bounded, idempotent
 // GETs: one retry for a transport error or 5xx, never for a 4xx, parse
@@ -83,6 +94,7 @@ type Client struct {
 	retryDelay   time.Duration
 	maxBodyBytes int64
 	now          func() time.Time
+	logger       *slog.Logger
 }
 
 // NewClient returns a client for the supplied base URL, for example
@@ -270,7 +282,7 @@ func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
 			envelope.SGAV = bodies[index]
 		}
 	}
-	body, err := json.Marshal(envelope)
+	body, err := envelope.marshalLossless()
 	if err != nil {
 		return nil, time.Time{}, fmt.Errorf("%w: encode endpoint envelope: %v", apperr.ErrPayloadIncompatible, err)
 	}
@@ -303,32 +315,97 @@ func (c *Client) get(ctx context.Context, path string) (json.RawMessage, error) 
 // response arrives, or a 5xx status, is retryable; a 4xx, an oversized body, a
 // read failure, or cancellation is final.
 func (c *Client) attempt(ctx context.Context, path string) (json.RawMessage, bool, error) {
+	observation := source.NewAttemptObservation()
 	requestCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, c.baseURL+path, nil)
+	request, err := http.NewRequestWithContext(
+		httptrace.WithClientTrace(requestCtx, observation.Trace()),
+		http.MethodGet, c.baseURL+path, nil,
+	)
 	if err != nil {
-		return nil, false, fmt.Errorf("%w: build request for %s: %v", apperr.ErrSourceUnavailable, path, err)
+		buildErr := fmt.Errorf("%w: build request for %s: %v", apperr.ErrSourceUnavailable, path, err)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "build", 0, buildErr, c.attemptFields()...)
+		return nil, false, buildErr
 	}
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "application/json")
+	var endpointID string
+	switch path {
+	case PathGPVQueues:
+		endpointID = "gpv"
+	case PathTimeSeries:
+		endpointID = "time_series"
+	case PathActiveDays:
+		endpointID = "active"
+	case PathGAVQueues:
+		endpointID = "gav"
+	case PathSGAVQueues:
+		endpointID = "sgav"
+	}
+	recorder, attemptID := source.BeginHistoryAttempt(ctx, string(SourceID), string(Region), endpointID)
+	facts := source.AttemptFacts{}
+	if recorder != nil {
+		defer func() {
+			facts.Elapsed = observation.Elapsed()
+			facts.Reused = observation.Reused()
+			_ = recorder.Finish(ctx, attemptID, facts)
+		}()
+	}
 
 	response, err := c.httpClient.Do(request)
 	if err != nil {
-		return nil, ctx.Err() == nil, fmt.Errorf("%w: %s: %w", apperr.ErrSourceUnavailable, path, err)
+		facts.Class = "transport"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
+		retry := ctx.Err() == nil
+		transportErr := fmt.Errorf("%w: %s: %w", apperr.ErrSourceUnavailable, path, err)
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "transport", 0, err, c.attemptFields()...)
+		}
+		return nil, retry, transportErr
 	}
 	defer func() { _ = response.Body.Close() }()
+	facts.Status = response.StatusCode
 	body, readErr := io.ReadAll(io.LimitReader(response.Body, c.maxBodyBytes+1))
+	facts.Bytes = int64(len(body))
 	if readErr != nil {
-		return nil, false, fmt.Errorf("%w: read %s: %w", apperr.ErrSourceUnavailable, path, readErr)
+		facts.Class = "read"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
+		readFailure := fmt.Errorf("%w: read %s: %w", apperr.ErrSourceUnavailable, path, readErr)
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "read", response.StatusCode, readErr, c.attemptFields()...)
+		}
+		return nil, false, readFailure
 	}
 	if int64(len(body)) > c.maxBodyBytes {
-		return nil, false, fmt.Errorf("%w: %s exceeds %d bytes", apperr.ErrPayloadIncompatible, path, c.maxBodyBytes)
+		facts.Class = "body"
+		oversized := fmt.Errorf("%w: %s exceeds %d bytes", apperr.ErrPayloadIncompatible, path, c.maxBodyBytes)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "body", response.StatusCode, oversized, c.attemptFields()...)
+		return nil, false, oversized
 	}
 	if response.StatusCode != http.StatusOK {
+		facts.Class = "status"
 		statusErr := fmt.Errorf("%w: %s returned status %d", apperr.ErrSourceUnavailable, path, response.StatusCode)
-		return nil, response.StatusCode >= 500, statusErr
+		retry := response.StatusCode >= 500
+		source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields()...)
+		return nil, retry, statusErr
 	}
+	facts.Succeeded = true
+	source.CaptureHistoryBody(ctx, recorder, attemptID, body, response.Request != nil && response.Request != request)
 	return json.RawMessage(body), false, nil
+}
+
+// attemptFields returns the bounded source identity of one attempt. Values are
+// rebuilt per call, so concurrent attempts never share attribute state.
+func (c *Client) attemptFields() []logging.Field {
+	return []logging.Field{
+		logging.Source(string(SourceID)),
+		logging.Region(string(Region)),
+		logging.Operator(string(Operator)),
+	}
 }
 
 func sleep(ctx context.Context, delay time.Duration) bool {

@@ -50,7 +50,6 @@ func (s *Service) SetQuietHours(ctx context.Context, userID identity.UserID, win
 	})
 }
 
-
 // SetSilence toggles one profile's indefinite silence. It writes only that
 // profile's notifications_enabled, clears any legacy resume instant, and never
 // writes member-level pause policy or touches quiet hours. Enabling silence

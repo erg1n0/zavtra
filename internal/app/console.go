@@ -75,6 +75,7 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 		Clock:             now,
 		SessionKey:        []byte(d.Config.SessionKey),
 		TOTPEncryptionKey: []byte(d.Config.TOTPEncryptionKey),
+		Logger:            logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build auth service: %w", err)
@@ -88,7 +89,7 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 		return nil, fmt.Errorf("app: build console transport: %w", err)
 	}
 
-	api, err := telegram.NewAPI("", d.Config.TelegramBotToken, httpClient)
+	api, err := telegram.NewAPI("", d.Config.TelegramBotToken, httpClient, telegram.WithLogger(logger))
 	if err != nil {
 		return nil, fmt.Errorf("app: build telegram api: %w", err)
 	}
@@ -117,6 +118,10 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 	privacyService, err := privacy.New(d.DB, privacy.Options{
 		Clock:        now,
 		Confirmation: &confirmationSender{api: api},
+		Logger:       logger,
+		EmitDecision: func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string) {
+			emitDeliveryDecisions(ctx, logger, db, changes, kind)
+		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build privacy service: %w", err)

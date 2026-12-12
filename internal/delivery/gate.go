@@ -2,6 +2,7 @@ package delivery
 
 import (
 	"context"
+	"database/sql"
 	"time"
 
 	"energy-mk/internal/alert/quiettime"
@@ -113,6 +114,10 @@ type RecipientState interface {
 	// A missing user or owning profile is reported with Found=false, not as an
 	// error.
 	Recipient(ctx context.Context, userID identity.UserID, profileID string) (Recipient, error)
+	// RecipientTx reads the same state through the live send-start
+	// transaction, so pause, quiet, emergency, deletion and block state cannot
+	// change between the final gate and the intent transition.
+	RecipientTx(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID string) (Recipient, error)
 	// MarkBlocked records that Telegram permanently rejected messages for the
 	// user. The profile is retained; /start clears the flag.
 	MarkBlocked(ctx context.Context, userID identity.UserID) error
@@ -124,6 +129,114 @@ type ScheduleValidity interface {
 	// ScheduleUsable reports whether the data backing profileID is still fresh
 	// and the intent remains relevant. A false result cancels the intent.
 	ScheduleUsable(ctx context.Context, profileID string) (bool, error)
+}
+
+// ScheduleFailure is the actionable category of unusable schedule evidence.
+// It is stable in logs and result values; message text never carries it.
+type ScheduleFailure string
+
+const (
+	// ScheduleFailureNone means the evidence is usable and exactly fresh.
+	ScheduleFailureNone ScheduleFailure = ""
+	// ScheduleFailureUnusable covers missing, untrusted or unresolvable evidence.
+	ScheduleFailureUnusable ScheduleFailure = "unusable_schedule"
+	// ScheduleFailureIncompatible covers invalid or unclassifiable source data.
+	ScheduleFailureIncompatible ScheduleFailure = "incompatible_source"
+	// ScheduleFailureUnknownApplicability covers a recognized warning state.
+	ScheduleFailureUnknownApplicability ScheduleFailure = "unknown_applicability"
+	// ScheduleFailureMissingFetch means no validated fetch instant is available.
+	ScheduleFailureMissingFetch ScheduleFailure = "missing_fetch"
+	// ScheduleFailureFutureFetch means the fetch instant is after the decision.
+	ScheduleFailureFutureFetch ScheduleFailure = "future_fetch"
+	// ScheduleFailureStaleFetch means the fetch is five minutes old or older.
+	ScheduleFailureStaleFetch ScheduleFailure = "stale_fetch"
+	// ScheduleFailureScopeMismatch means the evidence describes another scope.
+	ScheduleFailureScopeMismatch ScheduleFailure = "scope_mismatch"
+	// ScheduleFailureSourceEpochChanged means activation moved past the intent.
+	ScheduleFailureSourceEpochChanged ScheduleFailure = "source_epoch_changed"
+	// ScheduleFailureValidationError means the validation read itself failed.
+	ScheduleFailureValidationError ScheduleFailure = "validation_error"
+	// ScheduleFailureRefreshUnavailable means no bounded refresh completed.
+	ScheduleFailureRefreshUnavailable ScheduleFailure = "refresh_unavailable"
+	// ScheduleFailureRefreshConflict means another owner held the refresh lease.
+	ScheduleFailureRefreshConflict ScheduleFailure = "refresh_conflict"
+	// ScheduleFailureLeaseLost means the refresh lost its fenced lease.
+	ScheduleFailureLeaseLost ScheduleFailure = "refresh_lease_lost"
+	// ScheduleFailureCancelled means work was cancelled while refreshing.
+	ScheduleFailureCancelled ScheduleFailure = "cancelled"
+)
+
+// Final schedule-derived sends are strictly younger than this limit.
+const scheduleFreshnessLimit = 5 * time.Minute
+
+// Current-status circles accepted for attempt-local replacement.
+const (
+	StatusCircleDefinite = "🔴"
+	StatusCirclePossible = "🟡"
+	StatusCircleClear    = "🟢"
+)
+
+// ScheduleValidation is the selected schedule evidence for one exact profile.
+// Usable excludes incompatible, unavailable and unknown applicability states.
+type ScheduleValidation struct {
+	ProfileID, SourceID, RegionID, OperatorID, QueueKey string
+	FetchedAt                                           time.Time
+	Usable                                              bool
+	Reason                                              ScheduleFailure
+	StatusIcon                                          string
+}
+
+// ValidStatusCircle reports whether circle is an approved current-status icon.
+func ValidStatusCircle(circle string) bool {
+	return circle == StatusCircleDefinite || circle == StatusCirclePossible || circle == StatusCircleClear
+}
+
+// FailureFor reports the first condition that makes this evidence unusable for
+// the final send-start decision. None means it is strictly fresh and exact.
+// A future fetch instant is rejected; an instant equal to now is accepted.
+func (v ScheduleValidation) FailureFor(profileID, sourceID string, now time.Time) ScheduleFailure {
+	if !v.Usable {
+		if v.Reason != "" {
+			return v.Reason
+		}
+		return ScheduleFailureUnusable
+	}
+	if v.ProfileID != profileID || v.SourceID != sourceID ||
+		v.RegionID == "" || v.OperatorID == "" || v.QueueKey == "" {
+		return ScheduleFailureScopeMismatch
+	}
+	if v.FetchedAt.IsZero() {
+		return ScheduleFailureMissingFetch
+	}
+	if v.FetchedAt.After(now) {
+		return ScheduleFailureFutureFetch
+	}
+	if now.Sub(v.FetchedAt) >= scheduleFreshnessLimit {
+		return ScheduleFailureStaleFetch
+	}
+	return ScheduleFailureNone
+}
+
+// FreshFor requires both exact identity and a strictly less than five-minute age.
+func (v ScheduleValidation) FreshFor(profileID, sourceID string, now time.Time) bool {
+	return v.FailureFor(profileID, sourceID, now) == ScheduleFailureNone
+}
+
+// StrictScheduleValidity supplies transaction-consistent schedule evidence and
+// an externally fenced refresh. RefreshSchedule must coalesce by source scope.
+type StrictScheduleValidity interface {
+	ValidateSchedule(context.Context, *sql.Tx, string, string, time.Time) (ScheduleValidation, error)
+	RefreshSchedule(context.Context, string, string) error
+}
+
+// AttemptStatusRenderer replaces only the prewarning or restoration event icon
+// in an attempt-local copy of the frozen text. It must leave every other
+// headline and all persisted text untouched.
+type AttemptStatusRenderer func(kind, text, circle string) (string, bool)
+
+// TransactionalRecipientState reads the recipient through the send-start tx.
+type TransactionalRecipientState interface {
+	RecipientTx(context.Context, *sql.Tx, identity.UserID, string) (Recipient, error)
 }
 
 // Action is the delivery-time gating decision.

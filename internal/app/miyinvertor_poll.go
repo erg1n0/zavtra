@@ -2,12 +2,16 @@ package app
 
 import (
 	"context"
+	"crypto/sha256"
+	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"time"
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/source"
 	"energy-mk/internal/source/miyinvertor"
@@ -32,9 +36,11 @@ type operatorSnapshotSink interface {
 }
 
 // operatorRoundCommit commits one accepted operator round's snapshots and
-// health atomically inside the refresh lease-fenced transaction.
+// health atomically inside the refresh lease-fenced transaction. It reports
+// whether durable snapshot content actually changed, and only after the
+// transaction commits.
 type operatorRoundCommit interface {
-	SaveOperatorRound(ctx context.Context, snapshots []model.Snapshot, health model.SourceHealth) error
+	SaveOperatorRound(ctx context.Context, snapshots []model.Snapshot, health model.SourceHealth, publication ...store.DNEMPublication) (bool, error)
 }
 
 // officialEvidenceSource fetches independent catalogue evidence when the
@@ -60,9 +66,11 @@ type catalogueObservationStore interface {
 }
 
 // emergencyEvidenceStore records one validated regional GAV/SGAV observation
-// and returns the effective episode state after the fail-closed transition.
+// and returns the effective episode state after the fail-closed transition. A
+// successful fetch of each credible catalogue digest is persisted in the same
+// transaction as the evidence transition.
 type emergencyEvidenceStore interface {
-	RecordEmergencyEvidence(ctx context.Context, evidence store.EmergencyEvidence) (store.EmergencyEpisode, error)
+	RecordCatalogueEvidence(ctx context.Context, observations []store.CatalogueObservation, evidence store.EmergencyEvidence) (store.EmergencyEpisode, error)
 }
 
 // OperatorResult is one successfully ingested operator page.
@@ -123,6 +131,9 @@ type miyinvertorPoller struct {
 	emergency    emergencyEvidenceStore
 	thresholds   ranok.Thresholds
 	source       model.SourceID
+	logger       *slog.Logger
+	diagnostics  *sourceDiagnostics
+	historyDB    *sql.DB
 }
 
 // Poll asks the primary source for every enabled region once. Each returned
@@ -160,6 +171,15 @@ func (p *miyinvertorPoller) PollScope(ctx context.Context, scope RefreshScope) O
 			round.Err = errors.Join(round.Err, err)
 			continue
 		}
+		if p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) {
+			fields := []logging.Field{logging.Component("poller"), logging.Reason("fallback_consulted"),
+				logging.Source(string(route.Primary.Source.ID())), logging.FallbackSource(string(route.Fallback.Source.ID())),
+				logging.Region(string(region.ID)), logging.Role(string(route.Primary.Role))}
+			if err != nil {
+				fields = append(fields, logging.ErrorClass(apperr.Class(err)))
+			}
+			logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgSourceDecision, fields...)
+		}
 		reason := fmt.Sprintf("primary %s unusable: %s", route.Primary.Source.ID(), apperr.Class(err))
 		fallbackResults, fallbackFailures, fallbackErr := p.pollSelection(ctx, region, *route.Fallback, reason)
 		round.Results = append(round.Results, fallbackResults...)
@@ -192,6 +212,11 @@ func operatorResultsUsable(results []OperatorResult) bool {
 	return false
 }
 func (p *miyinvertorPoller) pollSelection(ctx context.Context, region source.Region, selection source.OperatorSelection, fallbackReason string) ([]OperatorResult, []OperatorFailure, error) {
+	var group *historyGroup
+	if p.historyDB != nil {
+		group = newHistoryGroup(p.historyDB, p.logger)
+		ctx = source.WithAttemptRecorder(ctx, group)
+	}
 	fetches, err := selection.Fetch(ctx)
 	if err != nil {
 		// A request-level failure such as an unsupported region is a
@@ -208,8 +233,47 @@ func (p *miyinvertorPoller) pollSelection(ctx context.Context, region source.Reg
 		failures []OperatorFailure
 		joined   error
 	)
-	for _, fetch := range fetches {
-		result, failure, err := p.pollOperator(ctx, region, fetch, selection, fallbackReason)
+	states := make([]*historyResultState, len(fetches))
+	catalogueStates := make([]*historyResultState, len(fetches))
+	expected := len(fetches)
+	allRecorded := group != nil
+	if group != nil {
+		for i, fetch := range fetches {
+			id := group.beginResult(ctx, string(selection.Source.ID()), string(region.ID), string(fetch.Operator))
+			if id == "" {
+				allRecorded = false
+			}
+			states[i] = &historyResultState{group: group, id: id, parse: "failed", commit: "unattempted", stage: "fetch", class: "unknown"}
+			var partial *offenergy.PartialBundleError
+			_, evidenceSource := selection.Source.(officialEvidenceSource)
+			if evidenceSource && selection.Source.ID() == offenergy.SourceID && region.ID == offenergy.Region && fetch.Operator == offenergy.Operator && errors.As(fetch.Err, &partial) && (partial.GAV.Valid || partial.SGAV.Valid) {
+				catalogueID := group.beginResult(ctx, string(selection.Source.ID()), string(region.ID), string(fetch.Operator), true)
+				if catalogueID == "" {
+					allRecorded = false
+				}
+				catalogueStates[i] = &historyResultState{group: group, id: catalogueID, parse: "catalogue_only", commit: "unattempted", stage: "storage", class: "storage"}
+				expected++
+			}
+		}
+		if allRecorded {
+			group.seal(ctx, expected)
+		}
+	}
+	for i, fetch := range fetches {
+		resultCtx := ctx
+		if states[i] != nil {
+			resultCtx = context.WithValue(ctx, historyResultKey{}, states[i])
+			if catalogueStates[i] != nil {
+				resultCtx = context.WithValue(resultCtx, catalogueHistoryResultKey{}, catalogueStates[i])
+			}
+		}
+		result, failure, err := p.pollOperator(resultCtx, region, fetch, selection, fallbackReason)
+		if states[i] != nil {
+			states[i].finish(ctx)
+		}
+		if catalogueStates[i] != nil {
+			catalogueStates[i].finish(ctx)
+		}
 		if result != nil {
 			results = append(results, *result)
 		}
@@ -220,40 +284,71 @@ func (p *miyinvertorPoller) pollSelection(ctx context.Context, region source.Reg
 			joined = errors.Join(joined, err)
 		}
 	}
+	if p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) && operatorResultsUsable(results) {
+		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgSourceDecision,
+			logging.Component("poller"), logging.Reason("accepted"), logging.Source(string(selection.Source.ID())),
+			logging.Region(string(region.ID)), logging.Role(string(selection.Role)), logging.Count(int64(len(fetches))))
+	}
 	return results, failures, joined
 }
 
 func (p *miyinvertorPoller) pollOperator(ctx context.Context, region source.Region, fetched source.OperatorFetch, selection source.OperatorSelection, fallbackReason string) (*OperatorResult, *OperatorFailure, error) {
 	sourceID := selection.Source.ID()
+	history, _ := ctx.Value(historyResultKey{}).(*historyResultState)
+	if history != nil {
+		history.stage, history.class = "storage", "storage"
+	}
 	now := p.clock.Now().UTC()
 	if fetched.Operator == "" {
 		wrapped := fmt.Errorf("poll %s region %s: %w", sourceID, region.ID, fmt.Errorf("%w: operator outcome without operator identity", apperr.ErrSourceUnavailable))
+		p.logOperatorFailure(region, fetched.Operator, selection, "validate", wrapped)
 		return nil, &OperatorFailure{Source: sourceID, Region: region.ID, Role: selection.Role, ErrorClass: apperr.Class(apperr.ErrSourceUnavailable), Err: wrapped}, wrapped
 	}
 	previous, _, err := p.health.LoadSourceHealth(ctx, sourceID, region.ID, fetched.Operator)
 	if err != nil {
 		wrapped := fmt.Errorf("load health for %s/%s: %w", region.ID, fetched.Operator, err)
+		p.logStorageFault(ctx, region, fetched.Operator, selection, "health", "query", wrapped)
 		return nil, &OperatorFailure{Source: sourceID, Region: region.ID, Operator: fetched.Operator, Role: selection.Role, ErrorClass: apperr.Class(err), Err: wrapped}, wrapped
 	}
+	if history != nil {
+		history.stage, history.class = "fetch", "unknown"
+	}
 	if fetched.Err != nil {
-		p.recordIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, fetched.Err)
-		return p.recordFailure(ctx, region, fetched, selection, previous, fetched.Err, now, fallbackReason)
+		if history != nil {
+			switch {
+			case errors.Is(fetched.Err, miyinvertor.ErrPageTooLarge):
+				history.stage, history.class = "fetch", "capacity"
+			case errors.Is(fetched.Err, apperr.ErrPayloadIncompatible):
+				history.parse, history.stage, history.class = "rejected", "validation", "validation"
+			}
+		}
+		cause := p.joinIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, fetched.Err)
+		return p.recordFailure(ctx, region, fetched, selection, previous, cause, now, fallbackReason)
 	}
 
+	if history != nil {
+		history.parse, history.stage, history.class = "rejected", "validation", "validation"
+	}
 	payload := fetched.Payload
 	if payload.Source != sourceID || payload.Region != region.ID {
-		p.recordIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, nil)
 		cause := fmt.Errorf("%w: operator %s payload provenance %s/%s, want %s/%s", apperr.ErrPayloadIncompatible, fetched.Operator, payload.Source, payload.Region, sourceID, region.ID)
+		cause = p.joinIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, cause)
+		p.logOperatorFailure(region, fetched.Operator, selection, "provenance", cause)
 		return p.recordFailure(ctx, region, fetched, selection, previous, cause, now, fallbackReason)
 	}
 	normalized, err := normalizePayload(payload, p.regions, selection.Role)
 	if err != nil {
-		p.recordIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, err)
-		return p.recordFailure(ctx, region, fetched, selection, previous, err, now, fallbackReason)
+		cause := p.joinIndependentCatalogueEvidence(ctx, selection, region, fetched.Operator, now, err)
+		p.logOperatorFailure(region, fetched.Operator, selection, operatorParseStage(err), cause)
+		return p.recordFailure(ctx, region, fetched, selection, previous, cause, now, fallbackReason)
 	}
 	if normalized.Operator != fetched.Operator {
 		cause := fmt.Errorf("%w: page operator %s does not match requested operator %s", apperr.ErrPayloadIncompatible, normalized.Operator, fetched.Operator)
+		p.logOperatorFailure(region, fetched.Operator, selection, "provenance", cause)
 		return p.recordFailure(ctx, region, fetched, selection, previous, cause, now, fallbackReason)
+	}
+	if history != nil {
+		history.parse, history.stage, history.class = "accepted", "storage", "storage"
 	}
 	if normalized.Suspended {
 		// The whole operator scope is unavailable: every queue-day snapshot
@@ -267,6 +362,7 @@ func (p *miyinvertorPoller) pollOperator(ctx context.Context, region source.Regi
 	}
 	catalogueHealth, err := p.applyCatalogueEvidence(ctx, selection, region, fetched, normalized, now)
 	if err != nil {
+		p.logStorageFault(ctx, region, fetched.Operator, selection, "persist", "persist", err)
 		return p.recordFailure(ctx, region, fetched, selection, previous, err, now, fallbackReason)
 	}
 	if len(normalized.Snapshots) == 0 {
@@ -275,10 +371,12 @@ func (p *miyinvertorPoller) pollOperator(ctx context.Context, region source.Regi
 		// configured fallback and must not refresh success health. Catalogue
 		// evidence is recorded first because it is independent of GPV data.
 		cause := fmt.Errorf("%w: payload produced no operator snapshots", apperr.ErrSourceUnavailable)
+		p.logOperatorFailure(region, fetched.Operator, selection, "validate", cause)
 		return p.recordFailure(ctx, region, fetched, selection, previous, cause, now, fallbackReason)
 	}
 	applied, err := p.applyObservations(ctx, normalized.Snapshots)
 	if err != nil {
+		p.logStorageFault(ctx, region, fetched.Operator, selection, "persist", "persist", err)
 		return p.recordFailure(ctx, region, fetched, selection, previous, err, now, fallbackReason)
 	}
 	freshness := ranok.Freshness{Now: now, LastSuccessAt: now, HasLastSuccess: true, Thresholds: p.thresholds}
@@ -302,21 +400,203 @@ func (p *miyinvertorPoller) pollOperator(ctx context.Context, region source.Regi
 	}
 
 	if p.commit != nil {
-		if err := p.commit.SaveOperatorRound(ctx, snapshots, health); err != nil {
+		var publications []store.DNEMPublication
+		if sourceID == miyinvertor.SourceID && region.ID == "dnipro" && fetched.Operator == "dnem" {
+			seen := make(map[model.QueueKey]bool)
+			publication := store.DNEMPublication{Source: string(sourceID), Region: string(region.ID), Operator: string(fetched.Operator), Digest: fmt.Sprintf("%x", sha256.Sum256(payload.Body)), FetchedAt: payload.FetchedAt}
+			for _, snapshot := range snapshots {
+				if !seen[snapshot.Queue] {
+					seen[snapshot.Queue] = true
+					publication.QueueIDs = append(publication.QueueIDs, string(snapshot.Queue))
+				}
+			}
+			publications = append(publications, publication)
+		}
+		if history != nil {
+			history.commit, history.stage, history.class = "unknown", "commit", "storage"
+		}
+		var changed bool
+		var revisions []store.PublicationRevision
+		if journalCommit, ok := p.commit.(interface {
+			SaveOperatorRoundWithRevisions(context.Context, []model.Snapshot, model.SourceHealth, ...store.DNEMPublication) (bool, []store.PublicationRevision, error)
+		}); ok {
+			changed, revisions, err = journalCommit.SaveOperatorRoundWithRevisions(ctx, snapshots, health, publications...)
+		} else {
+			changed, err = p.commit.SaveOperatorRound(ctx, snapshots, health, publications...)
+		}
+		if err != nil {
 			wrapped := fmt.Errorf("save round for %s/%s: %w", region.ID, fetched.Operator, err)
+			p.logStorageFault(ctx, region, fetched.Operator, selection, "commit", "commit", wrapped)
 			return p.recordFailure(ctx, region, fetched, selection, previous, wrapped, now, fallbackReason)
 		}
+		if history != nil {
+			historyChanged := false
+			for _, revision := range revisions {
+				historyChanged = historyChanged || revision.Appended
+			}
+			history.group.accept(ctx, history.id, historyChanged, revisions...)
+			history.commit = "confirmed"
+		}
+		p.emitContentChange(changed, sourceID, region, fetched.Operator, selection)
+		if changed && p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) {
+			for _, snapshot := range snapshots {
+				logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgScheduleRevision,
+					logging.Component("poller"), logging.Stage("commit"), logging.CanonicalRevision(snapshot.Provenance.Digest),
+					logging.Source(string(snapshot.Source)), logging.Region(string(snapshot.Region)),
+					logging.Operator(string(snapshot.Operator)), logging.Queue(string(snapshot.Queue)), logging.DateLabel(snapshot.DateLabel))
+			}
+		}
+		p.emitHealthTransition(ctx, previous, health, selection)
 	} else {
+		if history != nil {
+			history.commit, history.stage, history.class = "unknown", "commit", "storage"
+		}
 		if err := p.sink.SaveSnapshots(ctx, snapshots); err != nil {
 			wrapped := fmt.Errorf("save snapshots for %s/%s: %w", region.ID, fetched.Operator, err)
+			p.logStorageFault(ctx, region, fetched.Operator, selection, "persist", "persist", wrapped)
 			return p.recordFailure(ctx, region, fetched, selection, previous, wrapped, now, fallbackReason)
 		}
 		if err := p.health.SaveSourceHealth(ctx, health); err != nil {
 			wrapped := fmt.Errorf("save health for %s/%s: %w", region.ID, fetched.Operator, err)
+			p.logStorageFault(ctx, region, fetched.Operator, selection, "health", "persist", wrapped)
 			return nil, &OperatorFailure{Source: sourceID, Region: region.ID, Operator: fetched.Operator, Role: selection.Role, ErrorClass: apperr.Class(err), Err: wrapped, Health: health}, wrapped
 		}
+		p.emitHealthTransition(ctx, previous, health, selection)
 	}
 	return &result, nil, nil
+}
+
+// operatorParseStage names the bounded stage where a normalized payload
+// failure was detected. A structural incompatibility is a parse failure and a
+// semantic rejection is a validation failure; anything else stays inside
+// normalization.
+func operatorParseStage(err error) string {
+	switch apperr.Class(err) {
+	case "payload_incompatible":
+		return "parse"
+	case "validation", "unknown_schedule", "unmapped_queue", "not_published", "region_unsupported":
+		return "validate"
+	default:
+		return "normalize"
+	}
+}
+
+// logOperatorFailure writes one operator-scoped record for a parse,
+// provenance, normalization, or validation failure detected after the shared
+// request succeeded. The shared request failure itself is owned by the source
+// registry and is never repeated here.
+func (p *miyinvertorPoller) logOperatorFailure(region source.Region, operator model.OperatorID, selection source.OperatorSelection, stage string, cause error) {
+	logging.Emit(p.logger, slog.LevelWarn, logging.MsgSourceOperatorFailed,
+		logging.Component(logging.ComponentPoller),
+		logging.Stage(stage),
+		logging.Source(string(selection.Source.ID())),
+		logging.Region(string(region.ID)),
+		logging.Operator(string(operator)),
+		logging.Role(string(selection.Role)),
+		logging.ErrorClass(apperr.Class(cause)),
+	)
+}
+
+// logStorageFault writes one storage-fault record owned by the operator's
+// persistence boundary. It carries no payload, SQL, or DSN text.
+func (p *miyinvertorPoller) logStorageFault(ctx context.Context, region source.Region, operator model.OperatorID, selection source.OperatorSelection, stage, operation string, cause error) {
+	logging.EmitContext(ctx, p.logger, slog.LevelError, logging.MsgInternalStorageFault,
+		logging.Component(logging.ComponentPoller),
+		logging.Stage(stage),
+		logging.Operation(operation),
+		logging.Source(string(selection.Source.ID())),
+		logging.Region(string(region.ID)),
+		logging.Operator(string(operator)),
+		logging.Role(string(selection.Role)),
+		logging.Reason("storage_fault"),
+		logging.ErrorClass(apperr.Class(cause)),
+	)
+}
+
+// emitContentChange writes one info record after a committed round whose
+// durable snapshot content differs from the prior committed revision. An
+// unchanged refresh or a health-only write reports no change and stays quiet.
+func (p *miyinvertorPoller) emitContentChange(changed bool, sourceID model.SourceID, region source.Region, operator model.OperatorID, selection source.OperatorSelection) {
+	change := logging.NoOp
+	if changed {
+		change = logging.Changed
+	}
+	logging.EmitChange(p.logger, change, slog.LevelInfo, logging.MsgContentChanged,
+		logging.Component(logging.ComponentPoller),
+		logging.Stage("commit"),
+		logging.Source(string(sourceID)),
+		logging.Region(string(region.ID)),
+		logging.Operator(string(operator)),
+		logging.Role(string(selection.Role)),
+	)
+}
+
+// healthVerdict is the bounded usability category of a committed health row.
+// A stale, failed, suspended, or incompatible row is not usable; only a row
+// with no recorded failure and no staleness is usable.
+type healthVerdict int
+
+const (
+	healthUsable healthVerdict = iota
+	healthFailed
+	healthSuspended
+	healthStale
+	healthIncompatible
+)
+
+func healthVerdictOf(health model.SourceHealth) healthVerdict {
+	switch {
+	case health.UnavailableReason == "suspended":
+		return healthSuspended
+	case health.Incompatible:
+		return healthIncompatible
+	case health.Stale:
+		return healthStale
+	case health.ConsecutiveFailures > 0 || health.ErrorClass != "":
+		return healthFailed
+	default:
+		return healthUsable
+	}
+}
+
+// emitHealthTransition reports one committed transition from a usable health
+// row to a failed, suspended, stale, or incompatible one, and one recovery
+// back to usable. A repeated unusable or unchanged usable refresh writes
+// nothing, so per-round failures are not duplicated.
+func (p *miyinvertorPoller) emitHealthTransition(ctx context.Context, previous, health model.SourceHealth, selection source.OperatorSelection) {
+	from := healthVerdictOf(previous)
+	to := healthVerdictOf(health)
+	if from == to || (from != healthUsable && to != healthUsable) {
+		return
+	}
+	fields := []logging.Field{
+		logging.Component(logging.ComponentPoller),
+		logging.Stage("health"),
+		logging.Source(string(health.Source)),
+		logging.Region(string(health.Region)),
+		logging.Operator(string(health.Operator)),
+		logging.Role(string(selection.Role)),
+	}
+	if to != healthUsable {
+		level := slog.LevelError
+		reason := "source_unavailable"
+		switch to {
+		case healthSuspended:
+			reason = "suspended"
+		case healthIncompatible:
+			reason = "incompatible"
+		case healthStale:
+			reason = "stale"
+			level = slog.LevelWarn
+		}
+		fields = append(fields, logging.Reason(reason))
+		if health.ErrorClass != "" {
+			fields = append(fields, logging.ErrorClass(health.ErrorClass))
+		}
+		logging.EmitContext(ctx, p.logger, level, logging.MsgHealthTransition, fields...)
+		return
+	}
+	logging.EmitContext(ctx, p.logger, slog.LevelInfo, logging.MsgHealthRecovered, fields...)
 }
 
 // normalizedPayload is the common shape of both source adapters.
@@ -382,9 +662,11 @@ func (p *miyinvertorPoller) recordFailure(ctx context.Context, region source.Reg
 	}
 	if err := p.health.SaveSourceHealth(ctx, health); err != nil {
 		joined := errors.Join(wrapped, fmt.Errorf("save failed health for %s/%s: %w", region.ID, fetched.Operator, err))
+		p.logStorageFault(ctx, region, fetched.Operator, selection, "health", "persist", err)
 		failure.Err = joined
 		return nil, failure, joined
 	}
+	p.emitHealthTransition(ctx, previous, health, selection)
 	return nil, failure, wrapped
 }
 
@@ -463,19 +745,17 @@ func (p *miyinvertorPoller) applyCatalogueEvidence(ctx context.Context, selectio
 	if sourceID != offenergy.SourceID || region.ID != offenergy.Region || fetched.Operator != offenergy.Operator {
 		return nil, nil
 	}
-	gav, err := p.applyCatalogueObservation(ctx, selection.Role, sourceID, region.ID, fetched.Operator, payload.GAV)
+	gav, err := p.applyCatalogueObservation(ctx, selection.Role, sourceID, region.ID, fetched.Operator, payload.GAV, now)
 	if err != nil {
 		return nil, err
 	}
-	sgav, err := p.applyCatalogueObservation(ctx, selection.Role, sourceID, region.ID, fetched.Operator, payload.SGAV)
+	sgav, err := p.applyCatalogueObservation(ctx, selection.Role, sourceID, region.ID, fetched.Operator, payload.SGAV, now)
 	if err != nil {
 		return nil, err
 	}
 
 	freshness := offenergy.Freshness{
-		Now:            now.UTC(),
-		LastSuccessAt:  now.UTC(),
-		HasLastSuccess: true,
+		Now: now.UTC(),
 		Thresholds: offenergy.Thresholds{
 			FetchRecency:      p.thresholds.FetchRecency,
 			MaxObservationAge: p.thresholds.MaxPublicationAge,
@@ -487,16 +767,82 @@ func (p *miyinvertorPoller) applyCatalogueEvidence(ctx context.Context, selectio
 		GAVState:       string(verdict.GAVState),
 		SGAVState:      string(verdict.SGAVState),
 	}
-	if gav.Valid {
+	if credibleCatalogue(gav, now) {
 		evidence.GAVFetchedAt = gav.FetchedAt
 		evidence.GAVFirstObservedAt = gav.FirstObservedAt
 	}
-	if sgav.Valid {
+	if credibleCatalogue(sgav, now) {
 		evidence.SGAVFetchedAt = sgav.FetchedAt
 		evidence.SGAVFirstObservedAt = sgav.FirstObservedAt
 	}
+	// The observed GAV/SGAV tuple carries only fixed codes and credible
+	// instants. Catalogue problem text, row names, and payload labels are never
+	// part of it, so a change in what the publisher said cannot leak.
+	observedReason := "unresolved"
+	switch {
+	case verdict.State == offenergy.EvidenceActive:
+		observedReason = "active"
+	case verdict.State == offenergy.EvidenceClear:
+		observedReason = "clear"
+	case !gav.Valid:
+		observedReason = "gav_invalid"
+	case !sgav.Valid:
+		observedReason = "sgav_invalid"
+	case verdict.GAVState == offenergy.EvidenceUnknown:
+		observedReason = "gav_stale"
+	case verdict.SGAVState == offenergy.EvidenceUnknown:
+		observedReason = "sgav_stale"
+	}
+	gavReason := "fresh_valid"
+	if !gav.Valid {
+		gavReason = "invalid"
+	} else if verdict.GAVState == offenergy.EvidenceUnknown {
+		gavReason = "stale"
+	}
+	sgavReason := "fresh_valid"
+	if !sgav.Valid {
+		sgavReason = "invalid"
+	} else if verdict.SGAVState == offenergy.EvidenceUnknown {
+		sgavReason = "stale"
+	}
+	observation := evidenceObservation{
+		Source:         sourceID,
+		Region:         region.ID,
+		Operator:       fetched.Operator,
+		ObservedState:  string(verdict.State),
+		ObservedReason: observedReason,
+		GAVState:       string(verdict.GAVState),
+		SGAVState:      string(verdict.SGAVState),
+		GAVReason:      gavReason,
+		SGAVReason:     sgavReason,
+		FetchRecency:   p.thresholds.FetchRecency,
+		EvaluatedAt:    now.UTC(),
+	}
+	if credibleCatalogue(gav, now) {
+		observation.GAVObservedAt = gav.FetchedAt
+		observation.GAVHasObservedAt = true
+	}
+	if credibleCatalogue(sgav, now) {
+		observation.SGAVObservedAt = sgav.FetchedAt
+		observation.SGAVHasObservedAt = true
+	}
+	var observations []store.CatalogueObservation
+	for _, catalogue := range []offenergy.Catalogue{gav, sgav} {
+		if !credibleCatalogue(catalogue, now) {
+			continue
+		}
+		observations = append(observations, store.CatalogueObservation{
+			Source:     sourceID,
+			Role:       string(selection.Role),
+			Region:     region.ID,
+			Operator:   fetched.Operator,
+			Kind:       catalogue.Kind.Label(),
+			Digest:     catalogue.Digest,
+			ObservedAt: catalogue.FetchedAt.UTC(),
+		})
+	}
 	if p.emergency != nil {
-		episode, err := p.emergency.RecordEmergencyEvidence(ctx, store.EmergencyEvidence{
+		episode, err := p.emergency.RecordCatalogueEvidence(ctx, observations, store.EmergencyEvidence{
 			Source:   sourceID,
 			Region:   region.ID,
 			Operator: fetched.Operator,
@@ -514,37 +860,100 @@ func (p *miyinvertorPoller) applyCatalogueEvidence(ctx context.Context, selectio
 			return nil, fmt.Errorf("record emergency evidence: %w", err)
 		}
 		// The episode state retains a known active emergency until a verified
-		// clear, so health never reports an unknown observation as clear.
+		// clear, so health never reports an unknown observation as clear. The
+		// retained diagnostic state comes only from this successful return.
 		evidence.EmergencyState = string(episode.State)
+		observation.RetainedKnown = true
+		observation.RetainedState = string(episode.State)
 	}
+	p.diagnostics.Evidence(observation)
 	return evidence, nil
+}
+
+// credibleCatalogue reports whether a catalogue carries valid content and a
+// fetch instant that can be believed at now. A zero or future fetch instant is
+// not a successful observation, so it must never refresh catalogue recency or
+// clear an emergency.
+func credibleCatalogue(catalogue offenergy.Catalogue, now time.Time) bool {
+	return catalogue.Valid && !catalogue.FetchedAt.IsZero() && !catalogue.FetchedAt.After(now)
+}
+
+// joinIndependentCatalogueEvidence records catalogue evidence on the
+// independent path and joins any write failure with the original cause. The
+// original error stays discoverable through errors.Is while the failure is
+// still reported to the caller.
+func (p *miyinvertorPoller) joinIndependentCatalogueEvidence(ctx context.Context, selection source.OperatorSelection, region source.Region, operator model.OperatorID, now time.Time, cause error) error {
+	if err := p.recordIndependentCatalogueEvidence(ctx, selection, region, operator, now, cause); err != nil {
+		return errors.Join(cause, err)
+	}
+	return cause
 }
 
 // recordIndependentCatalogueEvidence records GAV/SGAV evidence even when the
 // primary's schedule payload is unusable, so an active regional emergency is
-// never hidden by an unrelated transport/validation failure.
-func (p *miyinvertorPoller) recordIndependentCatalogueEvidence(ctx context.Context, selection source.OperatorSelection, region source.Region, operator model.OperatorID, now time.Time, cause error) {
+// never hidden by an unrelated transport/validation failure. A failure to
+// record it is returned rather than swallowed.
+func (p *miyinvertorPoller) recordIndependentCatalogueEvidence(ctx context.Context, selection source.OperatorSelection, region source.Region, operator model.OperatorID, now time.Time, cause error) error {
 	client, ok := selection.Source.(officialEvidenceSource)
 	if !ok || selection.Source.ID() != offenergy.SourceID || region.ID != offenergy.Region || operator != offenergy.Operator {
-		return
+		return nil
 	}
+	// The caller captured now before the catalogues were fetched, so their
+	// FetchedAt can be later than it. Evaluate and record them against a fresh
+	// instant taken once the catalogue data is available; otherwise a genuine
+	// fetch looks future-dated and the evidence is wrongly rejected as unknown.
 	var partial *offenergy.PartialBundleError
 	if errors.As(cause, &partial) && (partial.GAV.Valid || partial.SGAV.Valid) {
-		_, _ = p.applyCatalogueEvidence(ctx, selection, region, source.OperatorFetch{Operator: operator}, normalizedPayload{GAV: partial.GAV, SGAV: partial.SGAV}, now)
-		return
+		history, _ := ctx.Value(catalogueHistoryResultKey{}).(*historyResultState)
+		if history != nil && p.emergency != nil {
+			history.commit, history.stage = "unknown", "commit"
+		}
+		observedAt := p.clock.Now().UTC()
+		_, err := p.applyCatalogueEvidence(ctx, selection, region, source.OperatorFetch{Operator: operator}, normalizedPayload{GAV: partial.GAV, SGAV: partial.SGAV}, observedAt)
+		if err != nil {
+			return fmt.Errorf("record independent catalogue evidence: %w", err)
+		}
+		if history != nil && p.emergency != nil {
+			history.finalizeCatalogue(ctx)
+		}
+		return nil
+	}
+	var history *historyResultState
+	if p.historyDB != nil {
+		group := newHistoryGroup(p.historyDB, p.logger)
+		ctx = source.WithAttemptRecorder(ctx, group)
+		history = &historyResultState{group: group, parse: "catalogue_only", commit: "unattempted", stage: "fetch", class: "unknown"}
 	}
 	gav, sgav, err := client.FetchEvidence(ctx)
-	if err != nil {
-		return
+	if history != nil {
+		history.id = history.group.beginResult(ctx, string(selection.Source.ID()), string(region.ID), string(operator), true)
+		if history.id != "" {
+			history.group.seal(ctx, 1)
+		}
+		defer history.finish(ctx)
 	}
-	_, _ = p.applyCatalogueEvidence(ctx, selection, region, source.OperatorFetch{Operator: operator}, normalizedPayload{GAV: gav, SGAV: sgav}, now)
+	if err != nil {
+		return fmt.Errorf("fetch independent catalogue evidence: %w", err)
+	}
+	if history != nil && p.emergency != nil {
+		history.commit, history.stage, history.class = "unknown", "commit", "storage"
+	}
+	observedAt := p.clock.Now().UTC()
+	if _, err := p.applyCatalogueEvidence(ctx, selection, region, source.OperatorFetch{Operator: operator}, normalizedPayload{GAV: gav, SGAV: sgav}, observedAt); err != nil {
+		return fmt.Errorf("record independent catalogue evidence: %w", err)
+	}
+	if history != nil && p.emergency != nil {
+		history.finalizeCatalogue(ctx)
+	}
+	return nil
 }
 
-// applyCatalogueObservation stamps a valid catalogue with the first observation
-// of its digest. An invalid catalogue has no successful observation and keeps
-// the previously recorded times.
-func (p *miyinvertorPoller) applyCatalogueObservation(ctx context.Context, role source.OperatorRole, sourceID model.SourceID, region model.RegionID, operator model.OperatorID, catalogue offenergy.Catalogue) (offenergy.Catalogue, error) {
-	if !catalogue.Valid {
+// applyCatalogueObservation stamps a credible valid catalogue with the first
+// observation of its digest. An invalid catalogue, or a valid one whose fetch
+// instant is zero or in the future, has no successful observation and keeps the
+// previously recorded times.
+func (p *miyinvertorPoller) applyCatalogueObservation(ctx context.Context, role source.OperatorRole, sourceID model.SourceID, region model.RegionID, operator model.OperatorID, catalogue offenergy.Catalogue, now time.Time) (offenergy.Catalogue, error) {
+	if !credibleCatalogue(catalogue, now) {
 		return catalogue, nil
 	}
 	first := catalogue.FetchedAt.UTC()

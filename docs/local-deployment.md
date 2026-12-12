@@ -1,6 +1,6 @@
 # Local container deployment
 
-This is the single-instance, local-only Podman Compose deployment. It requires
+This is the single-instance, private-LAN Podman Compose deployment. It requires
 a Linux host, Podman with the `podman-compose` provider, `mkcert`, `openssl`,
 and `curl`. Podman 6.1.4 with podman-compose 1.6.0 has been exercised for this
 deployment. Record the installed versions with `podman version` and
@@ -11,8 +11,12 @@ The provider must support static IPAM, reserved allocation ranges, bind labels,
 provider/host combination as unsupported; do not relax security. Acceptance
 on one host does not imply acceptance on another. Docker Compose support and
 verification are deferred and unverified.
-Normal bot operation contacts Telegram and the schedule source; use authorized
-credentials and network access.
+The tracked Compose file publishes only the TLS proxy, on the private-LAN
+address `192.168.122.119:8443`; the bot listener is not published, and the
+loopback port mapping is commented out. That describes the tracked
+configuration, not proof of the live listener; confirm the actual bind before
+use. Normal bot operation contacts Telegram and the schedule source; use
+authorized credentials and network access.
 
 This document is an operator reference. It records procedures and constraints;
 it is not authorization to deploy. The change that produced the current
@@ -153,6 +157,41 @@ access before use. With that bind and a certificate valid for `localhost`, a
 local client can use `curl --resolve` as shown below; browser access requires an
 approved hostname resolving to the listener and a matching certificate SAN.
 Do not bypass certificate verification or change the bind merely to pass a check.
+
+## Data identity, retention, and access
+
+The bot's SQLite database, WAL and journal sidecars reside together in
+`/opt/deploy/energy-mk/data`, mounted privately for the bot running as
+container UID:GID `10001:10001`. On rootless Podman, access is through the
+mapped host identity (typically the invoking user in the Podman user
+namespace); verify actual namespace mappings rather than assuming host UID
+10001. Keep this dedicated directory private and accessible only to that mapped
+bot identity and authorized deployment operators. Do not attach the data mount
+to unrelated containers. See [Data identity and permission
+preflight](#data-identity-and-permission-preflight) for the ownership, label,
+and disposable write checks.
+
+Source history uses fixed internal bounds: request/result metadata expires after
+30 days; retained evidence bodies expire no later than seven days after initial
+retention, and may be evicted earlier to meet fixed capacity limits. Evidence
+limits are not a ceiling on the database file, WAL, or authoritative journal
+size. Deleting expired rows frees reusable database pages; it does not promise
+file truncation or compaction. There is no separate database/WAL file-size
+ceiling.
+
+Retained response bytes are untrusted public-source input. They remain
+restricted in the database, are never executed, rendered, logged, or served
+through bot/admin interfaces, and must not be copied into diagnostics. Evidence
+storage failure or capacity exhaustion is a local history gap: fetching and
+authoritative schedule processing continue normally. A pending attempt, missing
+attempt, or unconfirmed commit may have an unknown outcome; do not infer
+success, failure, or unchanged state from missing history. These gaps do not
+change source health, fallback, freshness, or alert eligibility.
+
+The seven-day expiry applies only to the live evidence store. Stopped-state
+backups have a separately managed lifetime and are not deleted by live-store
+cleanup; this guide introduces no backup deletion feature. Never print or
+inspect evidence bodies while checking permissions.
 
 ## Data identity and permission preflight
 
@@ -405,6 +444,39 @@ decision because it can discard writes made after it. Re-enable supervisors and
 start the services only after the cause is understood and the operator approves.
 Never write passwords, hashes, tokens, TOTP secrets, or recovery codes into
 this file, logs, shell history, or reports.
+
+## Guarded debug trial script
+
+`deploy/debug-trial.sh` performs an operator-controlled debug-log trial. It
+changes only the `ENERGYMK_LOG_LEVEL` entry in `/opt/deploy/energy-mk/.env`,
+freezes the running bot image under a private `rollback-<stamp>` tag, recreates
+only the bot from that pinned reference with `--no-build --pull=never`, and then
+restores the exact prior env-file bytes and force-recreates the bot from the
+pinned image. The restored bot is a new container from the frozen image: the
+original container identity and any state held only in its writable layer are
+not restored. Run it as the deployment user:
+
+```sh
+deploy/debug-trial.sh status    # read-only state paths and stage
+deploy/debug-trial.sh preflight # read-only checks, pin, private state, override
+deploy/debug-trial.sh enable    # apply debug and recreate the bot
+deploy/debug-trial.sh verify    # one poll interval of diagnostic evidence, TLS
+deploy/debug-trial.sh restore   # exact env bytes; new bot from the pinned image
+```
+
+`run` performs the whole sequence with typed `ENABLE` and `RESTORE`
+confirmations and requires a TTY unless both `--yes-enable` and
+`--yes-restore` are given. Confirm that the rendered Compose configuration
+still matches the one reviewed before the trial: the script itself re-checks
+only the pinned bot image, not the complete configuration. It never builds,
+pulls, retags, prints env values, or rolls back automatically. A failure after
+a bot recreation is intended to keep the private state and print the exact
+`restore` command, but recovery state is not guaranteed: the script can
+misclassify a missing original or replacement container. Inspect the actual
+container and the preserved private state; do not assume `restore` is safe or
+that container or data state was recovered. Offline behavioral tests run with
+mocks only:
+`deploy/tools/debug-trial-test.sh`.
 
 ## Routine operation and persistence
 

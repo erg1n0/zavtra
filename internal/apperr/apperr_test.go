@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strings"
 	"testing"
 
 	"energy-mk/internal/apperr"
@@ -204,5 +205,35 @@ func TestClassAttr(t *testing.T) {
 	}
 	if attr.Value.Kind() != slog.KindString {
 		t.Errorf("ClassAttr kind = %v, want string", attr.Value.Kind())
+	}
+}
+
+func TestOperation(t *testing.T) {
+	tests := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{"nil", nil, ""},
+		{"plain", errors.New("boom"), ""},
+		{"sentinel", apperr.ErrSourceUnavailable, ""},
+		{"source", &apperr.SourceError{Source: "ranok", Op: "fetch", Err: apperr.ErrSourceUnavailable}, "fetch"},
+		{"wrapped source", fmt.Errorf("round: %w", &apperr.SourceError{Source: "ranok", Op: "poll", Err: apperr.ErrSourceUnavailable}), "poll"},
+		{"empty op", &apperr.SourceError{Source: "ranok", Err: apperr.ErrSourceUnavailable}, ""},
+		{"raw text op", &apperr.SourceError{Source: "ranok", Op: "fetch failed: secret-token", Err: apperr.ErrSourceUnavailable}, ""},
+		{"newline op", &apperr.SourceError{Source: "ranok", Op: "fetch\ninjected", Err: apperr.ErrSourceUnavailable}, ""},
+		{"unbounded op", &apperr.SourceError{Source: "ranok", Op: strings.Repeat("a", 33), Err: apperr.ErrSourceUnavailable}, ""},
+		{"delivery only", &apperr.DeliveryError{IntentKey: "intent-1", Attempt: 1, Class: "transport", Err: apperr.ErrRateLimited}, ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			got := apperr.Operation(tt.err)
+			if got != tt.want {
+				t.Fatalf("Operation(%v) = %q, want %q", tt.err, got, tt.want)
+			}
+			if strings.Contains(got, "secret") || strings.Contains(got, "\n") {
+				t.Fatalf("Operation returned raw text %q", got)
+			}
+		})
 	}
 }

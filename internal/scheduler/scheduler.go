@@ -255,11 +255,11 @@ func (s *Scheduler) runOnce(ctx context.Context, spec jobSpec) {
 		if ctx.Err() != nil {
 			return
 		}
-		s.log.Error("acquire scheduler lease failed",
-			logging.AttrComponent, spec.component,
-			logging.AttrLease, spec.lease,
-			"error", err.Error(),
-			apperr.ClassAttr(err),
+		logging.EmitContext(ctx, s.log, slog.LevelError, logging.MsgSchedulerLeaseFailed,
+			logging.Component("scheduler"),
+			logging.Stage("lease"),
+			logging.Operation("update"),
+			logging.ErrorClass(apperr.Class(err)),
 		)
 		return
 	}
@@ -288,7 +288,7 @@ func (s *Scheduler) runJob(ctx context.Context, spec jobSpec) {
 		Lease:     spec.lease,
 		StartedAt: s.clk.Now().UTC(),
 	}
-	log := logging.WithJob(logging.WithComponent(s.log, spec.component), cycle.JobID)
+	log := logging.WithJob(s.log, cycle.JobID)
 	started := time.Now()
 
 	if err := spec.job.Run(ctx, cycle); err != nil {
@@ -300,18 +300,22 @@ func (s *Scheduler) runJob(ctx context.Context, spec jobSpec) {
 			log.Debug("scheduler round skipped; refresh lease held elsewhere", logging.AttrLease, spec.lease)
 			return
 		}
-		log.Error("scheduler round failed",
-			logging.AttrLease, spec.lease,
-			"error", err.Error(),
-			apperr.ClassAttr(err),
-			"duration_ms", time.Since(started).Milliseconds(),
-		)
+		fields := []logging.Field{
+			logging.Component("scheduler"),
+			logging.Stage("job"),
+			logging.ErrorClass(apperr.Class(err)),
+			logging.DurationMS(time.Since(started).Milliseconds()),
+		}
+		if operation := apperr.Operation(err); operation != "" {
+			fields = append(fields, logging.Operation(operation))
+		}
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgSchedulerRoundFailed, fields...)
 		return
 	}
-	log.Debug("scheduler round completed",
-		logging.AttrLease, spec.lease,
-		"duration_ms", time.Since(started).Milliseconds(),
-	)
+	if log.Enabled(ctx, slog.LevelDebug) {
+		logging.EmitContext(ctx, log, slog.LevelDebug, logging.MsgJobRoundCompleted,
+			logging.Component("scheduler"), logging.Stage("job"), logging.Duration(time.Since(started)))
+	}
 }
 
 func (s *Scheduler) acquire(ctx context.Context, lease string, ttl time.Duration) (bool, error) {
@@ -330,7 +334,12 @@ func (s *Scheduler) release(lease string) {
 	if err := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
 		return store.Release(ctx, tx, lease, s.owner)
 	}); err != nil {
-		s.log.Warn("release scheduler lease failed", logging.AttrLease, lease, "error", err.Error())
+		logging.Emit(s.log, slog.LevelWarn, logging.MsgSchedulerLeaseFailed,
+			logging.Component("scheduler"),
+			logging.Stage("lease"),
+			logging.Operation("update"),
+			logging.ErrorClass(apperr.Class(err)),
+		)
 	}
 }
 

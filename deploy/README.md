@@ -136,6 +136,162 @@ Scoped syntax check:
 bash -n deploy/update-bot.sh
 ```
 
+## Controlled debug trial (operator-run)
+
+`deploy/debug-trial.sh` is the single entry point for the controlled
+`ENERGYMK_LOG_LEVEL=debug` trial. The procedure is **user-run** and needs
+separate explicit authorization for the enable and restore mutation groups; an
+agent does not execute it. It changes only the single `ENERGYMK_LOG_LEVEL`
+env-file entry, keeps the running bot image frozen under a private
+`rollback-<UTC stamp>-<pid>-<random>` tag, and never uses, starts from, pulls, builds, or retags
+`localhost/energymk:latest`. It never opens the database and needs no database
+backup or migration.
+
+```sh
+deploy/debug-trial.sh status                       # paths, stage, pin (no values)
+deploy/debug-trial.sh run                          # typed ENABLE and RESTORE
+deploy/debug-trial.sh run --yes-enable --yes-restore  # non-interactive
+```
+
+Actions: `run` (default), `preflight`, `enable`, `verify`, `restore`, `status`.
+`run` with a TTY requires the operator to type `ENABLE` before the first
+mutation and `RESTORE` before the final one; it refuses to start without a TTY
+unless both `--yes-enable` and `--yes-restore` are given. If `RESTORE` is
+declined, debug stays enabled and the script prints the state directory and the
+exact `deploy/debug-trial.sh restore` command.
+
+### What it does
+
+1. **Read-only level check.** Reads the running effective level with
+   `podman exec <bot> printenv ENERGYMK_LOG_LEVEL` (non-zero means absent) and
+   independently extracts the bot's `ENERGYMK_LOG_LEVEL` from the
+   provider-rendered configuration. When the provider leaves `env_file` entries
+   unexpanded (as `podman-compose` does), the script reads the bot's declared
+   env-file paths itself, with the last entry taking precedence. Both observed
+   levels are normalized with trim, lower case, and absent-or-empty meaning
+   `info`; the resolved configuration and environment values are never printed.
+   Any drift stops before a state file, tag, override, or env change exists.
+2. **Already debug.** If the normalized running level is `debug` (and both
+   observed levels agree), the script creates and mutates nothing, verifies
+   that at least one of the five diagnostic message names appears in filtered
+   logs, then checks bot health, `/readyz` readiness/migrations, and
+   certificate-checked HTTPS. It reports `already debug; no trial mutation` and
+   exits 0.
+3. **Preflight (local state only).** Records the bot/proxy container and image
+   IDs, pins the running bot image ID under `<repo>:rollback-<UTC stamp>-<pid>-<random>`
+   (refusing a pin name that already resolves), and saves the exact env-file
+   bytes in a private state directory. The canonical state path must be outside
+   the repository, OpenSpec store, and deployment data; an existing state path
+   must be a real directory owned by the current user with mode 0700, and its
+   `state` file mode 0600, or the script refuses to read it. It records the
+   original mode/owner, key count, and a SHA-256 of the file with the
+   `ENERGYMK_LOG_LEVEL` line removed. It creates a mode-0600 override containing
+   only `services.bot.image` pinned to the frozen reference, then proves without
+   starting anything that the merged bot image is the pin, the merged
+   configuration with the bot image normalized is byte-identical to the
+   repository-only rendering, the pin resolves to the frozen image ID, and
+   Compose `up` supports `--no-build` and `--pull=never`. Duplicate
+   `ENERGYMK_LOG_LEVEL` entries fail here, before mutation.
+4. **Enable.** Requires stage `ready`, rechecks drift, the pin, and that the
+   current env file is byte-identical to the saved snapshot (a change made after
+   preflight is refused without overwriting), then changes only the single saved
+   `ENERGYMK_LOG_LEVEL` entry (preserving prefix, quoting, CR/line ending, and
+   appending exactly one line when it was absent) and atomically replaces the
+   env file with the original mode/owner.
+   It verifies the filtered digest, byte equality outside that entry,
+   mode/owner, and key count, then force-recreates only the bot with
+   `up -d --no-deps --no-build --pull=never --force-recreate bot`. The bot is
+   recreated rather than restarted because `env_file` is container
+   configuration. It verifies the image ID, health, `/readyz`
+   readiness/migrations, and that the running effective level is `debug`.
+5. **Verify.** Waits one configured poll interval, counts `"level":"DEBUG"` and
+   the five diagnostic message names from filtered logs only, and requires at
+   least one diagnostic message. It then restarts the proxy, verifies
+   proxy-to-bot name resolution and health, and verifies certificate-checked
+   HTTPS `/healthz` and `/readyz`. `-k` is never used.
+6. **Restore.** Requires stage `enabled` or `verified`, then verifies the
+   current file still matches the saved snapshot outside `ENERGYMK_LOG_LEVEL`
+   and the original mode/owner. If another env change was made during the trial,
+   restore refuses and leaves that change and the private state intact. Otherwise
+   it restores the exact saved bytes (or exact absence) atomically, verifies
+   byte equality with `cmp`, the filtered digest, mode/owner, and key count, and
+   rechecks the pin. It captures the log boundary immediately before
+   force-recreating only the bot the same way, verifies image
+   ID/health/readiness/migrations, compares the normalized running effective
+   level with the preflight level, waits one poll interval and requires zero new
+   `"level":"DEBUG"` records since that boundary, then refreshes the proxy and
+   re-verifies proxy-to-bot and TLS. Only on success does it remove the override
+   and private state.
+
+### Safety and failure behavior
+
+- Both recreations run the absolute repository Compose file from the deploy
+  directory with `-p deploy` and `--env-file`, plus the protected override.
+  `--project-directory` is not used because `podman-compose` does not accept
+  it; every start names the pinned image and uses `--pull=never --no-build`.
+  The mutable tag is never a start reference.
+- A level drift or preflight failure performs no service mutation and removes
+  the local state, override, and pin it created. An unsafe or non-canonical
+  state path is refused rather than read.
+- An enable failure before bot recreation restores the saved env bytes and
+  leaves stage `ready` for a retry.
+- Any failure after bot recreation leaves the debug-enabled container running,
+  keeps the private state, pin, and override, refreshes the proxy when the
+  recreated bot is running, prints the state directory and
+  `deploy/debug-trial.sh restore`, and exits non-zero. It never rolls back
+  automatically, never pulls/builds/retags, and never resets credentials.
+- A restore failure after recreation keeps the private state and override and
+  prints the state path without printing file contents.
+- A failed `up` that leaves the old container running is not treated as an
+  enabled trial; the saved env bytes are restored and the stage stays `ready`.
+- Restore never overwrites an env file that changed outside
+  `ENERGYMK_LOG_LEVEL` after preflight; it reports the state path so the
+  operator can resolve the conflict.
+
+### Requirements and test seams
+
+Rootless Podman with the `podman compose` provider, `curl`, `awk`, `grep`,
+`sort`, `sha256sum`, `mktemp`, `date`, `sleep`, `stat`, `cmp`, and `perl`. The
+bot and proxy must be running, and the mkcert CA must be readable at
+`~/.local/share/mkcert/rootCA.pem` (or set `ENERGYMK_DEBUG_TLS_CA`); an empty CA
+is a hard failure.
+
+Nonsecret overrides for fixtures and tests; keep the defaults in production:
+
+| `ENERGYMK_DEBUG_ENV_FILE` | deployment env file (default `/opt/deploy/energy-mk/.env`) |
+| `ENERGYMK_DEBUG_ENDPOINT` | approved HTTPS endpoint |
+| `ENERGYMK_DEBUG_TLS_CA` | CA file; defaults to the readable mkcert CA |
+| `ENERGYMK_DEBUG_BOT_CONTAINER` / `..._PROXY_CONTAINER` | container names |
+| `ENERGYMK_DEBUG_BOT_IMAGE` | repository prefix used only for the pin tag |
+| `ENERGYMK_DEBUG_OVERRIDE` | protected Compose override path |
+| `ENERGYMK_DEBUG_STATE_ROOT` / `..._STATE_DIR` | private state location |
+| `ENERGYMK_DEBUG_POLL_WAIT` / `..._HEALTH_TIMEOUT` | bounded waits in seconds (300 / 150) |
+| `PODMAN`, `COMPOSE`, `CURL`, `AWK`, `GREP`, `SORT`, `SHA256SUM`, `MKTEMP`, `DATE`, `SLEEP`, `STAT`, `CMP`, `PERL` | command overrides for mocks |
+
+For behavioral tests without live services, prepend a mock command directory to
+`PATH` or set the command overrides and point the path overrides at a fixture
+tree. Do not run a real trial merely to test the script.
+
+Scoped syntax check and offline harness:
+
+```sh
+bash -n deploy/debug-trial.sh deploy/tools/debug-trial-test.sh
+deploy/tools/debug-trial-test.sh
+```
+
 ## Administrator password reset
 
 See [admin/README.md](admin/README.md) for `deploy/admin/reset-password.sh`.
+
+## Failed-build storage cleanup (operator-run)
+
+`deploy/cleanup-dnem-build-cache.sh` inventories the single untagged failed
+image layer and rebuildable caches by default; `--apply` deletes them after one
+`[y/N]` confirmation. See [cleanup-dnem-build-cache.md](cleanup-dnem-build-cache.md).
+
+## Approved obsolete-artifact cleanup (operator-run)
+
+`deploy/cleanup-approved-resources.sh` inventories three approved tagged
+images, their proven-exclusive intermediates, two approved volumes and one
+disposable temp tree by default; `--apply` deletes only those after one
+`[y/N]` confirmation. See [cleanup-approved-resources.md](cleanup-approved-resources.md).

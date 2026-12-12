@@ -178,6 +178,8 @@ type fakeStore struct {
 	intents     map[string]alert.Intent
 	inserted    []alert.Intent
 	cancelled   []string
+	rekeyed     []string
+	reserved    map[string]bool
 	insertError error
 }
 
@@ -237,6 +239,29 @@ func (f *fakeStore) Cancel(_ context.Context, keys []string) error {
 		f.cancelled = append(f.cancelled, key)
 	}
 	return nil
+}
+
+// Reserved mirrors the store's semantic reservation seam: reserved records
+// committed accepted or uncertain decisions keyed "kind|subject".
+func (f *fakeStore) Reserved(_ context.Context, _ string, kind alert.Kind, subject string) (bool, error) {
+	return f.reserved[string(kind)+"|"+subject], nil
+}
+
+func (f *fakeStore) RekeyPrewarning(_ context.Context, previous, revised alert.Intent) (alert.RekeyOutcome, error) {
+	intent, ok := f.intents[previous.DedupKey]
+	if !ok || intent.State != alert.StatePending {
+		return alert.RekeyUnchanged, nil
+	}
+	if f.reserved[string(revised.Kind)+"|"+revised.SemanticSubject] {
+		intent.State = alert.StateCancelled
+		f.intents[previous.DedupKey] = intent
+		f.cancelled = append(f.cancelled, previous.DedupKey)
+		return alert.RekeySuperseded, nil
+	}
+	revised.State = alert.StatePending
+	f.intents[previous.DedupKey] = revised
+	f.rekeyed = append(f.rekeyed, revised.DedupKey)
+	return alert.RekeyRefreshed, nil
 }
 
 func (f *fakeStore) pending() []alert.Intent {
@@ -339,6 +364,13 @@ func TestPrewarningAtConfiguredLeadTime(t *testing.T) {
 	intent := pending[0]
 	if intent.Kind != alert.KindPrewarning {
 		t.Fatalf("kind = %s, want %s", intent.Kind, alert.KindPrewarning)
+	}
+	if intent.PlannedFacts.Basis != "configured_lead" || intent.PlannedFacts.Trigger != "prewarning" ||
+		!intent.PlannedFacts.TriggerAt.Equal(now) || !intent.PlannedFacts.EventStartAt.Equal(iv.Start) ||
+		!intent.PlannedFacts.EventEndAt.Equal(iv.End) || intent.PlannedFacts.Source != string(testSource) ||
+		intent.PlannedFacts.Region != string(testRegion) || intent.PlannedFacts.Operator != string(testOperator) ||
+		intent.PlannedFacts.Queue != string(testQueue) || intent.PlannedFacts.Date != label {
+		t.Errorf("incorrect prewarning provenance: %+v", intent.PlannedFacts)
 	}
 	if !intent.NotBefore.Equal(now) {
 		t.Errorf("not_before = %s, want %s", intent.NotBefore, now)
@@ -509,6 +541,9 @@ func TestCombinedLateWarningWhenLeadTimeMissed(t *testing.T) {
 	if pending[0].Kind != alert.KindLateWarning {
 		t.Fatalf("kind = %s, want %s", pending[0].Kind, alert.KindLateWarning)
 	}
+	if facts := pending[0].PlannedFacts; facts.Basis != "interval_start" || !facts.TriggerAt.Equal(now) {
+		t.Errorf("late warning provenance = %+v, want evaluation instant", facts)
+	}
 	if !pending[0].ExpiresAt.Equal(iv.End) {
 		t.Errorf("expires_at = %s, want %s", pending[0].ExpiresAt, iv.End)
 	}
@@ -582,6 +617,25 @@ func TestMovedIntervalCancelsObsoleteWarning(t *testing.T) {
 	}
 	if payload := decode(t, movedWarnings[0]); payload.Primary.StartLocal != "15:00" {
 		t.Errorf("moved warning start = %s, want 15:00", payload.Primary.StartLocal)
+	}
+}
+
+func TestRevisionWithShortYellowCancelsPendingPrewarning(t *testing.T) {
+	now := at(t, "2026-11-17", "13:45")
+	label := "2026-11-17"
+	red := interval("red", label, "14:00", "15:00", model.CertaintyDefinite)
+	h := newHarness(t, now, defaultProfile(), scheduledSnapshot(label, now, red))
+	h.run(t)
+	if len(h.store.byKind(alert.KindPrewarning)) != 1 {
+		t.Fatal("expected initial prewarning")
+	}
+
+	h.clock.Advance(time.Minute)
+	yellow := interval("yellow", label, "13:56", "14:00", model.CertaintyPossible)
+	h.schedules.snapshots[testQueue] = []model.Snapshot{scheduledSnapshot(label, h.clock.Now(), yellow, red)}
+	h.run(t)
+	if got := h.store.byKind(alert.KindPrewarning); len(got) != 0 {
+		t.Fatalf("obsolete prewarning remains pending: %+v", got)
 	}
 }
 
@@ -1060,16 +1114,13 @@ func TestQuietPrewindowCarriesDateLabelAndWindowIdentity(t *testing.T) {
 	h.run(t)
 	wantStart := at(t, "2026-11-17", "22:00")
 	wantEnd := at(t, "2026-11-18", "06:00")
-	if len(views.views) != 2 {
-		t.Fatalf("boundary views = %d, want today and tomorrow", len(views.views))
+	if len(views.views) != 1 {
+		t.Fatalf("boundary views = %d, want tomorrow only", len(views.views))
 	}
-	for i, view := range views.views {
-		if view.Profile.ID != profile.ID || !view.Start.Equal(wantStart) || !view.End.Equal(wantEnd) || !view.Pre {
-			t.Errorf("view %d = %+v, want profile and occurrence identity", i, view)
-		}
-	}
-	if views.views[0].DateLabel != "2026-11-17" || views.views[1].DateLabel != "2026-11-18" {
-		t.Fatalf("boundary view dates = %q, %q", views.views[0].DateLabel, views.views[1].DateLabel)
+	view := views.views[0]
+	if view.Profile.ID != profile.ID || !view.Start.Equal(wantStart) || !view.End.Equal(wantEnd) || !view.Pre ||
+		view.DateLabel != "2026-11-18" || !view.Tomorrow {
+		t.Errorf("boundary view = %+v, want tomorrow and occurrence identity", view)
 	}
 }
 
@@ -1195,17 +1246,62 @@ func (r *recordingBoundaryViews) Materialize(_ context.Context, view alert.Bound
 	return nil
 }
 
-func TestQuietBoundaryRequestsBothViewsWithoutOverlap(t *testing.T) {
+func TestQuietPrewindowNeverSubstitutesTodayForUnavailableTomorrow(t *testing.T) {
 	now := at(t, "2026-11-17", "21:55")
 	profile := defaultProfile()
 	profile.Settings.Quiet = &alert.QuietWindow{StartMinute: 22 * 60, EndMinute: 8 * 60}
-	h := newHarness(t, now, profile, emptySnapshot("2026-11-17", now))
+	h := newHarness(t, now, profile, emptySnapshot("2026-11-17", now), unpublishedSnapshot("2026-11-18", now))
 	views := &recordingBoundaryViews{}
 	h.evaluator.SetBoundaryMaterializer(views)
 	h.run(t)
-	if len(views.views) != 2 || views.views[0].DateLabel != "2026-11-17" || views.views[0].Tomorrow ||
-		views.views[1].DateLabel != "2026-11-18" || !views.views[1].Tomorrow {
-		t.Fatalf("boundary views = %+v, want today then tomorrow", views.views)
+	if len(views.views) != 1 || views.views[0].DateLabel != "2026-11-18" || !views.views[0].Tomorrow || !views.views[0].Pre {
+		t.Fatalf("boundary views = %+v, want only the tomorrow opportunity", views.views)
+	}
+}
+
+func TestPostQuietBoundaryKeepsDayViewAndProfileGates(t *testing.T) {
+	tests := []struct {
+		name string
+		time string
+		edit func(*alert.Profile)
+		want bool
+	}{
+		{name: "window end", time: "08:00", want: true},
+		{name: "within grace", time: "08:10", want: true},
+		{name: "during quiet", time: "07:59"},
+		{name: "after grace", time: "08:16"},
+		{name: "notifications disabled", time: "08:00", edit: func(p *alert.Profile) { p.NotificationsEnabled = false }},
+		{name: "paused", time: "08:00", edit: func(p *alert.Profile) { p.Pause.Active = true }},
+		{name: "deletion requested", time: "08:00", edit: func(p *alert.Profile) { p.DeletionRequested = true }},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			now := at(t, "2026-11-17", tt.time)
+			profile := defaultProfile()
+			profile.Settings.Quiet = &alert.QuietWindow{StartMinute: 22 * 60, EndMinute: 8 * 60}
+			if tt.edit != nil {
+				tt.edit(&profile)
+			}
+			h := newHarness(t, now, profile, emptySnapshot("2026-11-17", now))
+			views := &recordingBoundaryViews{}
+			h.evaluator.SetBoundaryMaterializer(views)
+			h.run(t)
+			if !tt.want {
+				if len(views.views) != 0 {
+					t.Fatalf("boundary views = %+v, want none", views.views)
+				}
+				return
+			}
+			if len(views.views) != 1 {
+				t.Fatalf("boundary views = %+v, want one day view", views.views)
+			}
+			view := views.views[0]
+			if view.DateLabel != "2026-11-17" || view.Pre || view.Tomorrow ||
+				view.Profile.ID != profile.ID || !view.Start.Equal(at(t, "2026-11-16", "22:00")) ||
+				!view.End.Equal(at(t, "2026-11-17", "08:00")) {
+				t.Errorf("boundary view = %+v, want current day and quiet occurrence", view)
+			}
+		})
 	}
 }
 

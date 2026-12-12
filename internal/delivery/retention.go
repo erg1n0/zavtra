@@ -11,18 +11,20 @@ import (
 )
 
 // RetentionPolicy controls delivery-record and aggregate retention. A zero
-// duration selects the approved defaults.
+// duration or minimum selects the approved defaults.
 type RetentionPolicy struct {
 	DeliveryRetention  time.Duration
 	AggregateRetention time.Duration
+	MinGroup           int
 }
 
-// DefaultRetentionPolicy returns 180-day delivery records and 24-month
-// anonymized aggregates.
+// DefaultRetentionPolicy returns 180-day delivery records and 730-day
+// anonymized aggregates, with a five-person minimum.
 func DefaultRetentionPolicy() RetentionPolicy {
 	return RetentionPolicy{
 		DeliveryRetention:  180 * 24 * time.Hour,
 		AggregateRetention: 730 * 24 * time.Hour,
+		MinGroup:           5,
 	}
 }
 
@@ -34,17 +36,23 @@ func (p RetentionPolicy) normalized() (RetentionPolicy, error) {
 	if p.AggregateRetention <= 0 {
 		p.AggregateRetention = defaults.AggregateRetention
 	}
+	if p.MinGroup <= 0 {
+		p.MinGroup = defaults.MinGroup
+	}
 	if p.DeliveryRetention < 24*time.Hour {
 		return p, fmt.Errorf("delivery: delivery retention below one day")
 	}
 	if p.AggregateRetention < 24*time.Hour {
 		return p, fmt.Errorf("delivery: aggregate retention below one day")
 	}
+	if p.MinGroup < 2 {
+		return p, fmt.Errorf("delivery: aggregate minimum group below two")
+	}
 	return p, nil
 }
 
-// Retention purges user-linked delivery records and expires anonymized
-// aggregates. Aggregates contain no user or chat identifiers by schema.
+// Retention purges user-linked notification records and expires qualified
+// anonymized aggregate contributions in bounded resumable passes.
 type Retention struct {
 	db    *sql.DB
 	clock clock.Clock
@@ -61,77 +69,42 @@ func NewRetention(db *sql.DB, source clock.Clock) (*Retention, error) {
 	return &Retention{db: db, clock: source}, nil
 }
 
-// RetentionReport summarises one purge pass.
+// RetentionReport summarises one bounded purge pass.
 type RetentionReport struct {
-	Aggregated         int
-	DeliveriesRemoved  int
-	DeletedUsersPurged int
-	AggregatesRemoved  int
+	Aggregated          int
+	DeliveriesRemoved   int
+	DeletedUsersPurged  int
+	AggregatesRemoved   int
+	IntentsRemoved      int
+	AttemptsRemoved     int
+	SuppressionsRemoved int
+	Mutations           int
 }
 
-// Purge aggregates then removes delivery records older than the retention
-// period, removes records of users with a completed deletion regardless of
-// age, and expires old aggregates.
+// Purge uses a single clock reading to derive the cutoff and expiry for its
+// bounded transaction. Deletion-request completion remains a privacy operation.
 func (r *Retention) Purge(ctx context.Context, policy RetentionPolicy) (RetentionReport, error) {
-	var report RetentionReport
 	policy, err := policy.normalized()
-	if err != nil {
-		return report, err
-	}
-	now := r.clock.Now().UTC().Truncate(time.Second)
-	deliveryCutoff := formatTime(now.Add(-policy.DeliveryRetention))
-	aggregateExpiry := formatTime(now.Add(policy.AggregateRetention))
-
-	err = store.WithTx(ctx, r.db, func(tx *sql.Tx) error {
-		aggregated, err := tx.ExecContext(ctx, `
-INSERT INTO aggregates(period,metric,region_id,operator_id,queue_key,count,expires_at)
-SELECT substr(d.updated_at,1,7), d.state, COALESCE(p.region_id,''), COALESCE(p.operator_id,''), COALESCE(p.queue_key,''), COUNT(*), ?
-FROM deliveries d
-JOIN intents i ON i.id = d.intent_id
-LEFT JOIN profiles p ON p.id = i.profile_id
-WHERE d.state IN ('sent','failed','uncertain','cancelled','skipped','blocked')
-  AND d.updated_at < ?
-GROUP BY substr(d.updated_at,1,7), d.state, COALESCE(p.region_id,''), COALESCE(p.operator_id,''), COALESCE(p.queue_key,'')
-ON CONFLICT(period,metric,region_id,operator_id,queue_key)
-DO UPDATE SET count = aggregates.count + excluded.count, expires_at = excluded.expires_at`,
-			aggregateExpiry, deliveryCutoff)
-		if err != nil {
-			return fmt.Errorf("derive delivery aggregates: %w", store.Translate(err))
-		}
-		if n, err := aggregated.RowsAffected(); err == nil {
-			report.Aggregated = int(n)
-		}
-
-		removed, err := tx.ExecContext(ctx, `
-DELETE FROM intents WHERE created_at < ? AND state IN ('sent','failed','uncertain','cancelled','expired','skipped','blocked')`,
-			deliveryCutoff)
-		if err != nil {
-			return fmt.Errorf("purge delivery records: %w", store.Translate(err))
-		}
-		if n, err := removed.RowsAffected(); err == nil {
-			report.DeliveriesRemoved = int(n)
-		}
-
-		deleted, err := tx.ExecContext(ctx, `
-DELETE FROM intents WHERE user_id IN (SELECT id FROM users WHERE deletion_requested = 1)`)
-		if err != nil {
-			return fmt.Errorf("purge deleted user records: %w", store.Translate(err))
-		}
-		if n, err := deleted.RowsAffected(); err == nil {
-			report.DeletedUsersPurged = int(n)
-		}
-
-		expired, err := tx.ExecContext(ctx, `DELETE FROM aggregates WHERE expires_at IS NOT NULL AND expires_at < ?`, formatTime(now))
-		if err != nil {
-			return fmt.Errorf("purge aggregates: %w", store.Translate(err))
-		}
-		if n, err := expired.RowsAffected(); err == nil {
-			report.AggregatesRemoved = int(n)
-		}
-		return nil
-	})
 	if err != nil {
 		return RetentionReport{}, err
 	}
-	return report, nil
+	now := r.clock.Now().UTC().Truncate(time.Second)
+	report, err := store.CleanupNotificationHistory(ctx, r.db, store.NotificationCleanupPolicy{
+		Now:                now,
+		Cutoff:             now.Add(-policy.DeliveryRetention),
+		AggregateExpiresAt: now.Add(policy.AggregateRetention),
+		MinGroup:           policy.MinGroup,
+	})
+	if err != nil {
+		return RetentionReport{}, fmt.Errorf("delivery: purge notification history: %w", err)
+	}
+	return RetentionReport{
+		Aggregated:          report.AggregatesCreated,
+		DeliveriesRemoved:   report.DeliveriesRemoved,
+		IntentsRemoved:      report.RootsRemoved,
+		AttemptsRemoved:     report.AttemptsRemoved,
+		SuppressionsRemoved: report.SuppressionsRemoved,
+		AggregatesRemoved:   report.AggregatesRemoved,
+		Mutations:           report.Mutations,
+	}, nil
 }

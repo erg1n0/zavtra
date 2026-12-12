@@ -653,8 +653,10 @@ func (r *Router) requestDeletion(ctx context.Context, userID identity.UserID) (D
 		return r.profiles.RequestDeletion(ctx, userID)
 	}
 	status := DeletionStatus{Requested: true}
+	var committedProfiles MenuProfiles
 	err := r.menus.menus.Transact(ctx, func(tx *sql.Tx) error {
-		got, err := profiles.WithTx(tx).RequestDeletion(ctx, userID)
+		committedProfiles = profiles.WithTx(tx)
+		got, err := committedProfiles.RequestDeletion(ctx, userID)
 		if err != nil {
 			return err
 		}
@@ -664,6 +666,7 @@ func (r *Router) requestDeletion(ctx context.Context, userID identity.UserID) (D
 	if err != nil {
 		return DeletionStatus{}, err
 	}
+	emitProfileCommit(ctx, committedProfiles)
 	return status, nil
 }
 
@@ -689,8 +692,10 @@ func (r *Router) writeWithMenuExpiry(ctx context.Context, userID identity.UserID
 	}
 	now := r.clock.Now().UTC()
 	var view ProfileView
+	var committedProfiles MenuProfiles
 	err := r.menus.menus.Transact(ctx, func(tx *sql.Tx) error {
-		bound, ok := profiles.WithTx(tx).(Profiles)
+		committedProfiles = profiles.WithTx(tx)
+		bound, ok := committedProfiles.(Profiles)
 		if !ok {
 			return fmt.Errorf("telegram router: transaction-bound profiles do not implement Profiles")
 		}
@@ -707,6 +712,7 @@ func (r *Router) writeWithMenuExpiry(ctx context.Context, userID identity.UserID
 	if err != nil {
 		return ProfileView{}, err
 	}
+	emitProfileCommit(ctx, committedProfiles)
 	return view, nil
 }
 

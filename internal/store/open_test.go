@@ -29,13 +29,12 @@ func TestOpenConnectsAndMigratesIdempotently(t *testing.T) {
 	if mode != "wal" {
 		t.Fatalf("journal mode = %q", mode)
 	}
-	var count int
-	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
+	var applied int
+	if err := db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version='016_dnem_publication.sql'").Scan(&applied); err != nil {
 		t.Fatal(err)
 	}
-	const wantMigrations = 14
-	if count != wantMigrations {
-		t.Fatalf("migration count = %d, want %d", count, wantMigrations)
+	if applied != 1 {
+		t.Fatal("required embedded DnEM publication migration is missing")
 	}
 }
 

@@ -3,7 +3,9 @@ package app
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -15,10 +17,12 @@ import (
 	"time"
 
 	"energy-mk/internal/alert"
+	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/config"
 	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/privacy"
 	"energy-mk/internal/profile"
 	"energy-mk/internal/schedule/model"
@@ -53,11 +57,15 @@ type PipelineDeps struct {
 
 // Pipeline owns the wired dependencies for one running bot process.
 type Pipeline struct {
-	cfg    config.Config
-	db     *sql.DB
-	clock  clock.Clock
-	http   *http.Client
-	logger *slog.Logger
+	cfg            config.Config
+	db             *sql.DB
+	clock          clock.Clock
+	http           *http.Client
+	logger         *slog.Logger
+	scheduledTicks func(time.Duration) (<-chan time.Time, func())
+	// diagnostics owns the bounded transition memory for debug-only source
+	// diagnostics. It never changes ingestion, selection, or delivery outcomes.
+	diagnostics *sourceDiagnostics
 
 	thresholds ranok.Thresholds
 	regions    *source.RegionRegistry
@@ -103,12 +111,15 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	if logger == nil {
 		logger = slog.New(slog.DiscardHandler)
 	}
-	// Delivery and announcement logs stay discarded: their identifiers are
-	// unrelated to reply diagnostics, and enabling them here would widen the
-	// process's existing log surface.
-	deliveryLogger := slog.New(slog.DiscardHandler)
+	// Delivery logs stay discarded except the fixed, allowlisted lifecycle
+	// records. The narrow handler rebuilds each one from an identifier-free
+	// attribute set and forwards it through the process logger; the raw
+	// outbox and fan-out surfaces remain off.
+	deliveryLogger := newDeliveryDiagnostics(logger)
+	fanoutLogger := slog.New(slog.DiscardHandler)
 
-	p := &Pipeline{cfg: d.Config, db: d.DB, clock: now, http: httpClient, logger: logger}
+	diagnostics := newSourceDiagnostics(logger, now)
+	p := &Pipeline{cfg: d.Config, db: d.DB, clock: now, http: httpClient, logger: logger, diagnostics: diagnostics}
 
 	regions, err := source.NewRegionRegistry(source.DefaultRegions())
 	if err != nil {
@@ -143,7 +154,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		baseURL = value
 	}
 	client, err := miyinvertor.NewClient(baseURL,
-		miyinvertor.WithHTTPClient(httpClient), miyinvertor.WithNow(now.Now))
+		miyinvertor.WithHTTPClient(httpClient), miyinvertor.WithNow(now.Now), miyinvertor.WithLogger(logger))
 	if err != nil {
 		return nil, fmt.Errorf("app: build miyinvertor client: %w", err)
 	}
@@ -158,7 +169,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		operators, err = source.NewOperatorRegistry(plugin)
 	case config.ScheduleSourceOfficialMiyinvertor:
 		official, buildErr := offenergy.NewClient(officialBaseURL(d.Config),
-			offenergy.WithHTTPClient(httpClient), offenergy.WithNow(now.Now))
+			offenergy.WithHTTPClient(httpClient), offenergy.WithNow(now.Now), offenergy.WithLogger(logger))
 		if buildErr != nil {
 			return nil, fmt.Errorf("app: build official source: %w", buildErr)
 		}
@@ -169,6 +180,8 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	if err != nil {
 		return nil, fmt.Errorf("app: build operator registry: %w", err)
 	}
+
+	operators = operators.WithLogger(logger)
 
 	thresholds := ranok.Thresholds{FetchRecency: d.Config.FetchRecency, MaxPublicationAge: d.Config.MaxPublicationAge}
 	if thresholds.FetchRecency <= 0 {
@@ -190,6 +203,9 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		emergency:    &emergencyEvidenceRecorder{db: d.DB},
 		thresholds:   thresholds,
 		source:       p.source,
+		logger:       logger,
+		historyDB:    d.DB,
+		diagnostics:  diagnostics,
 	}
 
 	refresh, err := NewRefreshService(RefreshServiceOptions{
@@ -203,7 +219,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	}
 	p.refresh = refresh
 
-	profiles, err := newProfileService(d.DB, now, p.source)
+	profiles, err := newProfileServiceWithLogger(d.DB, now, p.source, deliveryLogger)
 	if err != nil {
 		return nil, fmt.Errorf("app: build profile service: %w", err)
 	}
@@ -218,7 +234,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		},
 		&alertProfiles{db: d.DB, pipeline: p},
 		&alertSchedules{pipeline: p},
-		&alertIntents{db: d.DB, clock: now},
+		&alertIntents{db: d.DB, clock: now, log: deliveryLogger},
 		&alertState{db: d.DB, clock: now},
 	)
 	if err != nil {
@@ -240,11 +256,11 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		return nil, fmt.Errorf("app: build batch engine: %w", err)
 	}
 	evaluator.SetBatchEngine(batchEngine)
-	emergency := newEmergencyEvidenceSource(d.DB, now, thresholds.FetchRecency, thresholds.MaxPublicationAge)
+	emergency := newEmergencyEvidenceSource(d.DB, now, thresholds.FetchRecency)
 	evaluator.SetEmergencySource(emergency)
 	batchEngine.SetEmergencySource(emergency)
 
-	api, err := telegram.NewAPI("", d.Config.TelegramBotToken, httpClient)
+	api, err := telegram.NewAPI("", d.Config.TelegramBotToken, httpClient, telegram.WithLogger(logger))
 	if err != nil {
 		return nil, fmt.Errorf("app: build telegram api: %w", err)
 	}
@@ -259,7 +275,11 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	// The deletion lifecycle owns deletion_requests; the Telegram surface
 	// records requests through it so administrators can list and complete them.
 	// This instance is not used for completion and needs no confirmation sender.
-	deletions, err := privacy.New(d.DB, privacy.Options{Clock: now})
+	deletions, err := privacy.New(d.DB, privacy.Options{Clock: now, Logger: deliveryLogger,
+		EmitDecision: func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string) {
+			emitDeliveryDecisions(ctx, deliveryLogger, db, changes, kind)
+		},
+	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build privacy service: %w", err)
 	}
@@ -278,6 +298,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	p.router = router
 
 	recipients := &deliveryRecipients{db: d.DB, clock: now}
+	schedule := &scheduleValidity{pipeline: p, profiles: profiles}
 	deliveryConfig := delivery.DefaultConfig()
 	if d.Config.GlobalSendPerSec > 0 {
 		deliveryConfig.GlobalPerSecond = float64(d.Config.GlobalSendPerSec)
@@ -299,18 +320,23 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	evaluator.SetBoundaryMaterializer(&quietBoundaryMaterializer{pipeline: p, pacer: pacer})
 
 	outbox, err := delivery.NewOutbox(d.DB, delivery.Options{
-		Clock:      now,
-		Sender:     &telegramSender{api: api},
-		Recipients: recipients,
-		Schedule:   &scheduleValidity{pipeline: p, profiles: profiles},
-		Boundary:   &quietBoundaryGuard{pipeline: p},
+		Clock:          now,
+		Sender:         &telegramSender{api: api},
+		Recipients:     recipients,
+		Schedule:       schedule,
+		StrictSchedule: schedule,
+		AttemptStatus:  deliveryAttemptStatus,
+		Boundary:       &quietBoundaryGuard{pipeline: p},
+		Digests:        digestFreshness{},
+		Publications:   publicationFreshness{thresholds: thresholds, now: now.Now},
 		Batch: &batchHook{
-			db:         d.DB,
-			clock:      now,
-			config:     alert.Config{Resolution: d.Config.EvalInterval, RestorationWindow: d.Config.RestorationWindow},
-			emergency:  emergency,
-			thresholds: thresholds,
-			log:        logger,
+			db:          d.DB,
+			clock:       now,
+			config:      alert.Config{Resolution: d.Config.EvalInterval, RestorationWindow: d.Config.RestorationWindow},
+			emergency:   emergency,
+			thresholds:  thresholds,
+			log:         logger,
+			diagnostics: diagnostics,
 		},
 		Logger: deliveryLogger,
 		Config: deliveryConfig,
@@ -325,7 +351,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	fanout, err := delivery.NewFanout(d.DB, delivery.FanoutOptions{
 		Clock:      now,
 		Recipients: recipients,
-		Logger:     deliveryLogger,
+		Logger:     fanoutLogger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build announcement fanout: %w", err)
@@ -350,10 +376,16 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 // invalidation, so interactive scope and lead changes cancel pending alerts in
 // the same transaction as the profile write.
 func newProfileService(db *sql.DB, now clock.Clock, sourceID model.SourceID) (*profile.Service, error) {
+	return newProfileServiceWithLogger(db, now, sourceID, nil)
+}
+
+func newProfileServiceWithLogger(db *sql.DB, now clock.Clock, sourceID model.SourceID, logger *slog.Logger) (*profile.Service, error) {
+	intents := newProfileIntents(db, now)
+	intents.log = logger
 	return profile.New(db, profile.Options{
 		Clock:   now,
 		Source:  sourceID,
-		Intents: newProfileIntents(db, now),
+		Intents: intents,
 	})
 }
 
@@ -386,6 +418,14 @@ func (p *Pipeline) runPollRound(ctx context.Context, scope RefreshScope) error {
 		return err
 	}
 	round := p.poller.PollScope(ctx, scope)
+	duration := p.clock.Now().UTC().Sub(round.StartedAt)
+	p.diagnostics.PollRound(round, duration)
+	for _, result := range round.Results {
+		p.diagnostics.OperatorOutcome(result)
+	}
+	for _, failure := range round.Failures {
+		p.diagnostics.OperatorFailure(failure)
+	}
 	if err := p.adoptPollSelections(ctx, round); err != nil {
 		if ctx.Err() != nil && errors.Is(ctx.Err(), context.Canceled) {
 			return nil
@@ -427,11 +467,73 @@ func (p *Pipeline) adoptPollSelections(ctx context.Context, round OperatorPollRo
 	if len(activations) == 0 {
 		return nil
 	}
-	if _, err := p.outbox.ActivateRegions(ctx, string(p.source), activations); err != nil {
+	result, err := p.outbox.ActivateRegions(ctx, string(p.source), activations)
+	if err != nil {
+		logging.EmitContext(ctx, p.logger, slog.LevelError, logging.MsgSourceSwitchFailed,
+			logging.Component("pipeline"),
+			logging.Stage("select"),
+			logging.Operation("switch"),
+			logging.Source(string(p.source)),
+			logging.Reason("source_switch"),
+			logging.ErrorClass(apperr.Class(err)),
+		)
+		p.diagnostics.SelectionUnavailable(err)
 		return fmt.Errorf("app: adopt accepted poll source: %w", err)
 	}
+	p.emitPollSelections(round, result.Regions)
 	p.invalidateRegionActivation()
 	return nil
+}
+
+// emitPollSelections attributes each committed regional transition. The role
+// and bounded reason come from the configured route and the same round's
+// classified primary failure; an unclassified or missing primary failure uses
+// the unusable reason without a fabricated class.
+func (p *Pipeline) emitPollSelections(round OperatorPollRound, changes []delivery.RegionChange) {
+	for _, change := range changes {
+		if !change.Changed {
+			continue
+		}
+		region := model.RegionID(change.Region)
+		selected := model.SourceID(change.Source)
+		role := source.OperatorRoleFallback
+		reason := "fallback_after_primary_unusable"
+		errorClass := ""
+		if route, ok := p.poller.registry.Route(region, source.CapabilitySchedules); ok && route.Primary.Source != nil {
+			primary := route.Primary.Source.ID()
+			if selected == primary {
+				role = source.OperatorRolePrimary
+				reason = "primary_selected"
+			} else {
+				for _, failure := range round.Failures {
+					if failure.Region == region && failure.Source == primary && failure.ErrorClass != "" {
+						reason = "fallback_after_primary_failure"
+						errorClass = failure.ErrorClass
+						break
+					}
+				}
+			}
+		}
+		p.diagnostics.Selection(region, model.SourceID(change.Previous), selected, role, change.Epoch, reason, errorClass)
+		recorded := reason
+		if recorded == "fallback_after_primary_unusable" {
+			recorded = "fallback_after_primary_failure"
+		}
+		fields := []logging.Field{
+			logging.Component("pipeline"),
+			logging.Stage("select"),
+			logging.Region(change.Region),
+			logging.PreviousSource(change.Previous),
+			logging.Source(change.Source),
+			logging.Role(string(role)),
+			logging.Reason(recorded),
+			logging.Epoch(change.Epoch),
+		}
+		if errorClass != "" {
+			fields = append(fields, logging.ErrorClass(errorClass))
+		}
+		logging.Emit(p.logger, slog.LevelInfo, logging.MsgSourceSwitchCommitted, fields...)
+	}
 }
 
 // ensureActivation commits the source cutover once per process before either
@@ -447,19 +549,61 @@ func (p *Pipeline) ensureActivation(ctx context.Context) error {
 	}
 	var result delivery.ActivationResult
 	var err error
-	if len(p.activation) > 0 {
+	regionActivation := len(p.activation) > 0
+	if regionActivation {
 		result, err = p.outbox.ActivateRegions(ctx, string(p.source), p.activation)
 	} else {
 		result, err = p.outbox.ActivateSource(ctx, string(p.source))
 	}
 	if err != nil {
+		if !errors.Is(err, context.Canceled) {
+			logging.EmitContext(ctx, p.logger, slog.LevelError, logging.MsgSourceSwitchFailed,
+				logging.Component("pipeline"),
+				logging.Stage("activate"),
+				logging.Operation("switch"),
+				logging.Source(string(p.source)),
+				logging.Reason("source_switch"),
+				logging.ErrorClass(apperr.Class(err)),
+			)
+		}
 		return fmt.Errorf("app: activate schedule source %s: %w", p.source, err)
 	}
 	p.activated = true
-	if result.Changed {
-		p.logger.Info("schedule source activated",
-			"source", result.Source, "previous_source", result.Previous, "epoch", result.Epoch,
-			"recovered", result.Recovered, "cancelled", result.Cancelled, "closed_batches", result.ClosedBatches)
+	// A committed region activation reports one record per changed region;
+	// the legacy single-source activation reports one global record.
+	if regionActivation {
+		for _, change := range result.Regions {
+			if !change.Changed {
+				continue
+			}
+			p.diagnostics.Selection(model.RegionID(change.Region), model.SourceID(change.Previous),
+				model.SourceID(change.Source), source.OperatorRolePrimary, change.Epoch,
+				"startup_primary_activation", "")
+			fields := []logging.Field{
+				logging.Component("pipeline"),
+				logging.Stage("activate"),
+				logging.Region(change.Region),
+				logging.PreviousSource(change.Previous),
+				logging.Source(change.Source),
+				logging.Role(string(source.OperatorRolePrimary)),
+				logging.Reason("source_switch"),
+				logging.Epoch(change.Epoch),
+			}
+			logging.EmitContext(ctx, p.logger, slog.LevelInfo, logging.MsgSourceSwitchCommitted, fields...)
+		}
+	} else if result.Changed {
+		fields := []logging.Field{
+			logging.Component("pipeline"),
+			logging.Stage("activate"),
+			logging.Source(result.Source),
+			logging.Role(string(source.OperatorRolePrimary)),
+			logging.Reason("source_switch"),
+			logging.Epoch(result.Epoch),
+		}
+		if result.Previous != "" && result.Previous != result.Source {
+			fields = append(fields, logging.PreviousSource(result.Previous))
+		}
+		logging.EmitContext(ctx, p.logger, slog.LevelInfo, logging.MsgSourceSwitchCommitted, fields...)
 	}
 	return nil
 }
@@ -472,7 +616,16 @@ func (p *Pipeline) Evaluate(ctx context.Context) error {
 		}
 		return err
 	}
-	_, err := p.eval.Run(ctx)
+	debug := p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug)
+	var started time.Time
+	if debug {
+		started = time.Now()
+	}
+	report, err := p.eval.Run(ctx)
+	if err == nil && debug {
+		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgAlertEvaluationSummary,
+			logging.Component("app"), logging.Stage("job"), logging.Count(int64(report.Profiles)), logging.Duration(time.Since(started)))
+	}
 	if err != nil && ctx.Err() != nil && errors.Is(err, context.Canceled) {
 		return nil
 	}
@@ -514,23 +667,39 @@ func (p *Pipeline) Deliver(ctx context.Context) error {
 	return nil
 }
 
-// RunDelivery dispatches due deliveries until the context ends.
+// RunDelivery dispatches due deliveries until the context ends. Once the loop
+// stops no delivery send is in flight, so it cancels unclaimed ordered frozen
+// continuations in a bounded cleanup even when shutdown arrives while the loop
+// is idle between ticks. A cleanup failure is returned even for a cancelled
+// shutdown, while a deadline stays matchable through errors.Is.
 func (p *Pipeline) RunDelivery(ctx context.Context) error {
 	ticker := time.NewTicker(deliveryTick)
 	defer ticker.Stop()
+	var runErr error
+loop:
 	for {
-		if err := p.Deliver(ctx); err != nil {
-			return err
+		if runErr = p.Deliver(ctx); runErr != nil {
+			if ctx.Err() != nil && errors.Is(runErr, context.Canceled) {
+				runErr = nil
+			}
+			break loop
 		}
 		select {
 		case <-ctx.Done():
-			if errors.Is(ctx.Err(), context.Canceled) {
-				return nil
-			}
-			return ctx.Err()
+			break loop
 		case <-ticker.C:
 		}
 	}
+	// Deliver holds deliverMu only for its own pass. Releasing it means every
+	// send this loop owns has stopped; take the lock again so a concurrent
+	// explicit Deliver cannot be cancelled mid-send by this cleanup.
+	p.deliverMu.Lock()
+	cleanupErr := p.outbox.CancelShutdownContinuations(ctx)
+	p.deliverMu.Unlock()
+	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
+		return errors.Join(runErr, err, cleanupErr)
+	}
+	return errors.Join(runErr, cleanupErr)
 }
 
 // RunTelegram registers the command menu and long-polls updates until the
@@ -541,8 +710,6 @@ func (p *Pipeline) RunTelegram(ctx context.Context) error {
 			return nil
 		}
 		setupErr := telegram.NewMenuSetupError(err)
-		attrs := append([]any{"stage", "set_my_commands", "result", "error"}, setupErr.Attrs()...)
-		p.logger.Error("telegram menu setup failed", attrs...)
 		return setupErr
 	}
 	return p.updates.Run(ctx)
@@ -593,17 +760,26 @@ type snapshotSink struct{ db *sql.DB }
 
 func (s *snapshotSink) SaveSnapshots(ctx context.Context, snapshots []model.Snapshot) error {
 	return store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
-		return s.saveSnapshotsTx(ctx, tx, snapshots)
+		_, err := s.saveSnapshotsTx(ctx, tx, snapshots, nil)
+		return err
 	})
 }
 
-func (s *snapshotSink) saveSnapshotsTx(ctx context.Context, tx *sql.Tx, snapshots []model.Snapshot) error {
+func (s *snapshotSink) saveSnapshotsTx(ctx context.Context, tx *sql.Tx, snapshots []model.Snapshot, revisions *[]store.PublicationRevision) (bool, error) {
+	changed := false
 	for _, snapshot := range snapshots {
 		if err := snapshot.Validate(); err != nil {
-			return fmt.Errorf("app: invalid snapshot %s: %w", snapshot.ID, err)
+			return false, fmt.Errorf("app: invalid snapshot %s: %w", snapshot.ID, err)
 		}
-		if _, err := tx.ExecContext(ctx, `DELETE FROM snapshots WHERE id = ?`, snapshot.ID); err != nil {
-			return fmt.Errorf("app: replace snapshot %s: %w", snapshot.ID, store.Translate(err))
+		// The replaced row's prior digest is the only content-change evidence
+		// available inside the transaction, so the delete returns it instead
+		// of adding a read.
+		var priorDigest sql.NullString
+		if err := tx.QueryRowContext(ctx, `DELETE FROM snapshots WHERE id = ? RETURNING canonical_digest`, snapshot.ID).Scan(&priorDigest); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return false, fmt.Errorf("app: replace snapshot %s: %w", snapshot.ID, store.Translate(err))
+		}
+		if !priorDigest.Valid || priorDigest.String != snapshot.Provenance.Digest {
+			changed = true
 		}
 		publishedAt := any(nil)
 		if snapshot.Provenance.HasPublishedAt {
@@ -621,7 +797,7 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			snapshot.Provenance.Digest, boolInt(snapshot.Provenance.OffsetMismatch), boolInt(snapshot.Stale),
 			snapshot.UnavailableReason, snapshot.Provenance.Role,
 		); err != nil {
-			return fmt.Errorf("app: store snapshot %s: %w", snapshot.ID, store.Translate(err))
+			return false, fmt.Errorf("app: store snapshot %s: %w", snapshot.ID, store.Translate(err))
 		}
 		for _, interval := range snapshot.Intervals {
 			if _, err := tx.ExecContext(ctx, `
@@ -630,19 +806,29 @@ VALUES (?, ?, ?, ?, ?, ?, ?)`,
 				snapshot.ID, interval.ID, string(interval.Queue), interval.DateLabel,
 				formatTime(interval.Start), formatTime(interval.End), string(interval.Certainty),
 			); err != nil {
-				return fmt.Errorf("app: store interval %s: %w", interval.ID, store.Translate(err))
+				return false, fmt.Errorf("app: store interval %s: %w", interval.ID, store.Translate(err))
 			}
 		}
-		if err := store.RecordPublication(ctx, tx, snapshot.ID); err != nil {
-			return fmt.Errorf("app: journal snapshot %s: %w", snapshot.ID, err)
+		revision, err := store.RecordPublicationRevision(ctx, tx, snapshot.ID)
+		if err != nil {
+			return false, fmt.Errorf("app: journal snapshot %s: %w", snapshot.ID, err)
+		}
+		if revisions != nil {
+			*revisions = append(*revisions, revision)
 		}
 	}
-	return nil
+	return changed, nil
 }
 
 type healthStore struct{ db *sql.DB }
 
 func (s *healthStore) LoadSourceHealth(ctx context.Context, sourceID model.SourceID, region model.RegionID, operator model.OperatorID) (model.SourceHealth, bool, error) {
+	return loadSourceHealthReader(ctx, s.db, sourceID, region, operator)
+}
+
+// loadSourceHealthReader keeps final validation on the caller's transaction,
+// including health changes not yet committed by that transaction.
+func loadSourceHealthReader(ctx context.Context, reader store.EmergencyEpisodeReader, sourceID model.SourceID, region model.RegionID, operator model.OperatorID) (model.SourceHealth, bool, error) {
 	var (
 		health                 model.SourceHealth
 		lastSuccess            sql.NullString
@@ -652,7 +838,7 @@ func (s *healthStore) LoadSourceHealth(ctx context.Context, sourceID model.Sourc
 		gavFetched, gavFirst   sql.NullString
 		sgavFetched, sgavFirst sql.NullString
 	)
-	err := s.db.QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT last_success_at, consecutive_failures, error_class, payload_version, declared, enabled,
  mapping_gaps, stale, incompatible, incompatible_count, unavailable_reason,
  COALESCE(source_role,''), COALESCE(fallback_reason,''),
@@ -753,16 +939,37 @@ ON CONFLICT(source_id, region_id, operator_id) DO UPDATE SET
 
 // roundCommitStore persists one accepted operator round atomically. The
 // store.WithTx context fence rechecks the refresh lease before commit, so a
-// stale generation cannot publish either snapshots or health.
+// stale generation cannot publish either snapshots or health. The reported
+// change flag is only meaningful after a successful commit.
 type roundCommitStore struct{ db *sql.DB }
 
-func (s *roundCommitStore) SaveOperatorRound(ctx context.Context, snapshots []model.Snapshot, health model.SourceHealth) error {
-	return store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
-		if err := (&snapshotSink{}).saveSnapshotsTx(ctx, tx, snapshots); err != nil {
+func (s *roundCommitStore) SaveOperatorRound(ctx context.Context, snapshots []model.Snapshot, health model.SourceHealth, publications ...store.DNEMPublication) (bool, error) {
+	changed, _, err := s.SaveOperatorRoundWithRevisions(ctx, snapshots, health, publications...)
+	return changed, err
+}
+
+// SaveOperatorRoundWithRevisions exposes semantic identities only after a
+// confirmed commit; digest-based changed remains an independent signal.
+func (s *roundCommitStore) SaveOperatorRoundWithRevisions(ctx context.Context, snapshots []model.Snapshot, health model.SourceHealth, publications ...store.DNEMPublication) (bool, []store.PublicationRevision, error) {
+	changed := false
+	var revisions []store.PublicationRevision
+	err := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		for _, publication := range publications {
+			if err := store.ReplaceDNEMPublication(ctx, tx, publication); err != nil {
+				return err
+			}
+		}
+		var err error
+		changed, err = (&snapshotSink{}).saveSnapshotsTx(ctx, tx, snapshots, &revisions)
+		if err != nil {
 			return err
 		}
 		return (&healthStore{}).saveSourceHealthTx(ctx, tx, health)
 	})
+	if err != nil {
+		return false, nil, err
+	}
+	return changed, revisions, nil
 }
 
 // optionalTime reads a nullable stored instant.
@@ -868,14 +1075,24 @@ ON CONFLICT(source_id, region_id, operator_id, queue_key, date_label, digest) DO
 // transition to the poller's narrow interface.
 type emergencyEvidenceRecorder struct{ db *sql.DB }
 
-func (s *emergencyEvidenceRecorder) RecordEmergencyEvidence(ctx context.Context, evidence store.EmergencyEvidence) (store.EmergencyEpisode, error) {
-	return store.RecordEmergencyEvidence(ctx, s.db, evidence)
+func (s *emergencyEvidenceRecorder) RecordCatalogueEvidence(ctx context.Context, observations []store.CatalogueObservation, evidence store.EmergencyEvidence) (store.EmergencyEpisode, error) {
+	return store.RecordCatalogueEvidence(ctx, s.db, observations, evidence)
 }
 
 // --- snapshot reads ----------------------------------------------------------
 
+// appSQLReader keeps related reads on the caller's connection or transaction.
+type appSQLReader interface {
+	QueryContext(context.Context, string, ...any) (*sql.Rows, error)
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
 func (p *Pipeline) loadSnapshots(ctx context.Context, region model.RegionID, operator model.OperatorID, queue model.QueueKey) ([]model.Snapshot, error) {
-	activation, err := p.regionActivation(ctx)
+	return p.loadSnapshotsReader(ctx, p.db, region, operator, queue)
+}
+
+func (p *Pipeline) loadSnapshotsReader(ctx context.Context, reader appSQLReader, region model.RegionID, operator model.OperatorID, queue model.QueueKey) ([]model.Snapshot, error) {
+	activation, err := loadRegionActivation(ctx, reader)
 	if err != nil {
 		return nil, err
 	}
@@ -883,6 +1100,10 @@ func (p *Pipeline) loadSnapshots(ctx context.Context, region model.RegionID, ope
 	query := `SELECT id, source_id, region_id, operator_id, queue_key, date_label, publication_state,
  fetched_at, published_at, has_published_at, first_observed_at, payload_version,
  canonical_digest, offset_mismatch, stale, unavailable_reason FROM snapshots WHERE source_id = ` + sourceExpr
+	query += ` AND (NOT (source_id = 'miyinvertor' AND region_id = 'dnipro' AND operator_id = 'dnem') OR EXISTS (
+ SELECT 1 FROM dnem_publication_queues AS published
+ WHERE published.source_id = snapshots.source_id AND published.region_id = snapshots.region_id
+ AND published.operator_id = snapshots.operator_id AND published.queue_key = snapshots.queue_key))`
 	args := append([]any{}, sourceArgs...)
 	if region != "" {
 		query += " AND region_id = ?"
@@ -898,7 +1119,7 @@ func (p *Pipeline) loadSnapshots(ctx context.Context, region model.RegionID, ope
 	}
 	query += " ORDER BY date_label, operator_id, queue_key"
 
-	rows, err := p.db.QueryContext(ctx, query, args...)
+	rows, err := reader.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("app: list snapshots: %w", store.Translate(err))
 	}
@@ -949,20 +1170,24 @@ func (p *Pipeline) loadSnapshots(ctx context.Context, region model.RegionID, ope
 	}
 
 	for index := range snapshots {
-		intervals, err := p.loadIntervals(ctx, snapshots[index].ID)
+		intervals, err := p.loadIntervalsReader(ctx, reader, snapshots[index].ID)
 		if err != nil {
 			return nil, err
 		}
 		snapshots[index].Intervals = intervals
 	}
-	if err := p.applyCurrentFreshness(ctx, snapshots); err != nil {
+	if err := p.applyCurrentFreshnessReader(ctx, reader, snapshots); err != nil {
 		return nil, err
 	}
 	return snapshots, nil
 }
 
 func (p *Pipeline) loadIntervals(ctx context.Context, snapshotID string) ([]model.Interval, error) {
-	rows, err := p.db.QueryContext(ctx, `
+	return p.loadIntervalsReader(ctx, p.db, snapshotID)
+}
+
+func (p *Pipeline) loadIntervalsReader(ctx context.Context, reader appSQLReader, snapshotID string) ([]model.Interval, error) {
+	rows, err := reader.QueryContext(ctx, `
 SELECT interval_id, queue_key, date_label, start_utc, end_utc, certainty
 FROM intervals WHERE snapshot_id = ? ORDER BY start_utc`, snapshotID)
 	if err != nil {
@@ -1005,17 +1230,22 @@ type snapshotScope struct {
 // recency comes from the operator's recorded last success, so a stopped or
 // failing source becomes stale at its configured limit even when no later poll
 // rewrites the row. Publication age still comes from the snapshot's own
-// provenance.
+// provenance. One read emits diagnostic transitions from the same verdicts,
+// keyed by the full source/region/operator/queue/date scope.
 func (p *Pipeline) applyCurrentFreshness(ctx context.Context, snapshots []model.Snapshot) error {
+	return p.applyCurrentFreshnessReader(ctx, p.db, snapshots)
+}
+
+func (p *Pipeline) applyCurrentFreshnessReader(ctx context.Context, reader appSQLReader, snapshots []model.Snapshot) error {
 	if len(snapshots) == 0 {
 		return nil
 	}
-	activation, err := p.regionActivation(ctx)
+	activation, err := loadRegionActivation(ctx, reader)
 	if err != nil {
 		return err
 	}
 	sourceExpr, sourceArgs := activation.sourceCaseExpr("region_id")
-	rows, err := p.db.QueryContext(ctx, `
+	rows, err := reader.QueryContext(ctx, `
 SELECT region_id, operator_id, last_success_at, incompatible FROM source_health WHERE source_id = `+sourceExpr, sourceArgs...)
 	if err != nil {
 		return fmt.Errorf("app: read source health for freshness: %w", store.Translate(err))
@@ -1024,6 +1254,7 @@ SELECT region_id, operator_id, last_success_at, incompatible FROM source_health 
 
 	now := p.clock.Now().UTC()
 	freshness := make(map[snapshotScope]ranok.Freshness)
+	incompatibles := make(map[snapshotScope]int)
 	for rows.Next() {
 		var (
 			region, operator string
@@ -1041,19 +1272,91 @@ SELECT region_id, operator_id, last_success_at, incompatible FROM source_health 
 			verdict.LastSuccessAt = parseTime(lastSuccess.String)
 			verdict.HasLastSuccess = !verdict.LastSuccessAt.IsZero()
 		}
-		freshness[snapshotScope{region: model.RegionID(region), operator: model.OperatorID(operator)}] = verdict
+		scope := snapshotScope{region: model.RegionID(region), operator: model.OperatorID(operator)}
+		freshness[scope] = verdict
+		incompatibles[scope] = incompatible
 	}
 	if err := rows.Err(); err != nil {
 		return fmt.Errorf("app: read source health for freshness: %w", err)
 	}
 
 	for index := range snapshots {
-		verdict := freshness[snapshotScope{region: snapshots[index].Region, operator: snapshots[index].Operator}]
+		scope := snapshotScope{region: snapshots[index].Region, operator: snapshots[index].Operator}
+		verdict := freshness[scope]
 		verdict.Now = now
 		verdict.Thresholds = p.thresholds
 		snapshots[index].Stale = verdict.Stale(snapshots[index])
 	}
+
+	if p.diagnostics.enabled() {
+		p.diagnostics.FreshnessSweep(now)
+		for index := range snapshots {
+			snapshot := &snapshots[index]
+			scope := snapshotScope{region: snapshot.Region, operator: snapshot.Operator}
+			verdict := freshness[scope]
+			verdict.Now = now
+			verdict.Thresholds = p.thresholds
+			observation := p.freshnessObservation(*snapshot, verdict, incompatibles[scope])
+			p.diagnostics.Freshness(observation)
+		}
+	}
 	return nil
+}
+
+// freshnessObservation builds the diagnostic view of one recomputed verdict.
+// The staleness decision itself is already made by ranok.Freshness; this only
+// names the first exceeded reason and carries limits, ages, and timestamps that
+// are known to be credible.
+func (p *Pipeline) freshnessObservation(snapshot model.Snapshot, verdict ranok.Freshness, incompatible int) freshnessObservation {
+	limits := p.thresholds
+	if limits.FetchRecency <= 0 {
+		limits.FetchRecency = ranok.DefaultFetchRecency
+	}
+	if limits.MaxPublicationAge <= 0 {
+		limits.MaxPublicationAge = ranok.DefaultMaxPublicationAge
+	}
+	observation := freshnessObservation{
+		Source:         snapshot.Source,
+		Region:         snapshot.Region,
+		Operator:       snapshot.Operator,
+		Queue:          snapshot.Queue,
+		DateLabel:      snapshot.DateLabel,
+		Usable:         !snapshot.Stale,
+		EvaluatedAt:    verdict.Now,
+		LastSuccessAt:  verdict.LastSuccessAt,
+		HasLastSuccess: verdict.HasLastSuccess && !verdict.LastSuccessAt.IsZero(),
+		FetchRecency:   limits.FetchRecency,
+		MaxAge:         limits.MaxPublicationAge,
+	}
+	if observation.Usable {
+		return observation
+	}
+	observation.Reason = freshnessStaleReason(verdict, snapshot, incompatible, limits)
+	age, basis := verdict.PublicationAge(snapshot)
+	if basis != ranok.AgeBasisUnavailable {
+		observation.Age = age
+		observation.HasAge = true
+	}
+	return observation
+}
+
+// freshnessStaleReason names the first failed freshness input. An incompatible
+// payload is reported ahead of the missing last success it produces, and a
+// non-credible local timestamp is unavailable rather than merely old.
+func freshnessStaleReason(verdict ranok.Freshness, snapshot model.Snapshot, incompatible int, limits ranok.Thresholds) string {
+	if incompatible > 0 {
+		return "incompatible"
+	}
+	if !verdict.HasLastSuccess || verdict.LastSuccessAt.IsZero() {
+		return "no_success"
+	}
+	if verdict.Now.Before(verdict.LastSuccessAt) || verdict.Now.Sub(verdict.LastSuccessAt) > limits.FetchRecency {
+		return "fetch_recency"
+	}
+	if _, basis := verdict.PublicationAge(snapshot); basis == ranok.AgeBasisUnavailable {
+		return "unavailable_timestamp"
+	}
+	return "observation_age"
 }
 
 // --- alert sources -----------------------------------------------------------
@@ -1222,6 +1525,7 @@ type bridgedPayload struct {
 type alertIntents struct {
 	db    *sql.DB
 	clock clock.Clock
+	log   *slog.Logger
 }
 
 func (a *alertIntents) Pending(ctx context.Context, user identity.UserID) ([]alert.Intent, error) {
@@ -1271,6 +1575,128 @@ SELECT COUNT(*) FROM intents WHERE dedup_key = ? AND state IN `+reservingIntentS
 	return exists > 0, nil
 }
 
+// Reserved reports whether a committed accepted (sent) or uncertain decision
+// already exists for one source-neutral semantic event, independent of its
+// deduplication key. The evaluator uses it so a revision that re-keys a warning
+// cannot replay an event whose earlier key was already accepted.
+func (a *alertIntents) Reserved(ctx context.Context, profileID string, kind alert.Kind, subject string) (bool, error) {
+	reservation, err := store.SemanticEventReservation(ctx, a.db, store.SemanticEventKey{
+		ProfileID: profileID,
+		Kind:      string(kind),
+		Subject:   subject,
+	})
+	if err != nil {
+		return false, fmt.Errorf("app: check semantic reservation: %w", err)
+	}
+	return reservation.Reserved, nil
+}
+
+// RekeyPrewarning rewrites one pending prewarning in place when a schedule
+// revision changed its trigger provenance or rendered facts. The identity is
+// unchanged, so the delivery row and attempt ledger are preserved. It never
+// writes after a durable send start, never revives a terminal row, and when the
+// revised semantic event already has an accepted or uncertain decision it
+// cancels the stale pending row instead of letting the event be replayed.
+func (a *alertIntents) RekeyPrewarning(ctx context.Context, previous, revised alert.Intent) (alert.RekeyOutcome, error) {
+	if previous.DedupKey == "" || previous.DedupKey != revised.DedupKey || revised.Kind != alert.KindPrewarning {
+		return alert.RekeyUnchanged, fmt.Errorf("app: rekey prewarning: mismatched identity")
+	}
+	if err := revised.Validate(); err != nil {
+		return alert.RekeyUnchanged, fmt.Errorf("app: invalid revised prewarning %s: %w", revised.DedupKey, err)
+	}
+	var decoded alert.Payload
+	if err := json.Unmarshal(revised.Payload, &decoded); err != nil {
+		return alert.RekeyUnchanged, fmt.Errorf("app: decode revised prewarning payload: %w", err)
+	}
+	payload, err := json.Marshal(bridgedPayload{
+		Payload:               decoded,
+		RequiresFreshSchedule: revised.Kind.ScheduleDerived(),
+		Quiet:                 string(delivery.QuietSuppress),
+	})
+	if err != nil {
+		return alert.RekeyUnchanged, fmt.Errorf("app: encode revised prewarning payload: %w", err)
+	}
+
+	outcome := alert.RekeyUnchanged
+	err = store.WithTx(ctx, a.db, func(tx *sql.Tx) error {
+		var state string
+		var started sql.NullString
+		err := tx.QueryRowContext(ctx, `SELECT state, send_started_at FROM intents WHERE dedup_key = ?`, revised.DedupKey).
+			Scan(&state, &started)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return fmt.Errorf("app: read prewarning %s: %w", revised.DedupKey, store.Translate(err))
+		}
+		if state != string(alert.StatePending) || started.Valid {
+			// The row is terminal or a send has durably started; nothing may
+			// be rewritten here.
+			return nil
+		}
+		var claims int
+		if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deliveries d JOIN intents i ON i.id = d.intent_id
+WHERE i.dedup_key = ? AND d.state = 'pending' AND i.state = 'pending' AND i.send_started_at IS NULL`,
+			revised.DedupKey).Scan(&claims); err != nil {
+			return fmt.Errorf("app: check prewarning delivery %s: %w", revised.DedupKey, store.Translate(err))
+		}
+		if claims != 1 {
+			return nil
+		}
+		if revised.SemanticSubject != "" {
+			reservation, err := store.SemanticEventReservationTx(ctx, tx, store.SemanticEventKey{
+				ProfileID: revised.ProfileID,
+				Kind:      string(revised.Kind),
+				Subject:   revised.SemanticSubject,
+			})
+			if err != nil {
+				return fmt.Errorf("app: check revised prewarning reservation: %w", err)
+			}
+			if reservation.Reserved {
+				now := formatTime(a.clock.Now().UTC())
+				if _, err := tx.ExecContext(ctx, `
+UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?,
+ terminal_reason_code='superseded', terminal_description_version=1,
+ retry_disposition='not_retryable_before_send', claimed_by=NULL, claimed_until=NULL, updated_at=?
+WHERE state='pending' AND intent_id = (SELECT id FROM intents WHERE dedup_key = ?)`,
+					now, now, revised.DedupKey); err != nil {
+					return fmt.Errorf("app: cancel superseded prewarning delivery: %w", store.Translate(err))
+				}
+				if _, err := tx.ExecContext(ctx, `
+UPDATE intents SET state = 'cancelled', updated_at = ? WHERE state = 'pending'
+ AND send_started_at IS NULL AND dedup_key = ?`, now, revised.DedupKey); err != nil {
+					return fmt.Errorf("app: cancel superseded prewarning: %w", store.Translate(err))
+				}
+				outcome = alert.RekeySuperseded
+				return nil
+			}
+		}
+		result, err := tx.ExecContext(ctx, `
+UPDATE intents SET payload = ?, payload_hash = ?, not_before = ?, expires_at = ?,
+ updated_at = ?, semantic_subject = ?
+WHERE dedup_key = ? AND state = 'pending' AND send_started_at IS NULL`,
+			string(payload), revised.PayloadHash, formatTime(revised.NotBefore),
+			formatTime(revised.ExpiresAt), formatTime(revised.UpdatedAt),
+			nullString(revised.SemanticSubject), revised.DedupKey)
+		if err != nil {
+			return fmt.Errorf("app: rekey prewarning %s: %w", revised.DedupKey, store.Translate(err))
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("app: count rekeyed prewarning %s: %w", revised.DedupKey, err)
+		}
+		if affected == 1 {
+			outcome = alert.RekeyRefreshed
+		}
+		return nil
+	})
+	if err != nil {
+		return alert.RekeyUnchanged, err
+	}
+	return outcome, nil
+}
+
 // Insert persists the alert intent and its delivery row in one transaction.
 // The stored payload keeps the alert fields and adds the delivery flags the
 // outbox decodes, so both consumers read the same row.
@@ -1306,6 +1732,15 @@ func (a *alertIntents) Insert(ctx context.Context, intent alert.Intent) (bool, e
 		return false, fmt.Errorf("app: encode intent payload: %w", err)
 	}
 
+	facts, hasFacts, err := plannedIntentFacts(intent.PlannedFacts)
+	if err != nil {
+		return false, fmt.Errorf("app: intent %s: %w", intent.DedupKey, err)
+	}
+	var planned *store.PlannedFacts
+	if hasFacts {
+		planned = &facts
+	}
+
 	created := false
 	err = store.WithTx(ctx, a.db, func(tx *sql.Tx) error {
 		epoch, err := activationEpoch(ctx, tx, intent.ProfileID)
@@ -1333,7 +1768,7 @@ func (a *alertIntents) Insert(ctx context.Context, intent alert.Intent) (bool, e
 				blockingIntentID = blocker
 			}
 		}
-		created, err = storeAlertIntent(ctx, tx, a.clock.Now().UTC(), intent, payload, state, blockingIntentID, epoch)
+		created, err = storeAlertIntent(ctx, tx, a.clock.Now().UTC(), intent, payload, state, blockingIntentID, epoch, planned)
 		return err
 	})
 	if err != nil {
@@ -1342,22 +1777,256 @@ func (a *alertIntents) Insert(ctx context.Context, intent alert.Intent) (bool, e
 	return created, nil
 }
 
+// FreezeGroup freezes one ordered multipart tomorrow-publication group
+// atomically (alert.GroupIntentStore). Every part is marshalled through the
+// same bridgedPayload the single-part path uses — publication is
+// schedule-derived, so RequiresFreshSchedule is true — and carries the
+// publication's source-neutral SemanticSubject derived with
+// alert.EventSubject, so the freeze decision is exactly the single-part
+// cross-source decision. The store runs the legacy-key duplicate check, the
+// decide hook, and the guard inside the one insertion transaction:
+// a sent|uncertain subject promise from another source suppresses the whole
+// set, a sending promise inserts every part held behind that blocker, and a
+// complete committed group or a reserved legacy tompub| key is a duplicate.
+// Nothing is ever partially inserted.
+func (a *alertIntents) FreezeGroup(ctx context.Context, group string, parts []alert.Intent) (alert.FreezeOutcome, error) {
+	if group == "" || len(parts) == 0 {
+		return 0, fmt.Errorf("app: freeze publication group: empty group or set")
+	}
+	decoded := make([]alert.Payload, 0, len(parts))
+	for _, part := range parts {
+		if part.Kind != alert.KindTomorrowPublication {
+			return 0, fmt.Errorf("app: publication group %s carries kind %s", group, part.Kind)
+		}
+		var payload alert.Payload
+		if err := json.Unmarshal(part.Payload, &payload); err != nil {
+			return 0, fmt.Errorf("app: decode publication part %s: %w", part.DedupKey, err)
+		}
+		if payload.SnapshotDigest == "" {
+			// The freeze guard rejects a part without a digest: an unfrozen
+			// provenance can never be revalidated at dispatch time.
+			return 0, fmt.Errorf("app: publication part %s carries no snapshot digest", part.DedupKey)
+		}
+		decoded = append(decoded, payload)
+	}
+	subject, err := alert.EventSubject(alert.KindTomorrowPublication, decoded[0])
+	if err != nil {
+		return 0, fmt.Errorf("app: derive publication subject for %s: %w", group, err)
+	}
+	for index, payload := range decoded[1:] {
+		other, err := alert.EventSubject(alert.KindTomorrowPublication, payload)
+		if err != nil || other != subject {
+			return 0, fmt.Errorf("app: publication group %s part %d does not match the group subject", group, index+1)
+		}
+	}
+	profileID := decoded[0].ProfileID
+	source := string(decoded[0].Source)
+	var chatID, epoch int64
+	err = a.db.QueryRowContext(ctx, `
+SELECT u.chat_id, COALESCE(
+ (SELECT a.epoch FROM source_activation a JOIN profiles p ON p.id=? AND p.region_id=a.region_id AND a.source_id=?),
+ (SELECT g.epoch FROM source_activation g WHERE g.region_id='' AND g.source_id=?), -1)
+FROM users u JOIN profiles p ON p.user_id=u.id
+WHERE p.id=? AND p.active=1`,
+		profileID, source, source, profileID).Scan(&chatID, &epoch)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, fmt.Errorf("app: freeze publication group: profile %s unavailable", profileID)
+	}
+	if err != nil {
+		return 0, fmt.Errorf("app: read publication profile %s: %w", profileID, store.Translate(err))
+	}
+	rows := make([]store.FrozenIntent, 0, len(parts))
+	for index, part := range parts {
+		if part.ProfileID != profileID || string(part.Source) != source {
+			return 0, fmt.Errorf("app: publication group %s part %d does not match the group identity", group, index)
+		}
+		encoded, err := json.Marshal(bridgedPayload{
+			Payload:               decoded[index],
+			RequiresFreshSchedule: true,
+			Quiet:                 string(delivery.QuietSuppress),
+		})
+		if err != nil {
+			return 0, fmt.Errorf("app: encode publication part %s: %w", part.DedupKey, err)
+		}
+		hash := sha256.Sum256(encoded)
+		planned, hasFacts, err := plannedIntentFacts(part.PlannedFacts)
+		if err != nil {
+			return 0, fmt.Errorf("app: publication part %s: %w", part.DedupKey, err)
+		}
+		row := store.FrozenIntent{
+			IntentID:         rand.Text(),
+			DeliveryID:       rand.Text(),
+			UserID:           int64(part.UserID),
+			ChatID:           chatID,
+			SourceID:         source,
+			SourceEpoch:      epoch,
+			ProfileID:        part.ProfileID,
+			Kind:             string(alert.KindTomorrowPublication),
+			Payload:          string(encoded),
+			PayloadHash:      hex.EncodeToString(hash[:]),
+			NotBefore:        formatTime(part.NotBefore),
+			ExpiresAt:        formatTime(part.ExpiresAt),
+			CreatedAt:        formatTime(part.CreatedAt),
+			SemanticSubject:  subject,
+			ProvenanceOrigin: "payload",
+		}
+		if hasFacts {
+			row.PlannedFacts = &planned
+		}
+		rows = append(rows, row)
+	}
+	frozenState := alert.State("pending")
+	decide := func(ctx context.Context, tx *sql.Tx) (store.FrozenSetState, error) {
+		blocker, blockerState, err := blockingSubjectIntent(ctx, tx, alert.Intent{
+			DedupKey:        group,
+			ProfileID:       profileID,
+			Kind:            alert.KindTomorrowPublication,
+			SemanticSubject: subject,
+			Source:          decoded[0].Source,
+		})
+		if err != nil {
+			return store.FrozenSetState{}, err
+		}
+		switch blockerState {
+		case "sent", "uncertain":
+			// Another source already delivered, or may have delivered, this
+			// subject. Nothing is inserted and the run stays silent.
+			return store.FrozenSetState{Suppress: true}, nil
+		case "sending":
+			// The previous-source send is durably started but unresolved: the
+			// whole group waits in the non-dispatchable held state.
+			frozenState = intentStateHeld
+			return store.FrozenSetState{State: string(intentStateHeld), BlockingIntentID: blocker}, nil
+		}
+		return store.FrozenSetState{State: "pending"}, nil
+	}
+	guard := func(ctx context.Context, tx *sql.Tx) error {
+		var count int
+		err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM profiles p JOIN users u ON u.id=p.user_id
+WHERE p.id=? AND p.user_id=? AND p.active=1 AND p.notifications_enabled=1
+ AND p.deletion_requested=0 AND u.deletion_requested=0 AND u.blocked=0 AND u.chat_id=?
+ AND p.region_id=? AND p.operator_id=? AND p.queue_key=?
+ AND (SELECT COALESCE(
+  (SELECT a.epoch FROM source_activation a JOIN profiles pr ON pr.id=p.id AND pr.region_id=a.region_id AND a.source_id=?),
+  (SELECT g.epoch FROM source_activation g WHERE g.region_id='' AND g.source_id=?), -1))=?`,
+			profileID, int64(parts[0].UserID), chatID,
+			string(decoded[0].Region), string(decoded[0].Operator), string(decoded[0].Queue),
+			source, source, epoch).Scan(&count)
+		if err != nil {
+			return fmt.Errorf("app: guard publication group %s: %w", group, store.Translate(err))
+		}
+		if count != 1 {
+			return fmt.Errorf("app: publication profile %s no longer matches the frozen group", profileID)
+		}
+		return nil
+	}
+	var outcome alert.FreezeOutcome
+	err = retryBoundaryTransaction(ctx, func() error {
+		result, err := store.InsertFrozenIntentsDecided(ctx, a.db, group, rows, decide, guard)
+		if err != nil {
+			return err
+		}
+		switch {
+		case result.Duplicate:
+			outcome = alert.FreezeDuplicate
+		case result.Suppressed:
+			outcome = alert.FreezeSuppressed
+		case frozenState == intentStateHeld:
+			outcome = alert.FreezeHeld
+		default:
+			outcome = alert.FreezeInserted
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return outcome, nil
+}
+
+// plannedIntentFacts converts the evaluator's immutable plan view into the
+// store's closed fact representation. A fully zero view means the producer
+// supplied no facts (a legacy or non-diagnostic writer) and the row stays at
+// diagnostic_version 0. A partial view, or a trigger/basis outside the closed
+// sets, is a producer defect and fails closed rather than being inferred.
+func plannedIntentFacts(f alert.PlannedFacts) (store.PlannedFacts, bool, error) {
+	if f.PlannedAt.IsZero() && f.Trigger == "" && f.Basis == "" && f.TriggerAt.IsZero() &&
+		f.EventStartAt.IsZero() && f.EventEndAt.IsZero() && f.Source == "" && f.Region == "" &&
+		f.Operator == "" && f.Queue == "" && f.Date == "" && f.RevisionID == "" &&
+		f.PartIndex == 0 && f.PartCount == 0 {
+		return store.PlannedFacts{}, false, nil
+	}
+	facts := store.PlannedFacts{
+		PlannedAt:    f.PlannedAt,
+		Source:       f.Source,
+		Region:       f.Region,
+		Operator:     f.Operator,
+		Queue:        f.Queue,
+		Date:         f.Date,
+		Trigger:      store.TriggerCode(f.Trigger),
+		Basis:        store.TriggerBasis(f.Basis),
+		TriggerAt:    f.TriggerAt,
+		EventStartAt: f.EventStartAt,
+		EventEndAt:   f.EventEndAt,
+		RevisionID:   f.RevisionID,
+		PartIndex:    f.PartIndex,
+		PartCount:    f.PartCount,
+	}
+	if err := facts.Validate(); err != nil {
+		return store.PlannedFacts{}, true, fmt.Errorf("app: planned intent facts: %w", err)
+	}
+	return facts, true, nil
+}
+
 // storeAlertIntent persists one alert intent and its pending delivery row in the
-// caller's transaction. The delivery row is inserted or reset in place, so a
-// revived key keeps a single intent identity. It reports false when the key is
-// still reserved by a state that holds or may hold a delivery promise.
-func storeAlertIntent(ctx context.Context, tx *sql.Tx, now time.Time, intent alert.Intent, payload []byte, state alert.State, blockingIntentID string, epoch int64) (bool, error) {
+// caller's transaction. Planned facts, when supplied, are written in the same
+// INSERT because migration 018 forbids updating version-one fact columns; a
+// duplicate row is never overwritten, so a revived key keeps the facts of its
+// first committed plan. It reports false when the key is still reserved by a
+// state that holds or may hold a delivery promise.
+func storeAlertIntent(ctx context.Context, tx *sql.Tx, now time.Time, intent alert.Intent, payload []byte, state alert.State, blockingIntentID string, epoch int64, facts *store.PlannedFacts) (bool, error) {
+	version := 0
+	var plannedAt, scheduleSource, scheduleRegion, scheduleOperator, scheduleQueue, scheduleDate any
+	var triggerCode, triggerBasis, triggerAt, eventStartAt, eventEndAt, revisionID, partIndex, partCount any
+	if facts != nil {
+		version = 1
+		plannedAt = formatTime(facts.PlannedAt)
+		scheduleSource = nullString(facts.Source)
+		scheduleRegion = nullString(facts.Region)
+		scheduleOperator = nullString(facts.Operator)
+		scheduleQueue = nullString(facts.Queue)
+		scheduleDate = nullString(facts.Date)
+		triggerCode = string(facts.Trigger)
+		triggerBasis = string(facts.Basis)
+		triggerAt = formatTime(facts.TriggerAt)
+		eventStartAt = optionalTimeValue(facts.EventStartAt)
+		eventEndAt = optionalTimeValue(facts.EventEndAt)
+		revisionID = nullString(facts.RevisionID)
+		if facts.PartIndex != 0 {
+			partIndex = facts.PartIndex
+		}
+		if facts.PartCount != 0 {
+			partCount = facts.PartCount
+		}
+	}
 	result, err := tx.ExecContext(ctx, `
 INSERT INTO intents (id, dedup_key, user_id, profile_id, kind, payload, payload_hash, state,
  not_before, expires_at, created_at, updated_at,
- source_id, source_epoch, semantic_subject, blocking_intent_id)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ source_id, source_epoch, semantic_subject, blocking_intent_id,
+ diagnostic_version, planned_at, schedule_source, schedule_region, schedule_operator,
+ schedule_queue, schedule_date, trigger_code, trigger_basis, trigger_at,
+ event_start_at, event_end_at, revision_id, part_index, part_count)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(dedup_key) DO NOTHING`,
 		intent.ID, intent.DedupKey, int64(intent.UserID), nullString(intent.ProfileID),
 		string(intent.Kind), string(payload), intent.PayloadHash, string(state),
 		formatTime(intent.NotBefore), formatTime(intent.ExpiresAt),
 		formatTime(intent.CreatedAt), formatTime(intent.UpdatedAt),
-		string(intent.Source), epoch, nullString(intent.SemanticSubject), nullString(blockingIntentID))
+		string(intent.Source), epoch, nullString(intent.SemanticSubject), nullString(blockingIntentID),
+		version, plannedAt, scheduleSource, scheduleRegion, scheduleOperator,
+		scheduleQueue, scheduleDate, triggerCode, triggerBasis, triggerAt,
+		eventStartAt, eventEndAt, revisionID, partIndex, partCount)
 	if err != nil {
 		return false, fmt.Errorf("app: store intent %s: %w", intent.DedupKey, store.Translate(err))
 	}
@@ -1410,7 +2079,9 @@ WHERE dedup_key = ? AND state IN `+nonDeliveringIntentStates+`
 		}
 		reset, err := tx.ExecContext(ctx, `
 UPDATE deliveries SET state='pending', user_id=?, chat_id=?, claimed_by=NULL, claimed_until=NULL,
- next_attempt_at=NULL, telegram_message_id=NULL, sent_at=NULL, created_at=?, updated_at=?
+ next_attempt_at=NULL, telegram_message_id=NULL, sent_at=NULL,
+ terminal_at=NULL, terminal_reason_code=NULL, terminal_description_version=NULL,
+ terminal_attempt=NULL, retry_disposition=NULL, created_at=?, updated_at=?
 WHERE intent_id = (SELECT id FROM intents WHERE dedup_key = ?)
  AND state IN ('pending','cancelled','skipped','failed','blocked')`,
 			int64(intent.UserID), chatID, formatTime(now), formatTime(now), intent.DedupKey)
@@ -1484,29 +2155,64 @@ func (a *alertIntents) Cancel(ctx context.Context, dedupKeys []string) error {
 	if len(dedupKeys) == 0 {
 		return nil
 	}
+	for start := 0; start < len(dedupKeys); start += 100 {
+		end := min(start+100, len(dedupKeys))
+		if err := a.cancelChunk(ctx, dedupKeys[start:end]); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (a *alertIntents) cancelChunk(ctx context.Context, dedupKeys []string) error {
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(dedupKeys)), ",")
 	args := make([]any, 0, len(dedupKeys)+1)
 	args = append(args, formatTime(a.clock.Now().UTC()))
 	for _, key := range dedupKeys {
 		args = append(args, key)
 	}
-	return store.WithTx(ctx, a.db, func(tx *sql.Tx) error {
+	var changes []store.TerminalChange
+	err := store.WithTx(ctx, a.db, func(tx *sql.Tx) error {
+		deliveryArgs := make([]any, 0, len(dedupKeys)+2)
+		deliveryArgs = append(deliveryArgs, args[0], args[0])
+		deliveryArgs = append(deliveryArgs, args[1:]...)
+		rows, err := tx.QueryContext(ctx, `
+UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?,
+ terminal_reason_code='superseded', terminal_description_version=1,
+ retry_disposition='not_retryable_before_send', claimed_by=NULL, claimed_until=NULL, updated_at=?
+WHERE state='pending' AND intent_id IN (
+ SELECT id FROM intents WHERE state='pending' AND send_started_at IS NULL AND dedup_key IN (`+placeholders+`))
+RETURNING id,intent_id`, deliveryArgs...)
+		if err != nil {
+			return fmt.Errorf("app: cancel deliveries: %w", store.Translate(err))
+		}
+		for rows.Next() {
+			change := store.TerminalChange{State: "cancelled", Reason: "superseded", DescriptionVersion: 1, At: a.clock.Now().UTC().Truncate(time.Second)}
+			if err := rows.Scan(&change.DeliveryID, &change.IntentID); err != nil {
+				rows.Close()
+				return err
+			}
+			changes = append(changes, change)
+		}
+		if err := rows.Err(); err != nil {
+			rows.Close()
+			return err
+		}
+		if err := rows.Close(); err != nil {
+			return err
+		}
 		if _, err := tx.ExecContext(ctx, `
 UPDATE intents SET state = 'cancelled', updated_at = ? WHERE state = 'pending'
- AND dedup_key IN (`+placeholders+`)`, args...); err != nil {
+ AND send_started_at IS NULL AND dedup_key IN (`+placeholders+`)`, args...); err != nil {
 			return fmt.Errorf("app: cancel intents: %w", store.Translate(err))
-		}
-		deliveryArgs := make([]any, 0, len(dedupKeys)+1)
-		deliveryArgs = append(deliveryArgs, args[0])
-		deliveryArgs = append(deliveryArgs, args[1:]...)
-		if _, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state = 'cancelled', updated_at = ? WHERE state = 'pending'
- AND intent_id IN (SELECT id FROM intents WHERE dedup_key IN (`+placeholders+`))`,
-			deliveryArgs...); err != nil {
-			return fmt.Errorf("app: cancel deliveries: %w", store.Translate(err))
 		}
 		return nil
 	})
+	if err != nil {
+		return err
+	}
+	delivery.EmitCommittedDecisions(ctx, a.log, a.db, changes, "", 0, "", "")
+	return nil
 }
 
 func scanAlertIntent(rows *sql.Rows) (alert.Intent, error) {
@@ -1598,11 +2304,25 @@ type deliveryRecipients struct {
 // quiet window, bypass, or deletion can never decide it. Member-level
 // announcements pass an empty profileID and aggregate every active profile.
 func (r *deliveryRecipients) Recipient(ctx context.Context, userID identity.UserID, profileID string) (delivery.Recipient, error) {
+	return r.recipientReader(ctx, r.db, userID, profileID)
+}
+
+// RecipientTx reads the same delivery-time state through the caller's
+// send-start transaction, so the final guard sees its own uncommitted pause,
+// deletion, and profile changes.
+func (r *deliveryRecipients) RecipientTx(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID string) (delivery.Recipient, error) {
+	if tx == nil {
+		return delivery.Recipient{}, fmt.Errorf("app: recipient transaction missing")
+	}
+	return r.recipientReader(ctx, tx, userID, profileID)
+}
+
+func (r *deliveryRecipients) recipientReader(ctx context.Context, reader appSQLReader, userID identity.UserID, profileID string) (delivery.Recipient, error) {
 	var (
 		chatID            int64
 		blocked, deletion int
 	)
-	err := r.db.QueryRowContext(ctx, `SELECT chat_id, blocked, deletion_requested FROM users WHERE id = ?`, int64(userID)).
+	err := reader.QueryRowContext(ctx, `SELECT chat_id, blocked, deletion_requested FROM users WHERE id = ?`, int64(userID)).
 		Scan(&chatID, &blocked, &deletion)
 	if errors.Is(err, sql.ErrNoRows) {
 		return delivery.Recipient{UserID: userID, Found: false}, nil
@@ -1619,20 +2339,20 @@ func (r *deliveryRecipients) Recipient(ctx context.Context, userID identity.User
 		NotificationsEnabled: true,
 	}
 	if profileID != "" {
-		return r.profileRecipient(ctx, recipient, profileID)
+		return r.profileRecipientReader(ctx, reader, recipient, profileID)
 	}
-	return r.announcementRecipient(ctx, recipient)
+	return r.announcementRecipientReader(ctx, reader, recipient)
 }
 
 // profileRecipient reads the gate state of the profile that owns the intent.
 // An inactive, deleted, or foreign profile is reported as not found so the
 // intent is cancelled instead of being gated by another profile's state.
-func (r *deliveryRecipients) profileRecipient(ctx context.Context, recipient delivery.Recipient, profileID string) (delivery.Recipient, error) {
+func (r *deliveryRecipients) profileRecipientReader(ctx context.Context, reader appSQLReader, recipient delivery.Recipient, profileID string) (delivery.Recipient, error) {
 	var (
 		notifications, profileDeletion, emergency int
 		dndStart, dndEnd                          sql.NullString
 	)
-	err := r.db.QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT notifications_enabled, deletion_requested, dnd_start, dnd_end, emergency_bypass
 FROM profiles WHERE id = ? AND user_id = ? AND active = 1`, profileID, int64(recipient.UserID)).
 		Scan(&notifications, &profileDeletion, &dndStart, &dndEnd, &emergency)
@@ -1658,8 +2378,8 @@ FROM profiles WHERE id = ? AND user_id = ? AND active = 1`, profileID, int64(rec
 // shared quiet window and emergency bypass are read from an active profile in
 // the fixed Home, Work, Family order. A member without active profiles keeps
 // the historical default of an enabled normal announcement and no bypass.
-func (r *deliveryRecipients) announcementRecipient(ctx context.Context, recipient delivery.Recipient) (delivery.Recipient, error) {
-	rows, err := r.db.QueryContext(ctx, `
+func (r *deliveryRecipients) announcementRecipientReader(ctx context.Context, reader appSQLReader, recipient delivery.Recipient) (delivery.Recipient, error) {
+	rows, err := reader.QueryContext(ctx, `
 SELECT notifications_enabled, deletion_requested, dnd_start, dnd_end, emergency_bypass
 FROM profiles WHERE user_id = ? AND active = 1
 ORDER BY CASE profile_name WHEN 'home' THEN 1 WHEN 'work' THEN 2 ELSE 3 END`, int64(recipient.UserID))
@@ -1723,43 +2443,188 @@ type scheduleValidity struct {
 	profiles *profile.Service
 }
 
+// scheduleAlertApplicable reports whether a snapshot's published schedule may
+// back an automatic schedule-derived alert. A recognized operator
+// applicability warning suppresses every normal alert, while command replies
+// keep rendering the same schedule as a qualified warning.
+func scheduleAlertApplicable(snapshot model.Snapshot) bool {
+	return snapshot.UnavailableReason != "schedule_may_not_apply"
+}
+
+// deliverySnapshotApplicable fails closed when the current publication carries
+// the operator's recognized schedule applicability warning.
+func deliverySnapshotApplicable(snapshots []model.Snapshot, currentID string) bool {
+	if currentID == "" {
+		return false
+	}
+	for _, snapshot := range snapshots {
+		if snapshot.ID == currentID {
+			return scheduleAlertApplicable(snapshot)
+		}
+	}
+	return false
+}
+
 func (s *scheduleValidity) ScheduleUsable(ctx context.Context, profileID string) (bool, error) {
+	validation, err := s.ValidateSchedule(ctx, nil, profileID, "", s.pipeline.clock.Now())
+	if err != nil {
+		return false, err
+	}
+	return validation.Usable, nil
+}
+
+// ValidateSchedule reads all exact profile, activation, emergency, and
+// publication evidence through the caller's transaction. The outbox calls it
+// inside the send-start transaction, so it must not perform network work.
+func (s *scheduleValidity) ValidateSchedule(ctx context.Context, tx *sql.Tx, profileID, sourceID string, now time.Time) (delivery.ScheduleValidation, error) {
+	validation := delivery.ScheduleValidation{ProfileID: profileID, SourceID: sourceID}
+	reader := appSQLReader(s.pipeline.db)
+	if tx != nil {
+		reader = tx
+	}
+	var region, operator, queue string
+	err := reader.QueryRowContext(ctx, `
+SELECT region_id, operator_id, queue_key FROM profiles WHERE id = ? AND active = 1`, profileID).
+		Scan(&region, &operator, &queue)
+	if errors.Is(err, sql.ErrNoRows) {
+		validation.Reason = "unusable_schedule"
+		return validation, nil
+	}
+	if err != nil {
+		return validation, fmt.Errorf("app: load profile scope %s: %w", profileID, store.Translate(err))
+	}
+	validation.RegionID, validation.OperatorID, validation.QueueKey = region, operator, queue
+	if sourceID == "" {
+		activation, err := loadRegionActivation(ctx, reader)
+		if err != nil {
+			return validation, err
+		}
+		sourceID = string(activation.selected(model.RegionID(region)))
+		validation.SourceID = sourceID
+	}
+	emergency := status.EmergencyNotApplicable
+	if region == string(alert.MykolaivRegion) {
+		// Active or unresolved regional evidence makes every Mykolaiv queue
+		// unusable at dispatch, so persisted schedule intents are cancelled
+		// instead of retried as a current-state claim. Dnipro is unchanged.
+		evidence, err := newEmergencyEvidenceSource(s.pipeline.db, s.pipeline.clock, s.pipeline.thresholds.FetchRecency).
+			forScopeReader(ctx, reader, model.RegionID(region))
+		if err != nil {
+			return validation, err
+		}
+		if evidence.State != alert.EmergencyClear {
+			validation.Reason = "unusable_schedule"
+			return validation, nil
+		}
+		emergency = status.EmergencyClear
+	}
+	activation, err := loadRegionActivation(ctx, reader)
+	if err != nil {
+		return validation, err
+	}
+	if activation.selected(model.RegionID(region)) != model.SourceID(sourceID) {
+		validation.Reason = "incompatible_source"
+		return validation, nil
+	}
+	snapshots, err := s.pipeline.loadSnapshotsReader(ctx, reader, model.RegionID(region), model.OperatorID(operator), model.QueueKey(queue))
+	if err != nil {
+		return validation, err
+	}
+	resolver, err := status.New(s.pipeline.clock)
+	if err != nil {
+		return validation, fmt.Errorf("app: build status resolver: %w", err)
+	}
+	view := resolver.Now(snapshots, model.QueueKey(queue))
+	validation.FetchedAt = view.Snapshot.Provenance.FetchedAt
+	trust := status.NowTrust(view, emergency)
+	validation.StatusIcon = deliveryScheduleStatusIcon(view, trust)
+	if trust == status.TrustApplicabilityUnknown {
+		// A recognized warning suppresses every normal schedule-derived send,
+		// not only the circle-bearing kinds.
+		validation.Reason = "unknown_applicability"
+		return validation, nil
+	}
+	if view.Stale || !deliverySnapshotApplicable(snapshots, view.Snapshot.ID) {
+		validation.Reason = "unusable_schedule"
+		if view.UnavailableReason == "schedule_may_not_apply" {
+			validation.Reason = "unknown_applicability"
+		}
+		return validation, nil
+	}
+	if view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages {
+		validation.Reason = "unusable_schedule"
+		return validation, nil
+	}
+	if validation.FetchedAt.IsZero() {
+		validation.Reason = "missing_fetch"
+		return validation, nil
+	}
+	if validation.FetchedAt.After(now) {
+		validation.Reason = "future_fetch"
+		return validation, nil
+	}
+	if now.Sub(validation.FetchedAt) >= 5*time.Minute {
+		validation.Reason = "stale_fetch"
+		return validation, nil
+	}
+	validation.Usable = true
+	return validation, nil
+}
+
+// RefreshSchedule refreshes only the exact source that is currently selected
+// for the profile's region. The refresh service owns the lease and fencing.
+func (s *scheduleValidity) RefreshSchedule(ctx context.Context, profileID, sourceID string) error {
 	var region, operator, queue string
 	err := s.pipeline.db.QueryRowContext(ctx, `
 SELECT region_id, operator_id, queue_key FROM profiles WHERE id = ? AND active = 1`, profileID).
 		Scan(&region, &operator, &queue)
 	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
+		return fmt.Errorf("app: refresh schedule profile %s: profile unavailable", profileID)
 	}
 	if err != nil {
-		return false, fmt.Errorf("app: load profile scope %s: %w", profileID, store.Translate(err))
+		return fmt.Errorf("app: load profile scope %s: %w", profileID, store.Translate(err))
 	}
-	if region == string(alert.MykolaivRegion) {
-		// Active or unresolved regional evidence makes every Mykolaiv queue
-		// unusable at dispatch, so persisted schedule intents are cancelled
-		// instead of retried as a current-state claim. Dnipro is unchanged.
-		evidence, err := newEmergencyEvidenceSource(s.pipeline.db, s.pipeline.clock, s.pipeline.thresholds.FetchRecency, s.pipeline.thresholds.MaxPublicationAge).
-			forScope(ctx, model.RegionID(region))
-		if err != nil {
-			return false, err
-		}
-		if evidence.State != alert.EmergencyClear {
-			return false, nil
-		}
-	}
-	snapshots, err := s.pipeline.loadSnapshots(ctx, model.RegionID(region), model.OperatorID(operator), model.QueueKey(queue))
+	activation, err := loadRegionActivation(ctx, s.pipeline.db)
 	if err != nil {
-		return false, err
+		return err
 	}
-	resolver, err := status.New(s.pipeline.clock)
-	if err != nil {
-		return false, fmt.Errorf("app: build status resolver: %w", err)
+	if activation.selected(model.RegionID(region)) != model.SourceID(sourceID) {
+		return fmt.Errorf("app: refresh schedule profile %s: source %s is no longer selected", profileID, sourceID)
 	}
-	view := resolver.Now(snapshots, model.QueueKey(queue))
-	if view.Stale {
-		return false, nil
+	return s.pipeline.Refresh(ctx, RefreshScope{
+		Region:   model.RegionID(region),
+		Operator: model.OperatorID(operator),
+		Queue:    model.QueueKey(queue),
+	})
+}
+
+// deliveryAttemptStatus adapts the delivery renderer contract to the alert
+// package's attempt-local status replacement.
+func deliveryAttemptStatus(kind, text, circle string) (string, bool) {
+	return alert.RenderAttemptStatus(alert.Kind(kind), text, circle)
+}
+
+var _ delivery.AttemptStatusRenderer = deliveryAttemptStatus
+
+// deliveryScheduleStatusIcon reports the current state circle used by the
+// attempt-local prewarning and restoration rendering. Only trusted evidence can
+// make a current claim: a definite or possible current interval keeps its
+// colour, while clear requires trustworthy previous-day coverage. Untrusted,
+// uncovered and state-only views have no icon at all.
+func deliveryScheduleStatusIcon(view status.NowView, trust status.Trust) string {
+	if trust != status.TrustTrusted {
+		return ""
 	}
-	return view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages, nil
+	switch {
+	case view.Current != nil:
+		return "🔴"
+	case view.PossibleCurrent != nil:
+		return "🟡"
+	case view.PreviousDayCovered && (view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages):
+		return "🟢"
+	default:
+		return ""
+	}
 }
 
 // --- Telegram adapters -------------------------------------------------------
@@ -1888,9 +2753,11 @@ func (t *telegramProfiles) SetEmergencyBypass(ctx context.Context, userID identi
 // any intents that remain pending or processing.
 func (t *telegramProfiles) RequestDeletion(ctx context.Context, userID identity.UserID) (telegram.DeletionStatus, error) {
 	var active profile.Profile
+	var bound *profile.Service
 	apply := func(tx *sql.Tx) error {
 		var err error
-		active, err = t.service.WithTx(tx).RequestDeletion(ctx, userID)
+		bound = t.service.WithTx(tx)
+		active, err = bound.RequestDeletion(ctx, userID)
 		if err != nil {
 			return err
 		}
@@ -1905,6 +2772,9 @@ func (t *telegramProfiles) RequestDeletion(ctx context.Context, userID identity.
 	}
 	if err != nil {
 		return telegram.DeletionStatus{}, err
+	}
+	if t.tx == nil {
+		bound.EmitCommitted(ctx)
 	}
 	return telegram.DeletionStatus{Requested: active.DeletionRequested}, nil
 }
@@ -1980,22 +2850,35 @@ func localityOptions(options []profile.LocalityOption) []telegram.Option {
 type telegramStatus struct{ pipeline *Pipeline }
 
 func (t *telegramStatus) Now(ctx context.Context, scope telegram.Scope) (telegram.NowView, error) {
-	snapshots, resolver, err := t.resolve(ctx, scope)
+	data, err := t.nowData(ctx, scope)
 	if err != nil {
 		return telegram.NowView{}, err
+	}
+	return BuildNowView(data)
+}
+
+// nowData loads the Now view inputs in the adapter's established read order:
+// the scope's snapshots, the emergency evidence, then the region label.
+func (t *telegramStatus) nowData(ctx context.Context, scope telegram.Scope) (PreviewData, error) {
+	snapshots, _, err := t.resolve(ctx, scope)
+	if err != nil {
+		return PreviewData{}, err
 	}
 	emergency, err := t.emergency(ctx, scope.Region)
 	if err != nil {
-		return telegram.NowView{}, err
+		return PreviewData{}, err
 	}
-	view := resolver.Now(snapshots, scope.Queue)
-	out := nowView(view)
-	out.Trust = telegramTrust(status.NowTrust(view, emergency))
-	out.RegionName, err = t.regionName(ctx, scope.Region)
+	regionName, err := t.regionName(ctx, scope.Region)
 	if err != nil {
-		return telegram.NowView{}, err
+		return PreviewData{}, err
 	}
-	return out, nil
+	return PreviewData{
+		Snapshots:  snapshots,
+		Scope:      scope,
+		Emergency:  emergency,
+		RegionName: regionName,
+		Now:        t.pipeline.clock.Now(),
+	}, nil
 }
 
 // RefreshInProgress reports whether the user's queue is covered by a refresh
@@ -2009,35 +2892,71 @@ func (t *telegramStatus) RefreshInProgress(scope telegram.Scope) bool {
 }
 
 func (t *telegramStatus) Day(ctx context.Context, scope telegram.Scope) (telegram.DayView, error) {
-	snapshots, resolver, err := t.resolve(ctx, scope)
+	data, err := t.dayData(ctx, scope)
 	if err != nil {
 		return telegram.DayView{}, err
 	}
-	emergency, err := t.emergency(ctx, scope.Region)
-	if err != nil {
-		return telegram.DayView{}, err
+	view, err := BuildDayView(data, false)
+	if err == nil && t.pipeline.logger != nil && t.pipeline.logger.Enabled(ctx, slog.LevelDebug) {
+		snapshot := selectedRevisionSnapshot(data.Snapshots, view)
+		if snapshot == nil {
+			logging.EmitContext(ctx, t.pipeline.logger, slog.LevelDebug, logging.MsgScheduleRevision,
+				logging.Component("app"), logging.Stage("select"), logging.Reason("no_snapshot"))
+		} else {
+			logging.EmitContext(ctx, t.pipeline.logger, slog.LevelDebug, logging.MsgScheduleRevision,
+				logging.Component("app"), logging.Stage("select"), logging.CanonicalRevision(snapshot.Provenance.Digest),
+				logging.Source(string(snapshot.Source)), logging.Region(string(snapshot.Region)),
+				logging.Operator(string(snapshot.Operator)), logging.Queue(string(snapshot.Queue)), logging.DateLabel(snapshot.DateLabel))
+		}
 	}
-	view := resolver.Today(snapshots, scope.Queue)
-	out := dayView(view)
-	out.Trust = telegramTrust(status.DayTrust(view, emergency))
-	out.FetchedAt = fetchedAtFor(snapshots, scope.Region, scope.Operator, view.Queue, view.Label)
-	return out, nil
+	return view, err
+}
+
+// selectedRevisionSnapshot matches only already-loaded provenance, never resolving again.
+func selectedRevisionSnapshot(snapshots []model.Snapshot, view telegram.DayView) *model.Snapshot {
+	var match *model.Snapshot
+	for i := range snapshots {
+		s := &snapshots[i]
+		if s.Region != view.Region || s.Operator != view.Operator || s.Queue != view.Queue || s.Source != view.Source || s.DateLabel != view.Label {
+			continue
+		}
+		if match != nil {
+			return nil
+		}
+		match = s
+	}
+	if match == nil || match.Provenance.Digest == "" {
+		return nil
+	}
+	return match
 }
 
 func (t *telegramStatus) Tomorrow(ctx context.Context, scope telegram.Scope) (telegram.DayView, error) {
-	snapshots, resolver, err := t.resolve(ctx, scope)
+	data, err := t.dayData(ctx, scope)
 	if err != nil {
 		return telegram.DayView{}, err
+	}
+	return BuildDayView(data, true)
+}
+
+// dayData loads the day view inputs in the adapter's established read order:
+// the scope's snapshots, then the emergency evidence. A day view carries no
+// region label, so the adapter adds no region read.
+func (t *telegramStatus) dayData(ctx context.Context, scope telegram.Scope) (PreviewData, error) {
+	snapshots, _, err := t.resolve(ctx, scope)
+	if err != nil {
+		return PreviewData{}, err
 	}
 	emergency, err := t.emergency(ctx, scope.Region)
 	if err != nil {
-		return telegram.DayView{}, err
+		return PreviewData{}, err
 	}
-	view := resolver.Tomorrow(snapshots, scope.Queue)
-	out := dayView(view)
-	out.Trust = telegramTrust(status.DayTrust(view, emergency))
-	out.FetchedAt = fetchedAtFor(snapshots, scope.Region, scope.Operator, view.Queue, view.Label)
-	return out, nil
+	return PreviewData{
+		Snapshots: snapshots,
+		Scope:     scope,
+		Emergency: emergency,
+		Now:       t.pipeline.clock.Now(),
+	}, nil
 }
 
 func (t *telegramStatus) Region(ctx context.Context, region model.RegionID) (telegram.RegionSummary, error) {
@@ -2084,15 +3003,22 @@ SELECT operator_id, queue_key FROM queues WHERE region_id = ? ORDER BY operator_
 	out := telegram.RegionSummary{Region: summary.Region, RegionName: regionName, Label: summary.Label,
 		Emergency: status.RegionalEmergency(emergency)}
 	haveSource := false
+	haveFetch := false
 	for _, group := range summary.Groups {
 		converted := telegram.OperatorGroup{Operator: group.Operator, OperatorName: operatorNames[group.Operator]}
 		for _, view := range group.Queues {
 			queueView := nowView(view)
 			queueView.Trust = telegramTrust(status.RegionTrust(view, emergency))
 			queueFetched := fetchedAtFor(snapshots, view.Region, view.Operator, view.Queue, summary.Label)
+			// The region update line belongs to the first queue's own operator.
+			// Resolve it from that queue alone so a sibling operator publishing
+			// the same queue key can never lend its retrieval time.
+			if !haveFetch {
+				out.FetchedAt = queueFetched
+				haveFetch = true
+			}
 			if !haveSource && view.Source != "" {
 				out.Source = view.Source
-				out.FetchedAt = queueFetched
 				haveSource = true
 			}
 			converted.Queues = append(converted.Queues, queueView)
@@ -2109,19 +3035,12 @@ func (t *telegramStatus) emergency(ctx context.Context, region model.RegionID) (
 	if region != alert.MykolaivRegion {
 		return status.EmergencyNotApplicable, nil
 	}
-	evidence, err := newEmergencyEvidenceSource(t.pipeline.db, t.pipeline.clock, t.pipeline.thresholds.FetchRecency, t.pipeline.thresholds.MaxPublicationAge).
+	evidence, err := newEmergencyEvidenceSource(t.pipeline.db, t.pipeline.clock, t.pipeline.thresholds.FetchRecency).
 		forScope(ctx, region)
 	if err != nil {
 		return status.EmergencyUnresolved, err
 	}
-	switch evidence.State {
-	case alert.EmergencyActive:
-		return status.EmergencyActive, nil
-	case alert.EmergencyClear:
-		return status.EmergencyClear, nil
-	default:
-		return status.EmergencyUnresolved, nil
-	}
+	return emergencyTrustState(region, evidence), nil
 }
 
 func telegramTrust(trust status.Trust) telegram.StatusTrust {
@@ -2132,6 +3051,8 @@ func telegramTrust(trust status.Trust) telegram.StatusTrust {
 		return telegram.TrustHistorical
 	case status.TrustUnavailable:
 		return telegram.TrustSuppressed
+	case status.TrustApplicabilityUnknown:
+		return telegram.TrustApplicabilityUnknown
 	default:
 		return telegram.TrustTrusted
 	}
@@ -2216,6 +3137,7 @@ func nowView(view status.NowView) telegram.NowView {
 		State:              view.State,
 		Stale:              view.Stale,
 		PreviousDayCovered: view.PreviousDayCovered,
+		ClearCovered:       view.ClearCovered,
 		Snapshot:           view.Snapshot,
 	}
 	if view.Current != nil {

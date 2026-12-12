@@ -295,10 +295,86 @@ func TestCatalogueEvidenceStates(t *testing.T) {
 		})
 	}
 
-	stale := Freshness{Now: fetchedAt.Add(2 * time.Hour), LastSuccessAt: fetchedAt.Add(2 * time.Hour), HasLastSuccess: true, Thresholds: Thresholds{FetchRecency: time.Hour, MaxObservationAge: time.Hour}}
+	// Catalogue staleness is per-catalogue fetch recency; the other bounds are
+	// irrelevant to it.
+	stale := Freshness{Now: fetchedAt.Add(2 * time.Hour), Thresholds: Thresholds{FetchRecency: time.Hour, MaxObservationAge: time.Hour}}
 	if evidence := EvaluateEvidence(gavClear, sgavClear, stale); evidence.State != EvidenceUnknown {
 		t.Fatalf("stale catalogues = %s, want unknown", evidence.State)
 	}
+}
+
+func TestCatalogueStaleUsesPerCatalogueFetchRecency(t *testing.T) {
+	fetchedAt := time.Date(2026, 11, 30, 21, 20, 42, 0, time.UTC)
+	thresholds := Thresholds{FetchRecency: 15 * time.Minute, MaxObservationAge: time.Hour}
+	catalogue := func(kind CatalogueKind, fetched, firstObserved time.Time) Catalogue {
+		return Catalogue{Kind: kind, Valid: true, FetchedAt: fetched, FirstObservedAt: firstObserved}
+	}
+	freshness := Freshness{Now: fetchedAt.Add(time.Minute), Thresholds: thresholds}
+
+	t.Run("observation age is irrelevant", func(t *testing.T) {
+		// An unchanged digest can keep its original first observation for far
+		// longer than the observation bound; its own recent fetch keeps it fresh.
+		unchanged := catalogue(CatalogueGAV, fetchedAt, fetchedAt.Add(-48*time.Hour))
+		if freshness.CatalogueStale(unchanged) {
+			t.Fatal("recently fetched catalogue reported stale for observation age")
+		}
+		noObservation := catalogue(CatalogueGAV, fetchedAt, time.Time{})
+		if freshness.CatalogueStale(noObservation) {
+			t.Fatal("recently fetched catalogue reported stale without an observation instant")
+		}
+	})
+
+	t.Run("exact fetch recency boundary", func(t *testing.T) {
+		atBoundary := Freshness{Now: fetchedAt.Add(thresholds.FetchRecency), Thresholds: thresholds}
+		if atBoundary.CatalogueStale(catalogue(CatalogueGAV, fetchedAt, fetchedAt)) {
+			t.Fatal("catalogue at the exact recency boundary reported stale")
+		}
+		beyond := Freshness{Now: fetchedAt.Add(thresholds.FetchRecency + time.Nanosecond), Thresholds: thresholds}
+		if !beyond.CatalogueStale(catalogue(CatalogueGAV, fetchedAt, fetchedAt)) {
+			t.Fatal("catalogue one nanosecond beyond the recency boundary reported fresh")
+		}
+	})
+
+	t.Run("unusable fetch instants", func(t *testing.T) {
+		if !freshness.CatalogueStale(catalogue(CatalogueGAV, time.Time{}, fetchedAt)) {
+			t.Fatal("catalogue with zero fetch time reported fresh")
+		}
+		if !freshness.CatalogueStale(catalogue(CatalogueGAV, freshness.Now.Add(time.Nanosecond), fetchedAt)) {
+			t.Fatal("catalogue fetched after Now reported fresh")
+		}
+	})
+
+	t.Run("invalid catalogue", func(t *testing.T) {
+		invalid := catalogue(CatalogueGAV, fetchedAt, fetchedAt)
+		invalid.Valid = false
+		if !freshness.CatalogueStale(invalid) {
+			t.Fatal("invalid catalogue reported fresh")
+		}
+	})
+
+	t.Run("zero Now", func(t *testing.T) {
+		noNow := Freshness{Thresholds: thresholds}
+		if !noNow.CatalogueStale(catalogue(CatalogueGAV, fetchedAt, fetchedAt)) {
+			t.Fatal("catalogue reported fresh with zero Now")
+		}
+	})
+
+	t.Run("catalogues are independent", func(t *testing.T) {
+		gavStale := catalogue(CatalogueGAV, fetchedAt.Add(-thresholds.FetchRecency-time.Minute), fetchedAt)
+		sgavFresh := catalogue(CatalogueSGAV, fetchedAt, fetchedAt)
+		if !freshness.CatalogueStale(gavStale) {
+			t.Fatal("GAV beyond fetch recency reported fresh")
+		}
+		if freshness.CatalogueStale(sgavFresh) {
+			t.Fatal("SGAV within fetch recency reported stale because of GAV")
+		}
+		if !freshness.CatalogueStale(catalogue(CatalogueSGAV, fetchedAt.Add(-thresholds.FetchRecency-time.Minute), fetchedAt)) {
+			t.Fatal("SGAV beyond fetch recency reported fresh")
+		}
+		if freshness.CatalogueStale(catalogue(CatalogueGAV, fetchedAt, fetchedAt)) {
+			t.Fatal("GAV within fetch recency reported stale because of SGAV")
+		}
+	})
 }
 
 func TestCatalogueDigestIgnoresOrderAndIDs(t *testing.T) {
@@ -374,8 +450,14 @@ func TestUnchangedRefetchKeepsObservationAge(t *testing.T) {
 	if recent.SnapshotStale(again) {
 		t.Fatal("snapshot within both local bounds reported stale")
 	}
-	if !freshness.CatalogueStale(refetched.GAV) {
-		t.Fatal("catalogue with expired observation age reported fresh")
+	// Catalogue freshness is its own fetch recency: an old unchanged
+	// observation does not stale it, but an old fetch does.
+	if freshness.CatalogueStale(refetched.GAV) {
+		t.Fatal("catalogue within fetch recency reported stale for observation age")
+	}
+	olderCatalogue := Catalogue{Kind: CatalogueGAV, Valid: true, FetchedAt: refetchAt.Add(-16 * time.Minute), FirstObservedAt: refetchAt}
+	if !freshness.CatalogueStale(olderCatalogue) {
+		t.Fatal("catalogue beyond fetch recency reported fresh")
 	}
 
 	// The same content observed under a different role is a separate

@@ -5,10 +5,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
 	"energy-mk/internal/announcement"
+	"energy-mk/internal/apperr"
+	"energy-mk/internal/delivery"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/privacy"
 	"energy-mk/internal/store"
 )
@@ -35,6 +39,12 @@ func (p *Pipeline) DispatchAnnouncements(ctx context.Context) error {
 		if canceled(ctx) {
 			return nil
 		}
+		logging.Emit(p.logger, slog.LevelError, logging.MsgInternalStorageFault,
+			logging.Component("job"),
+			logging.Stage("job"),
+			logging.Operation("query"),
+			logging.ErrorClass(apperr.Class(err)),
+		)
 		return fmt.Errorf("app: list announcements: %w", err)
 	}
 
@@ -54,11 +64,22 @@ func (p *Pipeline) DispatchAnnouncements(ctx context.Context) error {
 				continue
 			}
 		}
-		if _, err := service.Dispatch(ctx, item.ID); err != nil {
+		result, err := service.Dispatch(ctx, item.ID)
+		if err != nil {
 			if canceled(ctx) {
 				return errors.Join(failures...)
 			}
 			failures = append(failures, fmt.Errorf("app: dispatch announcement %s: %w", item.ID, err))
+			continue
+		}
+		// UpdatedAt is the service's dispatch decision time, including when a
+		// scheduled announcement expires before an audience is resolved.
+		// A resumed dispatch has no new audience and must remain quiet.
+		if (result.Recipients > 0 && result.Announcement.State == announcement.StateDispatching) ||
+			(item.State == announcement.StateScheduled && result.Announcement.State == announcement.StateCompleted &&
+				(result.Announcement.ExpiresAt == nil || result.Announcement.UpdatedAt.Before(*result.Announcement.ExpiresAt))) {
+			logging.EmitContext(ctx, p.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+				logging.Component("job"), logging.Action("announcement.dispatch"), logging.Count(int64(result.Recipients)))
 		}
 	}
 	return errors.Join(failures...)
@@ -68,8 +89,15 @@ func (p *Pipeline) DispatchAnnouncements(ctx context.Context) error {
 // user-linked records daily until the context ends. Cancellation is expected
 // and returns nil.
 func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
-	ticker := time.NewTicker(scheduledJobTick)
-	defer ticker.Stop()
+	ticks := p.scheduledTicks
+	if ticks == nil {
+		ticks = func(d time.Duration) (<-chan time.Time, func()) {
+			ticker := time.NewTicker(d)
+			return ticker.C, ticker.Stop
+		}
+	}
+	tick, stop := ticks(scheduledJobTick)
+	defer stop()
 
 	var nextRetention time.Time
 	for {
@@ -77,6 +105,7 @@ func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
 			return err
 		}
 		now := p.clock.Now().UTC()
+		p.cleanupSourceHistory(ctx, now)
 		if nextRetention.IsZero() || !now.Before(nextRetention) {
 			if err := p.purgeRetention(ctx); err != nil {
 				return err
@@ -89,8 +118,17 @@ func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
 				return nil
 			}
 			return ctx.Err()
-		case <-ticker.C:
+		case <-tick:
 		}
+	}
+}
+
+func (p *Pipeline) cleanupSourceHistory(ctx context.Context, now time.Time) {
+	if p.db == nil {
+		return
+	}
+	if _, err := store.CleanupSourceHistory(ctx, p.db, now); err != nil && p.logger != nil {
+		p.logger.WarnContext(ctx, "source history unavailable", "component", "source_history", "operation", "cleanup")
 	}
 }
 
@@ -124,17 +162,78 @@ func (p *Pipeline) purgeRetention(ctx context.Context) error {
 		}
 		return err
 	}
-	retention, err := privacy.NewRetention(p.db, p.clock)
+	retention, err := delivery.NewRetention(p.db, p.clock)
 	if err != nil {
 		return fmt.Errorf("app: build retention job: %w", err)
 	}
-	if _, err := retention.Purge(ctx, policy); err != nil {
+	report, err := retention.Purge(ctx, delivery.RetentionPolicy{
+		DeliveryRetention:  policy.DeliveryRetention,
+		AggregateRetention: policy.AggregateRetention,
+		MinGroup:           policy.MinGroup,
+	})
+	auxiliary := 0
+	if err == nil {
+		auxiliary, err = p.purgeRetentionAuxiliary(ctx, 256-report.Mutations)
+	}
+	if err != nil {
 		if canceled(ctx) {
 			return nil
 		}
+		logging.EmitContext(ctx, p.logger, slog.LevelError, logging.MsgRetentionPurgeFailed,
+			logging.Component("job"),
+			logging.Stage("purge"),
+			logging.Operation("retention"),
+			logging.ErrorClass(apperr.Class(err)),
+		)
 		return fmt.Errorf("app: retention purge: %w", err)
 	}
+	if p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) {
+		count := int64(report.Mutations + auxiliary)
+		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgRetentionSummary,
+			logging.Component("job"), logging.Stage("purge"), logging.Operation("retention"), logging.Count(count))
+	}
 	return nil
+}
+
+// purgeRetentionAuxiliary shares the notification cleanup's mutation budget.
+// Expired menu buttons are removed first, so cascading deletion cannot exceed
+// the remaining budget even for menus with large numbers of buttons.
+func (p *Pipeline) purgeRetentionAuxiliary(ctx context.Context, budget int) (int, error) {
+	if budget <= 0 {
+		return 0, nil
+	}
+	now := p.clock.Now().UTC()
+	used := 0
+	err := store.WithTx(ctx, p.db, func(tx *sql.Tx) error {
+		steps := []struct {
+			query string
+			stamp string
+		}{
+			{`DELETE FROM transient_confirmations WHERE rowid IN (SELECT rowid FROM transient_confirmations WHERE expires_at<=? ORDER BY expires_at,rowid LIMIT ?)`, formatTime(now)},
+			{`DELETE FROM aggregates WHERE rowid IN (SELECT rowid FROM aggregates WHERE expires_at IS NOT NULL AND expires_at<=? ORDER BY expires_at,rowid LIMIT ?)`, formatTime(now)},
+			{`DELETE FROM telegram_menu_buttons WHERE handle IN (SELECT b.handle FROM telegram_menu_buttons b JOIN telegram_menus m ON m.token=b.menu_token WHERE m.expires_at<=? ORDER BY m.expires_at,m.token,b.handle LIMIT ?)`, store.TelegramMenuTime(now)},
+			{`DELETE FROM telegram_menus WHERE token IN (SELECT m.token FROM telegram_menus m WHERE m.expires_at<=? AND NOT EXISTS (SELECT 1 FROM telegram_menu_buttons b WHERE b.menu_token=m.token) ORDER BY m.expires_at,m.token LIMIT ?)`, store.TelegramMenuTime(now)},
+		}
+		for _, step := range steps {
+			if used == budget {
+				break
+			}
+			result, err := tx.ExecContext(ctx, step.query, step.stamp, budget-used)
+			if err != nil {
+				return fmt.Errorf("purge expired auxiliary records: %w", store.Translate(err))
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("count expired auxiliary records: %w", err)
+			}
+			used += int(n)
+		}
+		return nil
+	})
+	if err != nil {
+		return 0, err
+	}
+	return used, nil
 }
 
 // retentionPolicy starts from the approved defaults, applies the process
@@ -169,9 +268,26 @@ func (p *Pipeline) retentionPolicy(ctx context.Context) (privacy.RetentionPolicy
 		}
 		if value, convErr := strconv.Atoi(raw); convErr == nil {
 			override.apply(value)
+		} else {
+			logging.EmitContext(ctx, p.logger, slog.LevelWarn, logging.MsgRetentionOverrideMalformed,
+				logging.Component("job"),
+				logging.Stage("retention"),
+				logging.Action(override.key),
+				logging.Reason(retentionParseClass(convErr)),
+			)
 		}
 	}
 	return policy, nil
+}
+
+// retentionParseClass maps a stored retention value conversion failure to the
+// bounded parse class recorded with the malformed-override warning.
+func retentionParseClass(err error) string {
+	var numErr *strconv.NumError
+	if errors.As(err, &numErr) && errors.Is(numErr.Err, strconv.ErrSyntax) {
+		return "unparseable"
+	}
+	return "parse_error"
 }
 
 // canceled reports expected shutdown cancellation.

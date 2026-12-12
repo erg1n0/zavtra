@@ -31,7 +31,6 @@ func TestQuietWindowDSTRepeatedHourUsesFirstOccurrence(t *testing.T) {
 	}
 }
 
-
 func activeRecipient() delivery.Recipient {
 	return delivery.Recipient{
 		UserID:               42,

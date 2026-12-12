@@ -5,11 +5,13 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"energy-mk/internal/alert"
 	"energy-mk/internal/clock"
+	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
 	"energy-mk/internal/profile"
 	"energy-mk/internal/store"
@@ -26,9 +28,22 @@ import (
 // change that caused it, so a rejected or rolled-back change leaves every
 // pending row in place.
 type profileIntents struct {
-	db    *sql.DB
-	clock clock.Clock
-	tx    *sql.Tx
+	db        *sql.DB
+	clock     clock.Clock
+	log       *slog.Logger
+	tx        *sql.Tx
+	committed *[]profileTerminalChange
+}
+
+type profileTerminalChange struct {
+	store.TerminalChange
+	kind string
+}
+
+func (p *profileIntents) emitChanges(ctx context.Context, changes []profileTerminalChange) {
+	for _, change := range changes {
+		delivery.EmitCommittedDecisions(ctx, p.log, p.db, []store.TerminalChange{change.TerminalChange}, change.kind, 0, "", "")
+	}
 }
 
 var (
@@ -51,7 +66,18 @@ func (p *profileIntents) WithTx(tx *sql.Tx) profile.IntentInvalidator {
 	}
 	bound := *p
 	bound.tx = tx
+	bound.committed = new([]profileTerminalChange)
 	return &bound
+}
+
+// EmitCommitted reports the rows captured by this transaction once its owner commits.
+func (p *profileIntents) EmitCommitted(ctx context.Context) {
+	if p == nil || p.committed == nil {
+		return
+	}
+	changes := *p.committed
+	*p.committed = nil
+	p.emitChanges(ctx, changes)
 }
 
 // Invalidate cancels pending intents for userID. The reason is the profile
@@ -65,9 +91,7 @@ func (p *profileIntents) Invalidate(ctx context.Context, userID identity.UserID,
 	if p.tx == nil && p.db == nil {
 		return fmt.Errorf("invalidate %s intents for user %d: nil database", reason, userID)
 	}
-	err := p.transact(ctx, func(tx *sql.Tx) error {
-		return p.cancel(ctx, tx, userID, "", reason)
-	})
+	err := p.cancelAll(ctx, userID, "", reason)
 	if err != nil {
 		return fmt.Errorf("invalidate %s intents for user %d: %w", reason, userID, err)
 	}
@@ -87,9 +111,7 @@ func (p *profileIntents) InvalidateProfile(ctx context.Context, userID identity.
 	if p.tx == nil && p.db == nil {
 		return fmt.Errorf("invalidate %s intents for profile %s: nil database", reason, profileID)
 	}
-	err := p.transact(ctx, func(tx *sql.Tx) error {
-		return p.cancel(ctx, tx, userID, profileID, reason)
-	})
+	err := p.cancelAll(ctx, userID, profileID, reason)
 	if err != nil {
 		return fmt.Errorf("invalidate %s intents for profile %s of user %d: %w", reason, profileID, userID, err)
 	}
@@ -108,9 +130,26 @@ func (p *profileIntents) RescheduleLead(ctx context.Context, userID identity.Use
 	if p.tx == nil && p.db == nil {
 		return fmt.Errorf("reschedule %s intents for user %d: nil database", reason, userID)
 	}
-	err := p.transact(ctx, func(tx *sql.Tx) error {
-		return p.reschedule(ctx, tx, userID, minutes)
-	})
+	var cursor string
+	var err error
+	for {
+		var next string
+		var changes []profileTerminalChange
+		err = p.transact(ctx, func(tx *sql.Tx) error {
+			var inner error
+			next, inner = p.reschedule(ctx, tx, userID, minutes, cursor, &changes)
+			return inner
+		})
+		if err == nil && p.tx == nil {
+			p.emitChanges(ctx, changes)
+		} else if err == nil && p.committed != nil {
+			*p.committed = append(*p.committed, changes...)
+		}
+		if err != nil || next == "" {
+			break
+		}
+		cursor = next
+	}
 	if err != nil {
 		return fmt.Errorf("reschedule %s intents for user %d: %w", reason, userID, err)
 	}
@@ -124,6 +163,29 @@ func (p *profileIntents) transact(ctx context.Context, fn func(*sql.Tx) error) e
 	return store.WithTx(ctx, p.db, fn)
 }
 
+// Bound menu operations remain in the caller's single-user transaction so
+// profile changes and their invalidations roll back together. Unbound calls
+// commit each bounded selection independently.
+func (p *profileIntents) cancelAll(ctx context.Context, userID identity.UserID, profileID, reason string) error {
+	for {
+		var count int
+		var changes []profileTerminalChange
+		err := p.transact(ctx, func(tx *sql.Tx) error {
+			var err error
+			count, err = p.cancel(ctx, tx, userID, profileID, reason, &changes)
+			return err
+		})
+		if err == nil && p.tx == nil {
+			p.emitChanges(ctx, changes)
+		} else if err == nil && p.committed != nil {
+			*p.committed = append(*p.committed, changes...)
+		}
+		if err != nil || count == 0 {
+			return err
+		}
+	}
+}
+
 func (p *profileIntents) now() time.Time {
 	return p.clock.Now().UTC().Truncate(time.Second)
 }
@@ -135,39 +197,68 @@ func (p *profileIntents) now() time.Time {
 // silence) is confined to pending schedule-derived intents. A non-empty
 // profileID narrows the scope to one fixed slot; an empty profileID covers
 // every active profile.
-func (p *profileIntents) cancel(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID string, reason string) error {
+func (p *profileIntents) cancel(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID, reason string, changes *[]profileTerminalChange) (int, error) {
+	terminalReason := profileCancellationReason(reason)
 	if err := closeChangeGenerations(ctx, tx, userID, profileID, reason); err != nil {
-		return err
+		return 0, err
 	}
+	count := 0
 	if reason == "quiet_change" || reason == profile.ReasonSilence || reason == profile.ReasonScopeChange || reason == profile.ReasonDeletion {
 		now := formatTime(p.now())
-		if _, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='cancelled', updated_at=?
+		if err := collectProfileChanges(ctx, tx, changes, terminalReason, p.now(), `
+UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?,
+ terminal_reason_code=?, terminal_description_version=1, retry_disposition='not_retryable_before_send',
+ claimed_by=NULL, claimed_until=NULL, updated_at=?
 WHERE state='in_flight' AND intent_id IN (
  SELECT id FROM intents WHERE user_id=? AND state='processing'
- AND send_started_at IS NULL AND (?='' OR profile_id=?) AND kind IN ('quiet_prewindow','quiet_postwindow'))`, now, int64(userID), profileID, profileID); err != nil {
-			return fmt.Errorf("cancel claimed quiet deliveries: %w", store.Translate(err))
+ AND send_started_at IS NULL AND (?='' OR profile_id=?) AND kind IN ('quiet_prewindow','quiet_postwindow')
+ ORDER BY id LIMIT 100) RETURNING id,intent_id,(SELECT kind FROM intents WHERE id=deliveries.intent_id)`, now, terminalReason, now, int64(userID), profileID, profileID); err != nil {
+			return 0, fmt.Errorf("cancel claimed quiet deliveries: %w", store.Translate(err))
 		}
-		if _, err := tx.ExecContext(ctx, `
+		result, err := tx.ExecContext(ctx, `
 UPDATE intents SET state='cancelled', updated_at=?
-WHERE user_id=? AND state='processing' AND send_started_at IS NULL
- AND (?='' OR profile_id=?) AND kind IN ('quiet_prewindow','quiet_postwindow')`, now, int64(userID), profileID, profileID); err != nil {
-			return fmt.Errorf("cancel claimed quiet intents: %w", store.Translate(err))
+WHERE id IN (SELECT id FROM intents WHERE user_id=? AND state='processing' AND send_started_at IS NULL
+ AND (?='' OR profile_id=?) AND kind IN ('quiet_prewindow','quiet_postwindow') ORDER BY id LIMIT 100)`, now, int64(userID), profileID, profileID)
+		if err != nil {
+			return 0, fmt.Errorf("cancel claimed quiet intents: %w", store.Translate(err))
+		}
+		n, err := result.RowsAffected()
+		if err != nil {
+			return 0, fmt.Errorf("count claimed quiet intents: %w", err)
+		}
+		count = int(n)
+	}
+	if count < 100 {
+		ids, err := p.pendingIntentIDs(ctx, tx, userID, profileID, reason, 100-count)
+		if err != nil {
+			return 0, err
+		}
+		if len(ids) > 0 {
+			if err := cancelIntentRows(ctx, tx, userID, ids, p.now(), terminalReason, changes); err != nil {
+				return 0, err
+			}
+			count += len(ids)
 		}
 	}
-	ids, err := p.pendingIntentIDs(ctx, tx, userID, profileID, reason)
-	if err != nil {
-		return err
-	}
-	if len(ids) > 0 {
-		if err := cancelIntentRows(ctx, tx, userID, ids, p.now()); err != nil {
-			return err
+	if reason != "quiet_change" {
+		if err := prunePolicyHistory(ctx, tx, userID, reason); err != nil {
+			return 0, err
 		}
 	}
-	if reason == "quiet_change" {
-		return nil
+	return count, nil
+}
+
+func profileCancellationReason(reason string) string {
+	switch reason {
+	case profile.ReasonScopeChange:
+		return "scope_changed"
+	case profile.ReasonSilence:
+		return "notifications_disabled"
+	case profile.ReasonDeletion:
+		return "deletion_requested"
+	default:
+		return "profile_changed"
 	}
-	return prunePolicyHistory(ctx, tx, userID, reason)
 }
 
 // closeChangeGenerations closes the still-unresolved batch generations of the
@@ -244,10 +335,10 @@ DELETE FROM profile_policy_history WHERE user_id = ? AND effective_to IS NOT NUL
 	return nil
 }
 
-func (p *profileIntents) pendingIntentIDs(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID string, reason string) ([]string, error) {
+func (p *profileIntents) pendingIntentIDs(ctx context.Context, tx *sql.Tx, userID identity.UserID, profileID string, reason string, limit int) ([]string, error) {
 	if reason == profile.ReasonDeletion {
 		rows, err := tx.QueryContext(ctx, `
-SELECT id FROM intents WHERE user_id=? AND state='pending'`, int64(userID))
+SELECT id FROM intents WHERE user_id=? AND state='pending' AND send_started_at IS NULL ORDER BY id LIMIT ?`, int64(userID), limit)
 		if err != nil {
 			return nil, fmt.Errorf("select pending intents: %w", store.Translate(err))
 		}
@@ -271,12 +362,13 @@ SELECT id FROM intents WHERE user_id=? AND state='pending'`, int64(userID))
 	query := `
 SELECT i.id, i.kind FROM intents i
 JOIN profiles p ON p.id = i.profile_id
-WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1`
+WHERE i.user_id=? AND i.state='pending' AND i.send_started_at IS NULL AND p.user_id=? AND p.active=1`
 	args := []any{int64(userID), int64(userID)}
 	if profileID != "" {
 		query += ` AND i.profile_id=?`
 		args = append(args, profileID)
 	}
+	query += ` ORDER BY i.id`
 	rows, err := tx.QueryContext(ctx, query, args...)
 	if err != nil {
 		return nil, fmt.Errorf("select pending schedule intents: %w", store.Translate(err))
@@ -291,6 +383,9 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1`
 		if (reason == "quiet_change" && (alert.Kind(kind) == alert.KindQuietPrewindow || alert.Kind(kind) == alert.KindQuietPostwindow)) ||
 			(reason != "quiet_change" && alert.Kind(kind).ScheduleDerived()) {
 			ids = append(ids, id)
+			if len(ids) == limit {
+				break
+			}
 		}
 	}
 	if err := rows.Err(); err != nil {
@@ -302,15 +397,16 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1`
 // reschedule re-evaluates the pending pre-warnings of the user's active
 // profile. Selecting the pending rows first and closing the cursor before any
 // write keeps the update safe on a single SQLite connection.
-func (p *profileIntents) reschedule(ctx context.Context, tx *sql.Tx, userID identity.UserID, minutes int) error {
+func (p *profileIntents) reschedule(ctx context.Context, tx *sql.Tx, userID identity.UserID, minutes int, cursor string, changes *[]profileTerminalChange) (string, error) {
 	now := p.now()
 	rows, err := tx.QueryContext(ctx, `
 SELECT i.id, i.payload, i.expires_at FROM intents i
 JOIN profiles p ON p.id = i.profile_id
-WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1 AND i.kind=?`,
-		int64(userID), int64(userID), string(alert.KindPrewarning))
+WHERE i.user_id=? AND i.state='pending' AND i.send_started_at IS NULL AND p.user_id=? AND p.active=1 AND i.kind=? AND i.id>?
+ORDER BY i.id LIMIT 100`,
+		int64(userID), int64(userID), string(alert.KindPrewarning), cursor)
 	if err != nil {
-		return fmt.Errorf("select pending pre-warnings: %w", store.Translate(err))
+		return "", fmt.Errorf("select pending pre-warnings: %w", store.Translate(err))
 	}
 
 	type pending struct {
@@ -327,16 +423,16 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1 AND i.kin
 		var row storedPrewarning
 		if err := rows.Scan(&row.id, &row.payload, &row.expiresAt); err != nil {
 			rows.Close()
-			return fmt.Errorf("scan pending pre-warning: %w", err)
+			return "", fmt.Errorf("scan pending pre-warning: %w", err)
 		}
 		stored = append(stored, row)
 	}
 	if err := rows.Err(); err != nil {
 		rows.Close()
-		return fmt.Errorf("iterate pending pre-warnings: %w", err)
+		return "", fmt.Errorf("iterate pending pre-warnings: %w", err)
 	}
 	if err := rows.Close(); err != nil {
-		return fmt.Errorf("close pending pre-warnings: %w", err)
+		return "", fmt.Errorf("close pending pre-warnings: %w", err)
 	}
 
 	lead := time.Duration(minutes) * time.Minute
@@ -345,15 +441,15 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1 AND i.kin
 	for _, row := range stored {
 		var payload alert.Payload
 		if err := json.Unmarshal([]byte(row.payload), &payload); err != nil {
-			return fmt.Errorf("decode pending pre-warning %s: %w", row.id, err)
+			return "", fmt.Errorf("decode pending pre-warning %s: %w", row.id, err)
 		}
 		if payload.Primary == nil || payload.Primary.Start.IsZero() {
-			return fmt.Errorf("pending pre-warning %s has no interval start", row.id)
+			return "", fmt.Errorf("pending pre-warning %s has no interval start", row.id)
 		}
 		start := payload.Primary.Start.UTC()
 		expiresAt, err := time.Parse(time.RFC3339, row.expiresAt)
 		if err != nil {
-			return fmt.Errorf("parse pending pre-warning %s expiry: %w", row.id, err)
+			return "", fmt.Errorf("parse pending pre-warning %s expiry: %w", row.id, err)
 		}
 		if !now.Before(start) || !now.Before(expiresAt) {
 			stale = append(stale, row.id)
@@ -367,8 +463,8 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1 AND i.kin
 	}
 
 	if len(stale) > 0 {
-		if err := cancelIntentRows(ctx, tx, userID, stale, now); err != nil {
-			return err
+		if err := cancelIntentRows(ctx, tx, userID, stale, now, "expired", changes); err != nil {
+			return "", err
 		}
 	}
 	stamp := now.Format(time.RFC3339)
@@ -376,16 +472,19 @@ WHERE i.user_id=? AND i.state='pending' AND p.user_id=? AND p.active=1 AND i.kin
 		if _, err := tx.ExecContext(ctx, `
 UPDATE intents SET not_before=?, updated_at=? WHERE id=? AND state='pending'`,
 			row.notBefore, stamp, row.id); err != nil {
-			return fmt.Errorf("reschedule pre-warning %s: %w", row.id, store.Translate(err))
+			return "", fmt.Errorf("reschedule pre-warning %s: %w", row.id, store.Translate(err))
 		}
 	}
-	return nil
+	if len(stored) == 100 {
+		return stored[len(stored)-1].id, nil
+	}
+	return "", nil
 }
 
 // cancelIntentRows cancels the given pending intents and the pending delivery
 // and announcement-recipient rows linked to them. Linked rows are cancelled
 // while their intents are still pending, so the update order cannot miss them.
-func cancelIntentRows(ctx context.Context, tx *sql.Tx, userID identity.UserID, ids []string, now time.Time) error {
+func cancelIntentRows(ctx context.Context, tx *sql.Tx, userID identity.UserID, ids []string, now time.Time, reason string, changes *[]profileTerminalChange) error {
 	stamp := now.UTC().Format(time.RFC3339)
 	list := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
 	args := func() []any {
@@ -402,9 +501,12 @@ UPDATE announcement_recipients SET state='cancelled', updated_at=?
 WHERE user_id=? AND state='pending' AND intent_id IN (`+list+`)`, args()...); err != nil {
 		return fmt.Errorf("cancel announcement rows: %w", store.Translate(err))
 	}
-	if _, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='cancelled', claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE user_id=? AND state='pending' AND intent_id IN (`+list+`)`, args()...); err != nil {
+	deliveryArgs := append([]any{stamp, reason}, args()...)
+	if err := collectProfileChanges(ctx, tx, changes, reason, now, `
+UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?,
+ terminal_reason_code=?, terminal_description_version=1, retry_disposition='not_retryable_before_send',
+ claimed_by=NULL, claimed_until=NULL, updated_at=?
+WHERE user_id=? AND state='pending' AND intent_id IN (`+list+`) RETURNING id,intent_id,(SELECT kind FROM intents WHERE id=deliveries.intent_id)`, deliveryArgs...); err != nil {
 		return fmt.Errorf("cancel deliveries: %w", store.Translate(err))
 	}
 	if _, err := tx.ExecContext(ctx, `
@@ -413,4 +515,24 @@ WHERE user_id=? AND state='pending' AND id IN (`+list+`)`, args()...); err != ni
 		return fmt.Errorf("cancel intents: %w", store.Translate(err))
 	}
 	return nil
+}
+
+func collectProfileChanges(ctx context.Context, tx *sql.Tx, changes *[]profileTerminalChange, reason string, at time.Time, query string, args ...any) error {
+	rows, err := tx.QueryContext(ctx, query, args...)
+	if err != nil {
+		return store.Translate(err)
+	}
+	for rows.Next() {
+		change := profileTerminalChange{TerminalChange: store.TerminalChange{State: "cancelled", Reason: store.ReasonCode(reason), DescriptionVersion: 1, At: at}}
+		if err := rows.Scan(&change.DeliveryID, &change.IntentID, &change.kind); err != nil {
+			rows.Close()
+			return err
+		}
+		*changes = append(*changes, change)
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return err
+	}
+	return rows.Close()
 }

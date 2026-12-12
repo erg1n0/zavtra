@@ -197,3 +197,50 @@ SELECT payload, processed_at FROM inbox_updates WHERE update_id = 30`).
 		t.Fatalf("pending = %d, %v; want the callback drained", len(pending), err)
 	}
 }
+
+type redactAfterPendingInbox struct {
+	*SQLInbox
+	db       *sql.DB
+	updateID int64
+	redacted bool
+}
+
+func (i *redactAfterPendingInbox) Pending(ctx context.Context, limit int) ([]InboxEntry, error) {
+	entries, err := i.SQLInbox.Pending(ctx, limit)
+	if err != nil || i.redacted {
+		return entries, err
+	}
+	i.redacted = true
+	_, err = i.db.ExecContext(ctx, `UPDATE inbox_updates SET processed_at = ?, payload = ? WHERE update_id = ?`,
+		"2026-11-17T12:00:01Z", inboxRedactedPayload, i.updateID)
+	return entries, err
+}
+
+func TestPollerReloadsCallbackAfterDeletionRedaction(t *testing.T) {
+	ctx := context.Background()
+	inbox, db := newTestInbox(t)
+	callback := callbackTestUpdate(44)
+	if err := inbox.Commit(ctx, []Update{callback}, 45); err != nil {
+		t.Fatal(err)
+	}
+	// Deletion completes after Pending returned its batch, before this callback's turn.
+	racingInbox := &redactAfterPendingInbox{SQLInbox: inbox, db: db, updateID: callback.UpdateID}
+	handlerCalls := 0
+	poller := newTestPoller(t, newUpdatesServer(t), racingInbox, HandlerFunc(func(context.Context, Update) error {
+		handlerCalls++
+		return nil
+	}))
+	if err := poller.ProcessPending(ctx); err != nil {
+		t.Fatalf("process pending: %v", err)
+	}
+	if handlerCalls != 0 {
+		t.Fatalf("handler calls = %d, want no dispatch of redacted callback", handlerCalls)
+	}
+	var payload string
+	if err := db.QueryRowContext(ctx, `SELECT payload FROM inbox_updates WHERE update_id = ?`, callback.UpdateID).Scan(&payload); err != nil {
+		t.Fatal(err)
+	}
+	if payload != inboxRedactedPayload {
+		t.Fatalf("payload = %q, want redacted", payload)
+	}
+}

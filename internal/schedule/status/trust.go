@@ -31,12 +31,15 @@ const (
 	TrustHistorical Trust = "historical"
 	// TrustUnavailable permits no current schedule color and no warning.
 	TrustUnavailable Trust = "unavailable"
+	// TrustApplicabilityUnknown retains the published schedule without asserting current applicability.
+	TrustApplicabilityUnknown Trust = "applicability_unknown"
 )
 
 // NowTrust applies the one trust gate to a current-state view. Active regional
 // evidence wins over every source-local color; unresolved evidence and any
 // view that cannot establish a trustworthy current state suppress colors.
-// A clear color additionally requires the previous Kyiv day's coverage.
+// A clear color additionally requires the previous Kyiv day's coverage or a
+// resolver-established current power gap.
 func NowTrust(view NowView, emergency EmergencyState) Trust {
 	switch emergency {
 	case EmergencyActive:
@@ -57,7 +60,10 @@ func NowTrust(view NowView, emergency EmergencyState) Trust {
 	if view.Snapshot == (model.SnapshotRef{}) {
 		return TrustUnavailable
 	}
-	if view.Current == nil && view.PossibleCurrent == nil && !view.PreviousDayCovered {
+	if view.UnavailableReason == "schedule_may_not_apply" {
+		return TrustApplicabilityUnknown
+	}
+	if view.Current == nil && view.PossibleCurrent == nil && !view.ClearCovered && !view.PreviousDayCovered {
 		return TrustUnavailable
 	}
 	return TrustTrusted
@@ -84,6 +90,9 @@ func RegionTrust(view NowView, emergency EmergencyState) Trust {
 	}
 	if view.Snapshot == (model.SnapshotRef{}) {
 		return TrustUnavailable
+	}
+	if view.UnavailableReason == "schedule_may_not_apply" {
+		return TrustApplicabilityUnknown
 	}
 	return TrustTrusted
 }
@@ -117,6 +126,9 @@ func DayTrust(view DayView, emergency EmergencyState) Trust {
 	}
 	if view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages {
 		return TrustUnavailable
+	}
+	if view.UnavailableReason == "schedule_may_not_apply" {
+		return TrustApplicabilityUnknown
 	}
 	return TrustTrusted
 }

@@ -27,9 +27,12 @@ func TestCommittedActivationBlocksLaterSendStart(t *testing.T) {
 		t.Fatalf("record activation: %v", err)
 	}
 
+	// The bounded activation reconciliation may settle the stale delivery
+	// before a claim (Processed 0) or dispatch may claim and lose the epoch
+	// guard (Processed 1). Either way nothing is sent.
 	batch := mustProcess(t, f.outbox)
-	if batch.Sent != 0 || batch.Processed != 1 {
-		t.Fatalf("batch = %+v, want one processed and zero sent", batch)
+	if batch.Sent != 0 || batch.Processed > 1 {
+		t.Fatalf("batch = %+v, want at most one processed and zero sent", batch)
 	}
 	if f.sender.sentCount() != 0 {
 		t.Fatalf("sender calls = %d, want none after a superseded activation epoch", f.sender.sentCount())

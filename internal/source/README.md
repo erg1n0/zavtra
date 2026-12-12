@@ -224,7 +224,7 @@ Changing the supported structure or semantics requires updating
 
 ## Supported miyinvertor structure
 
-Supported structure version: **`miyinvertor-html-v1`** (constant
+Supported structure version: **`miyinvertor-html-v3`** (constant
 `PayloadStructureVersion`).
 
 The parser targets the observed public HTML pages under `/grafik/<page>`. Each
@@ -243,6 +243,12 @@ or documented data contract. Observed elements are:
 - `<p class="wait">Графік ще не опублікований</p>` for a not-yet-published
   day;
 - a page-level `Оновлено …` value retained only as bounded diagnostics;
+- a visible `<div class="note bad">` advisory block whose text carries one of
+  the approved advisory statements (see "ДнЕМ advisory blocks"); the observed
+  block is compound and also contains `Аварійні відключення`;
+- a visible `<div class="note wait">` emergency-cancellation notice carrying
+  the whole sentence `Аварійні відключення скасовано о HH:MM` with a valid
+  24-hour clock;
 - the recognized suspension statement
   `Графік погодинних відключень зараз не діє`.
 
@@ -332,6 +338,44 @@ enabled scopes and remains `unpublished`; it is not evidence of a published
 all-clear. This deferral must not be silently reversed.
 
 ## Emergency suspension
+
+### ДнЕМ advisory blocks
+
+The ДнЕМ page publishes advisory text in visible `<div class="note bad">`
+blocks. A note block is recognized only when its visible text carries one of
+these statements as a whole sentence:
+
+- `Графік погодинних відключень може не діяти`;
+- `Графік погодинних відключень зараз не діє`;
+- `Графік погодинних відключень зараз може не діяти`.
+
+The observed block is compound: it also contains `Аварійні відключення`. A
+recognized note block sets the operator scope's applicability unknown — the
+same `schedule_may_not_apply` signal as an approved `<p>` statement — so
+published windows are retained but never presented as certain. Only the
+recognized block is removed before the residual emergency scan, so
+`Аварійні відключення` is accepted inside it and nowhere else. A note block
+without an approved whole sentence, and any negated or embedded occurrence
+(for example `Неправда, що …`), rejects the payload as
+`ErrPayloadIncompatible`. All three statements are also recognized as a whole
+`<p>` paragraph; sentence text split across block elements is never joined
+into a match. Hidden note blocks are ignored.
+
+The same page may instead publish an affirmative emergency cancellation in a
+visible `<div class="note wait">` block. The notice is recognized only when its
+visible text carries the whole sentence `Аварійні відключення скасовано о
+HH:MM` with a valid 24-hour clock (`00:00`–`23:59`; unlike a schedule window,
+any minute is allowed). A recognized notice sets `EmergencyCancelled` and only
+that block is removed before the residual emergency scan. Cancellation is not
+an applicability warning: it does not set `ApplicabilityUnknown`, does not
+suspend the operator scope, and adds no `unavailable_reason`, so the published
+intervals normalize normally. The payload is rejected as
+`ErrPayloadIncompatible` when the cancellation is negated, embedded, or
+malformed; the clock is out of range or malformed; the notice is hidden; the
+block carries another unrecognized emergency sentence; the page carries
+cancellation sentences with different times; or the cancellation appears
+together with a recognized `note bad` applicability warning or a suspension
+statement.
 
 A recognized suspension statement (`Графік погодинних відключень зараз не
 діє`) suspends the **whole affected operator scope** for that fetch:

@@ -136,6 +136,20 @@ VALUES (?,?,'dnipro',?,'1.1','2026-11-23','unpublished',?,0,?,'1',?,0)`,
 			t.Fatalf("seed snapshot %s: %v", row.id, err)
 		}
 	}
+	// DNEM snapshots are only current when the exact queue is in the latest
+	// validated publication, so seed that catalogue membership explicitly.
+	for _, statement := range []string{
+		`INSERT INTO queues(region_id,operator_id,queue_key,name) VALUES ('dnipro','dnem','1.1','1.1') ON CONFLICT DO NOTHING`,
+		`INSERT INTO dnem_publication(source_id,region_id,operator_id,digest,fetched_at)
+VALUES ('miyinvertor','dnipro','dnem','test','` + formatTime(own) + `')
+ON CONFLICT(source_id,region_id,operator_id) DO UPDATE SET digest=excluded.digest,fetched_at=excluded.fetched_at`,
+		`INSERT INTO dnem_publication_queues(source_id,region_id,operator_id,queue_key)
+VALUES ('miyinvertor','dnipro','dnem','1.1') ON CONFLICT DO NOTHING`,
+	} {
+		if _, err := f.db.ExecContext(context.Background(), statement); err != nil {
+			t.Fatalf("seed current dnem publication: %v", err)
+		}
+	}
 
 	got, err := adapter.Region(context.Background(), "dnipro")
 	if err != nil {

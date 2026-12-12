@@ -203,3 +203,117 @@ func TestHealthDegradeIsStickyAndSorted(t *testing.T) {
 		t.Fatalf("degraded components after concurrent marking = %d, want 3", got)
 	}
 }
+
+type fakeRuntimeError struct{ detail string }
+
+func (e fakeRuntimeError) Error() string { return e.detail }
+func (e fakeRuntimeError) RuntimeError() {}
+
+func TestRecoverRedactsPanicValue(t *testing.T) {
+	const secret = "bot123456:SECRET-TOKEN-value"
+	cases := []struct {
+		name      string
+		recovered any
+		class     string
+	}{
+		{"error", errors.New("upstream failure " + secret), "error"},
+		{"string", "token " + secret, "string"},
+		{"runtime", fakeRuntimeError{detail: "index out of range " + secret}, "runtime"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var buf bytes.Buffer
+			log, err := logging.New(&buf, "info")
+			if err != nil {
+				t.Fatal(err)
+			}
+			health := logging.NewHealth()
+
+			func() {
+				defer logging.Recover(log, health, logging.ComponentPoller)
+				panic(tc.recovered)
+			}()
+
+			output := buf.String()
+			for _, leaked := range []string{secret, "upstream failure", "token ", "index out of range", "goroutine"} {
+				if strings.Contains(output, leaked) {
+					t.Fatalf("panic detail %q leaked: %s", leaked, output)
+				}
+			}
+			entries := decode(t, &buf, 1)
+			entry := entries[0]
+			if entry["level"] != "ERROR" || entry["msg"] != logging.MsgPanicRecovered {
+				t.Fatalf("entry = %v", entry)
+			}
+			if entry[logging.AttrComponent] != logging.ComponentPoller {
+				t.Fatalf("component = %v", entry[logging.AttrComponent])
+			}
+			if entry["panic_class"] != tc.class {
+				t.Fatalf("panic_class = %v, want %s", entry["panic_class"], tc.class)
+			}
+			if _, ok := entry[logging.AttrPanic]; ok {
+				t.Fatalf("raw panic value logged: %v", entry)
+			}
+			stack, ok := entry["stack"].(string)
+			if !ok || !strings.Contains(stack, "logging_test.go") {
+				t.Fatalf("stack is not frame-only caller evidence: %v", entry["stack"])
+			}
+			states := health.Degraded()
+			if len(states) != 1 || states[0].Reason != "panic:"+tc.class {
+				t.Fatalf("degraded reason = %+v, want panic:%s", states, tc.class)
+			}
+		})
+	}
+}
+
+func TestMiddlewareRedactsPanicValue(t *testing.T) {
+	const secret = "chat-body:SECRET-CONTENT"
+	var buf bytes.Buffer
+	log, err := logging.New(&buf, "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := logging.NewHealth()
+	handler := logging.Middleware(log, health, logging.ComponentHTTP, http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+		panic(errors.New("handler exploded: " + secret))
+	}))
+
+	rec := httptest.NewRecorder()
+	handler.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/admin/", nil))
+
+	if rec.Code != http.StatusInternalServerError {
+		t.Fatalf("status = %d, want %d", rec.Code, http.StatusInternalServerError)
+	}
+	if strings.Contains(rec.Body.String(), secret) {
+		t.Fatalf("panic detail leaked to the client: %q", rec.Body.String())
+	}
+	output := buf.String()
+	for _, leaked := range []string{secret, "handler exploded", "goroutine"} {
+		if strings.Contains(output, leaked) {
+			t.Fatalf("panic detail %q leaked: %s", leaked, output)
+		}
+	}
+	entries := decode(t, &buf, 1)
+	entry := entries[0]
+	if entry["level"] != "ERROR" || entry["msg"] != logging.MsgPanicRecovered {
+		t.Fatalf("entry = %v", entry)
+	}
+	if entry["panic_class"] != "error" {
+		t.Fatalf("panic_class = %v", entry["panic_class"])
+	}
+	stack, ok := entry["stack"].(string)
+	if !ok || !strings.Contains(stack, "logging_test.go") {
+		t.Fatalf("stack is not frame-only caller evidence: %v", entry["stack"])
+	}
+	states := health.Degraded()
+	if len(states) != 1 || states[0].Reason != "panic:error" {
+		t.Fatalf("degraded reason = %+v", states)
+	}
+
+	// A later healthy request adds no operational record and no raw dump.
+	healthy := logging.Middleware(log, health, logging.ComponentHTTP, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	healthy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	decode(t, &buf, 1)
+}

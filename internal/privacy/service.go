@@ -6,12 +6,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strconv"
 	"time"
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/store"
 )
 
@@ -48,6 +50,13 @@ type ConfirmationSender interface {
 type Options struct {
 	Clock        clock.Clock
 	Confirmation ConfirmationSender
+	// Logger receives sanitized cleanup diagnostics. A nil logger writes
+	// nothing; production completion callers pass the process logger.
+	Logger *slog.Logger
+	// EmitDecision forwards committed deletion decisions through the app's
+	// redacting boundary. It is optional: persistence stays authoritative
+	// when no emitter is wired.
+	EmitDecision func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string)
 }
 
 // Service owns the deletion lifecycle and audited administrative access to
@@ -57,6 +66,8 @@ type Service struct {
 	tx           *sql.Tx
 	clock        clock.Clock
 	confirmation ConfirmationSender
+	logger       *slog.Logger
+	emitDecision func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string)
 }
 
 // New returns a deletion service.
@@ -68,7 +79,7 @@ func New(db *sql.DB, opts Options) (*Service, error) {
 	if c == nil {
 		c = clock.SystemClock{}
 	}
-	return &Service{db: db, clock: c, confirmation: opts.Confirmation}, nil
+	return &Service{db: db, clock: c, confirmation: opts.Confirmation, logger: opts.Logger, emitDecision: opts.EmitDecision}, nil
 }
 
 // WithTx returns a copy that records the request through tx, so a Telegram
@@ -121,8 +132,6 @@ func (s *Service) RequestDeletion(ctx context.Context, userID identity.UserID) (
 		}
 
 		request.ID = rand.Text()
-		// The unique user_id makes the insert the serialization point, so a
-		// repeated or concurrent request keeps exactly one recorded row.
 		result, err := tx.ExecContext(ctx, `
 INSERT INTO deletion_requests(id,user_id,requested_at,state) VALUES (?,?,?,'pending')
 ON CONFLICT(user_id) DO NOTHING`,
@@ -145,7 +154,6 @@ ON CONFLICT(user_id) DO NOTHING`,
 				return fmt.Errorf("parse deletion request time: %w", err)
 			}
 			request.RequestedAt = parsed
-			return nil
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE users SET deletion_requested = 1, updated_at = ? WHERE id = ?`,
 			formatTime(now), int64(userID)); err != nil {
@@ -155,24 +163,113 @@ ON CONFLICT(user_id) DO NOTHING`,
 			formatTime(now), int64(userID)); err != nil {
 			return fmt.Errorf("mark profile deletion requested: %w", store.Translate(err))
 		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE intents SET state = 'cancelled', updated_at = ?
-WHERE user_id = ? AND state IN ('pending','processing')`,
-			formatTime(now), int64(userID)); err != nil {
-			return fmt.Errorf("cancel pending intents: %w", store.Translate(err))
+		if _, err := tx.ExecContext(ctx, `DELETE FROM notification_suppressions WHERE user_id = ?`, int64(userID)); err != nil {
+			return fmt.Errorf("remove notification suppressions: %w", store.Translate(err))
 		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state = 'cancelled', updated_at = ?
-WHERE user_id = ? AND state IN ('pending','in_flight')`,
-			formatTime(now), int64(userID)); err != nil {
-			return fmt.Errorf("cancel pending deliveries: %w", store.Translate(err))
+		if s.tx != nil {
+			_, _, _, err := cancelDeletionBatch(ctx, tx, userID, now)
+			if err != nil {
+				return fmt.Errorf("cancel pending deliveries: %w", err)
+			}
 		}
-		return store.Append(ctx, tx, "user", ActionDeletionRequested, "recorded", "")
+		if inserted != 0 {
+			return store.Append(ctx, tx, "user", ActionDeletionRequested, "recorded", "")
+		}
+		return nil
 	})
 	if err != nil {
 		return DeletionRequest{}, err
 	}
+	if s.tx == nil {
+		for {
+			changes, kinds, selected, err := s.cancelDeletionDeliveries(ctx, userID, now)
+			if err != nil {
+				return DeletionRequest{}, err
+			}
+			if s.logger != nil && len(changes) > 0 {
+				s.emitDeletionDecisions(ctx, changes, kinds)
+			}
+			if selected == 0 {
+				break
+			}
+		}
+	}
 	return request, nil
+}
+
+const deletionDeliveryBatchSize = 100
+
+func cancelDeletionBatch(ctx context.Context, tx *sql.Tx, userID identity.UserID, at time.Time) ([]store.TerminalChange, map[string]string, int, error) {
+	rows, err := tx.QueryContext(ctx, `
+SELECT d.id,d.state,i.kind
+FROM deliveries d JOIN intents i ON i.id=d.intent_id
+WHERE d.user_id=? AND d.state IN ('pending','in_flight')
+  AND i.send_started_at IS NULL AND i.state IN ('pending','processing')
+  AND COALESCE(d.claimed_by,'')=''
+ORDER BY d.id LIMIT ?`, int64(userID), deletionDeliveryBatchSize)
+	if err != nil {
+		return nil, nil, 0, fmt.Errorf("select deletion deliveries: %w", store.Translate(err))
+	}
+	type candidate struct{ id, state, kind string }
+	var candidates []candidate
+	for rows.Next() {
+		var item candidate
+		if err := rows.Scan(&item.id, &item.state, &item.kind); err != nil {
+			_ = rows.Close()
+			return nil, nil, 0, fmt.Errorf("scan deletion delivery: %w", err)
+		}
+		candidates = append(candidates, item)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		return nil, nil, 0, fmt.Errorf("read deletion deliveries: %w", err)
+	}
+	if err := rows.Close(); err != nil {
+		return nil, nil, 0, fmt.Errorf("close deletion deliveries: %w", err)
+	}
+	transitions := make([]store.TerminalTransition, 0, len(candidates))
+	kinds := make(map[string]string, len(candidates))
+	for _, item := range candidates {
+		transitions = append(transitions, store.TerminalTransition{
+			DeliveryID: item.id, FromState: item.state, State: "cancelled",
+			Reason: store.ReasonCode("deletion_requested"),
+			Retry:  store.RetryDisposition("not_applicable"), At: at,
+		})
+		kinds[item.id] = item.kind
+	}
+	changes, err := store.SettleNotificationsTx(ctx, tx, transitions, nil)
+	if err != nil {
+		return nil, nil, len(candidates), fmt.Errorf("settle deletion deliveries: %w", err)
+	}
+	return changes, kinds, len(candidates), nil
+}
+
+func (s *Service) cancelDeletionDeliveries(ctx context.Context, userID identity.UserID, at time.Time) ([]store.TerminalChange, map[string]string, int, error) {
+	var changes []store.TerminalChange
+	var kinds map[string]string
+	var selected int
+	err := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		var err error
+		changes, kinds, selected, err = cancelDeletionBatch(ctx, tx, userID, at)
+		return err
+	})
+	if err != nil {
+		return nil, nil, 0, err
+	}
+	return changes, kinds, selected, nil
+}
+
+func (s *Service) emitDeletionDecisions(ctx context.Context, changes []store.TerminalChange, kinds map[string]string) {
+	byKind := make(map[string][]store.TerminalChange)
+	for _, change := range changes {
+		byKind[kinds[change.DeliveryID]] = append(byKind[kinds[change.DeliveryID]], change)
+	}
+	if s.emitDecision == nil {
+		return
+	}
+	for kind, group := range byKind {
+		s.emitDecision(ctx, s.db, group, kind)
+	}
 }
 
 // EnsureUsable rejects profile use after a deletion request.
@@ -260,6 +357,7 @@ func (s *Service) CompleteDeletion(ctx context.Context, actor string, userID ide
 			{`DELETE FROM announcement_recipients WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM deliveries WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM intents WHERE user_id = ?`, []any{int64(userID)}},
+			{`DELETE FROM notification_suppressions WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM profile_policy_history WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM profiles WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM settings WHERE key = ?`, []any{"profile_setup:" + strconv.FormatInt(int64(userID), 10)}},
@@ -283,8 +381,11 @@ SET payload = json_object('update_id', json_extract(payload, '$.update_id'))
 WHERE json_valid(payload)
   AND (json_extract(payload, '$.message.from.id') = ?
        OR json_extract(payload, '$.message.chat.id') = ?
-       OR json_extract(payload, '$.message.chat.id') = ?)`,
-			int64(userID), int64(userID), chatID); err != nil {
+       OR json_extract(payload, '$.message.chat.id') = ?
+       OR json_extract(payload, '$.callback_query.from.id') = ?
+       OR json_extract(payload, '$.callback_query.message.chat.id') = ?
+       OR json_extract(payload, '$.callback_query.message.chat.id') = ?)`,
+			int64(userID), int64(userID), chatID, int64(userID), int64(userID), chatID); err != nil {
 			return fmt.Errorf("redact subject inbox payloads: %w", store.Translate(err))
 		}
 
@@ -328,6 +429,22 @@ ON CONFLICT(chat_id) DO UPDATE SET user_id = excluded.user_id, expires_at = excl
 	auditErr := s.recordConfirmation(postCtx, outcome)
 	if removalErr != nil {
 		removalErr = fmt.Errorf("remove transient destination: %w", removalErr)
+		logging.EmitContext(postCtx, s.logger, slog.LevelWarn, logging.MsgCleanupFailed,
+			logging.Component("privacy"),
+			logging.Stage("cleanup"),
+			logging.Operation("cleanup"),
+			logging.Reason("cleanup_failed"),
+			logging.ErrorClass(apperr.Class(removalErr)),
+		)
+	}
+	if auditErr != nil {
+		logging.EmitContext(postCtx, s.logger, slog.LevelWarn, logging.MsgCleanupFailed,
+			logging.Component("privacy"),
+			logging.Stage("audit"),
+			logging.Operation("audit"),
+			logging.Reason("cleanup_failed"),
+			logging.ErrorClass(apperr.Class(auditErr)),
+		)
 	}
 	if cleanupErr := errors.Join(removalErr, auditErr); cleanupErr != nil {
 		return report, cleanupErr

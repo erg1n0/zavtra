@@ -253,3 +253,102 @@ func attrsMap(t *testing.T, attrs []any) map[string]any {
 	}
 	return mapped
 }
+
+func TestErrorClassAccessor(t *testing.T) {
+	const token = "super-secret-token"
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil", err: nil, want: "none"},
+		{name: "canceled", err: fmt.Errorf("stop: %w", context.Canceled), want: "canceled"},
+		{name: "transport", err: fmt.Errorf("poll: %w", &transportError{Method: "getUpdates", Category: networkClassDNS}), want: networkClassDNS},
+		{name: "response", err: &responseError{Method: "getUpdates", Status: 502}, want: "invalid_response"},
+		{name: "api", err: &APIError{Method: "sendMessage", Code: 429, HTTPStatus: 429, Description: token}, want: "telegram_api"},
+		{name: "menu setup", err: &MenuSetupError{ErrorClass: "telegram_api", APICode: 400}, want: "telegram_api"},
+		{name: "internal", err: errors.New("dial tcp: " + token), want: "internal"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ErrorClass(tc.err)
+			if got != tc.want {
+				t.Fatalf("ErrorClass = %q, want %q", got, tc.want)
+			}
+			if strings.Contains(got, token) {
+				t.Fatalf("ErrorClass exposes raw text %q", got)
+			}
+		})
+	}
+}
+
+func TestErrorStageAccessor(t *testing.T) {
+	raw := errors.New("inbox write failed")
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil", err: nil, want: ""},
+		{name: "plain", err: raw, want: ""},
+		{name: "poll", err: withStage("poll", raw), want: "poll"},
+		{name: "update", err: withUpdateStage(ackStage, 7, raw), want: ackStage},
+		{name: "wrapped", err: fmt.Errorf("poller: %w", withStage("commit", raw)), want: "commit"},
+		{name: "unbounded", err: withStage("fetch\nsecret-token", raw), want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ErrorStage(tc.err); got != tc.want {
+				t.Fatalf("ErrorStage = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrorMethodAccessor(t *testing.T) {
+	cases := []struct {
+		name string
+		err  error
+		want string
+	}{
+		{name: "nil", err: nil, want: ""},
+		{name: "plain", err: errors.New("boom"), want: ""},
+		{name: "api", err: fmt.Errorf("send: %w", &APIError{Method: "sendMessage"}), want: "sendMessage"},
+		{name: "transport", err: &transportError{Method: "getUpdates", Category: networkClassTimeout}, want: "getUpdates"},
+		{name: "response", err: &responseError{Method: "editMessageText", Status: 500}, want: "editMessageText"},
+		{name: "menu setup", err: NewMenuSetupError(&APIError{Method: "setMyCommands", Code: 400}), want: "setMyCommands"},
+		{name: "unknown method", err: &APIError{Method: "sendMessage/../../secret"}, want: ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := ErrorMethod(tc.err); got != tc.want {
+				t.Fatalf("ErrorMethod = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestErrorStatusAccessor(t *testing.T) {
+	cases := []struct {
+		name   string
+		err    error
+		want   int
+		wantOK bool
+	}{
+		{name: "nil", err: nil},
+		{name: "plain", err: errors.New("boom")},
+		{name: "api status", err: &APIError{Method: "sendMessage", HTTPStatus: 429}, want: 429, wantOK: true},
+		{name: "api fallback only", err: &APIError{Method: "sendMessage", Code: 400}},
+		{name: "response status", err: &responseError{Method: "getUpdates", Status: 502}, want: 502, wantOK: true},
+		{name: "implausible status", err: &responseError{Method: "getUpdates", Status: 1000}},
+		{name: "menu setup has no http status", err: &MenuSetupError{ErrorClass: "telegram_api", APICode: 400}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, ok := ErrorStatus(tc.err)
+			if got != tc.want || ok != tc.wantOK {
+				t.Fatalf("ErrorStatus = (%d, %v), want (%d, %v)", got, ok, tc.want, tc.wantOK)
+			}
+		})
+	}
+}

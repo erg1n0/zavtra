@@ -28,7 +28,7 @@ type App struct {
 // against that single database handle. A failure while composing either
 // surface closes the database before returning.
 func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, error) {
-	db, err := store.Open(ctx, cfg.DBPath)
+	db, err := store.Open(ctx, cfg.DBPath, store.WithLogger(logger))
 	if err != nil {
 		return nil, fmt.Errorf("app: open database: %w", err)
 	}

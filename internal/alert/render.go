@@ -39,6 +39,29 @@ const (
 	headlineDigest           = "🔄 Оновлено графік відключень"
 )
 
+// RenderAttemptStatus replaces only the prewarning or restoration event icon
+// in an attempt-local copy. Other headlines, including the yellow certainty
+// downgrade, are unchanged. Frozen intent text is never modified.
+func RenderAttemptStatus(kind Kind, text, circle string) (string, bool) {
+	var headline, icon string
+	switch kind {
+	case KindPrewarning:
+		headline, icon = headlineWarning, "🔔"
+	case KindRestoration:
+		headline, icon = headlineRestoration, "⏱️"
+	default:
+		return text, true
+	}
+	if circle != "🔴" && circle != "🟡" && circle != "🟢" {
+		return "", false
+	}
+	prefix := "<b>" + headline + "</b>"
+	if !strings.HasPrefix(text, prefix) {
+		return "", false
+	}
+	return "<b>" + circle + strings.TrimPrefix(text[len("<b>"):], icon), true
+}
+
 func (e *Evaluator) renderPrewarning(profile Profile, item Item, observation observedInterval) string {
 	return e.alertText(profile, headlineWarning, e.itemDate(item), itemRangeLabel(item), "", snapshotUpdatedAt(observation.snapshot))
 }
@@ -85,7 +108,6 @@ func (e *Evaluator) renderChange(profile Profile, payload Payload, snapshot mode
 const (
 	digestNoOutages   = "відключень не заплановано"
 	digestNoRemaining = "відключень, що лишилися, немає"
-	digestOmission    = "… та ще %d відключень"
 	maxDigestUTF16    = 4096
 )
 
@@ -97,73 +119,6 @@ var (
 	// authoritative, and usable. Callers must suppress the digest.
 	ErrDigestUnusable = errors.New("alert: digest requires a current usable snapshot")
 )
-
-// RenderDigest renders the batched schedule digest from the latest current
-// authoritative usable snapshot of the batch's own full scope and date.
-// Windows that have ended at now are omitted; the whole window list is
-// admitted in chronological order within the escaped-HTML UTF-16 bound. The
-// caller selects the snapshot and suppresses the digest on error.
-func RenderDigest(profile Profile, snapshot model.Snapshot, now time.Time) (string, error) {
-	if snapshot.Stale || (snapshot.State != model.StateScheduled && snapshot.State != model.StateNoScheduledOutages) {
-		return "", ErrDigestUnusable
-	}
-	if snapshot.DateLabel == "" {
-		return "", fmt.Errorf("%w: missing date label", ErrDigestUnusable)
-	}
-	kyiv, err := time.LoadLocation(status.KyivZone)
-	if err != nil {
-		return "", fmt.Errorf("alert: load %s: %w", status.KyivZone, err)
-	}
-	return renderDigest(profile, snapshot, now, kyiv)
-}
-
-func renderDigest(profile Profile, snapshot model.Snapshot, now time.Time, kyiv *time.Location) (string, error) {
-	prefix := "<b>" + escape(headlineDigest) + "</b>\n" + digestContext(profile) + "\n" +
-		escape(displayLabel(snapshot.DateLabel)) + " · <b>"
-	suffix := "</b>"
-	footer := updateFooter(snapshotUpdatedAt(snapshot), kyiv)
-
-	if snapshot.State == model.StateNoScheduledOutages {
-		text := prefix + escape(digestNoOutages) + suffix + footer
-		if digestUTF16Units(text) > maxDigestUTF16 {
-			return "", ErrDigestTooLong
-		}
-		return text, nil
-	}
-
-	labels := make([]string, 0, len(snapshot.Intervals))
-	for _, iv := range sortedWindows(snapshot.Intervals) {
-		if !iv.End.After(now) {
-			continue
-		}
-		item := Item{
-			StartLocal: iv.Start.In(kyiv).Format("15:04"),
-			EndLocal:   iv.End.In(kyiv).Format("15:04"),
-			Certainty:  iv.Certainty,
-		}
-		labels = append(labels, escape(itemRangeLabel(item)))
-	}
-	if len(labels) == 0 {
-		text := prefix + escape(digestNoRemaining) + suffix + footer
-		if digestUTF16Units(text) > maxDigestUTF16 {
-			return "", ErrDigestTooLong
-		}
-		return text, nil
-	}
-
-	total := len(labels)
-	for admitted := total; admitted >= 0; admitted-- {
-		parts := append([]string(nil), labels[:admitted]...)
-		if omitted := total - admitted; omitted > 0 {
-			parts = append(parts, fmt.Sprintf(digestOmission, omitted))
-		}
-		text := prefix + strings.Join(parts, ", ") + suffix + footer
-		if digestUTF16Units(text) <= maxDigestUTF16 {
-			return text, nil
-		}
-	}
-	return "", ErrDigestTooLong
-}
 
 func digestContext(profile Profile) string {
 	context := escape(regionLabel(profile))
@@ -183,14 +138,6 @@ func digestUTF16Units(text string) int {
 // is composed once at enqueue and never rewritten.
 func (e *Evaluator) renderRestoration(profile Profile, item Item, snapshot model.Snapshot) string {
 	return e.alertText(profile, headlineRestoration, e.itemDate(item), itemRange(item), "", snapshotUpdatedAt(snapshot))
-}
-
-func (e *Evaluator) renderTomorrowPublication(profile Profile, label string, snapshot model.Snapshot) string {
-	windows := e.windowList(snapshot.Intervals)
-	if len(windows) == 0 {
-		windows = "відключень не заплановано"
-	}
-	return e.alertText(profile, headlineTomorrow, displayLabel(label), windows, "", snapshotUpdatedAt(snapshot))
 }
 
 func (e *Evaluator) renderTomorrowRevision(profile Profile, label string, snapshot model.Snapshot, changes []status.Change) string {

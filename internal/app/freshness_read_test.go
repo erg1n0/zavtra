@@ -62,10 +62,11 @@ func TestLoadSnapshotsRecomputesStalenessAtRead(t *testing.T) {
 }
 
 // TestRejectedPayloadMakesPriorOperatorSnapshotsUnusable proves the operator
-// isolation rule on a whole-payload rejection: the rejected operator's earlier
-// snapshots are still stored, but app freshness must not keep serving them as
-// usable after the source stopped producing a parseable page. The sibling
-// operator and the other region keep their fresh data.
+// isolation rule on a whole-payload rejection of an operator whose queue
+// coverage is fixed: the rejected operator's earlier snapshots are still
+// stored, but app freshness must not keep serving them as usable after the
+// source stopped producing a parseable page. The sibling ДнЕМ operator, whose
+// catalogue is dynamic, and the other region keep their fresh data.
 func TestRejectedPayloadMakesPriorOperatorSnapshotsUnusable(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := context.Background()
@@ -73,49 +74,49 @@ func TestRejectedPayloadMakesPriorOperatorSnapshotsUnusable(t *testing.T) {
 		t.Fatalf("initial poll round: %v", err)
 	}
 
-	prior, err := f.pipe.loadSnapshots(ctx, "dnipro", "dnem", "")
+	prior, err := f.pipe.loadSnapshots(ctx, "dnipro", "tsek", "")
 	if err != nil {
-		t.Fatalf("load prior dnem snapshots: %v", err)
+		t.Fatalf("load prior tsek snapshots: %v", err)
 	}
 	if len(prior) == 0 {
-		t.Fatal("initial poll stored no dnem snapshots")
+		t.Fatal("initial poll stored no tsek snapshots")
 	}
 	for _, snapshot := range prior {
 		if snapshot.Stale {
-			t.Fatalf("dnem snapshot %s is stale after its successful fetch", snapshot.ID)
+			t.Fatalf("tsek snapshot %s is stale after its successful fetch", snapshot.ID)
 		}
 	}
 
 	f.fake.mu.Lock()
-	f.fake.pages["dnipro"] = rejectedPageWithUnmappedQueue(t, dnemBody(t))
+	f.fake.pages["dnipro-cek"] = rejectedTsekPageWithUnmappedQueue(t)
 	f.fake.mu.Unlock()
 	if err := f.pipe.PollRound(ctx); !errors.Is(err, apperr.ErrPayloadIncompatible) {
 		t.Fatalf("rejection poll round error = %v, want payload incompatible", err)
 	}
 
-	rejected, err := f.pipe.loadSnapshots(ctx, "dnipro", "dnem", "")
+	rejected, err := f.pipe.loadSnapshots(ctx, "dnipro", "tsek", "")
 	if err != nil {
-		t.Fatalf("load rejected dnem snapshots: %v", err)
+		t.Fatalf("load rejected tsek snapshots: %v", err)
 	}
 	if len(rejected) != len(prior) {
-		t.Fatalf("rejected dnem snapshots = %d, want the retained %d", len(rejected), len(prior))
+		t.Fatalf("rejected tsek snapshots = %d, want the retained %d", len(rejected), len(prior))
 	}
 	for _, snapshot := range rejected {
 		if !snapshot.Stale {
-			t.Fatalf("dnem snapshot %s stayed usable after its payload was rejected", snapshot.ID)
+			t.Fatalf("tsek snapshot %s stayed usable after its payload was rejected", snapshot.ID)
 		}
 	}
 
-	healthy, err := f.pipe.loadSnapshots(ctx, "dnipro", "tsek", "")
+	healthy, err := f.pipe.loadSnapshots(ctx, "dnipro", "dnem", "")
 	if err != nil {
-		t.Fatalf("load tsek snapshots: %v", err)
+		t.Fatalf("load dnem snapshots: %v", err)
 	}
 	if len(healthy) == 0 {
-		t.Fatal("tsek lost its snapshots to a dnem rejection")
+		t.Fatal("dnem lost its snapshots to a tsek rejection")
 	}
 	for _, snapshot := range healthy {
 		if snapshot.Stale {
-			t.Fatalf("tsek snapshot %s was degraded by the dnem rejection", snapshot.ID)
+			t.Fatalf("dnem snapshot %s was degraded by the tsek rejection", snapshot.ID)
 		}
 	}
 
@@ -124,7 +125,7 @@ func TestRejectedPayloadMakesPriorOperatorSnapshotsUnusable(t *testing.T) {
 		t.Fatalf("load mykolaiv snapshots: %v", err)
 	}
 	if len(other) == 0 {
-		t.Fatal("mykolaiv lost its snapshots to a dnem rejection")
+		t.Fatal("mykolaiv lost its snapshots to a tsek rejection")
 	}
 	for _, snapshot := range other {
 		if snapshot.Stale {
@@ -136,7 +137,8 @@ func TestRejectedPayloadMakesPriorOperatorSnapshotsUnusable(t *testing.T) {
 // TestBatchFreshnessRejectsPriorSuccessAfterPayloadRejection proves the same
 // fail-closed rule at the pre-send batch gate: a recent last success must not
 // authorize a digest of snapshots the source has since rejected, while the
-// sibling operator's own success still does.
+// sibling operator's own success still does. The rejection targets the ЦЕК
+// page, whose queue coverage is still fixed; the ДнЕМ catalogue is dynamic.
 func TestBatchFreshnessRejectsPriorSuccessAfterPayloadRejection(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := context.Background()
@@ -161,7 +163,7 @@ func TestBatchFreshnessRejectsPriorSuccessAfterPayloadRejection(t *testing.T) {
 			t.Fatalf("begin transaction: %v", err)
 		}
 		defer func() { _ = tx.Rollback() }()
-		freshness, err := batchFreshnessTx(ctx, tx, scope, f.now.Now().UTC(), f.pipe.thresholds)
+		freshness, _, err := batchFreshnessTx(ctx, tx, scope, f.now.Now().UTC(), f.pipe.thresholds)
 		if err != nil {
 			t.Fatalf("batch freshness for %s: %v", scope.Operator, err)
 		}
@@ -176,17 +178,17 @@ func TestBatchFreshnessRejectsPriorSuccessAfterPayloadRejection(t *testing.T) {
 	}
 
 	f.fake.mu.Lock()
-	f.fake.pages["dnipro"] = rejectedPageWithUnmappedQueue(t, dnemBody(t))
+	f.fake.pages["dnipro-cek"] = rejectedTsekPageWithUnmappedQueue(t)
 	f.fake.mu.Unlock()
 	if err := f.pipe.PollRound(ctx); !errors.Is(err, apperr.ErrPayloadIncompatible) {
 		t.Fatalf("rejection poll round error = %v, want payload incompatible", err)
 	}
 
-	if verdict := freshnessAt(dnemScope); verdict.HasLastSuccess {
-		t.Fatal("rejected dnem still reports a usable last success to the batch gate")
+	if verdict := freshnessAt(tsekScope); verdict.HasLastSuccess {
+		t.Fatal("rejected tsek still reports a usable last success to the batch gate")
 	}
-	if verdict := freshnessAt(tsekScope); !verdict.HasLastSuccess {
-		t.Fatal("tsek lost its usable last success to the dnem rejection")
+	if verdict := freshnessAt(dnemScope); !verdict.HasLastSuccess {
+		t.Fatal("dnem lost its usable last success to the tsek rejection")
 	}
 
 }

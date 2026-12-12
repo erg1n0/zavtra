@@ -96,14 +96,17 @@ func newLogger(t *testing.T) (*bytes.Buffer, *slog.Logger) {
 	}
 	return buf, log
 }
+
 type targetedRecorder struct {
 	*recorder
-	clock *clock.FakeClock
+	clock  *clock.FakeClock
 	target time.Time
 }
 
 func (r *targetedRecorder) NextWake() time.Time {
-	if r.clock.Now().Before(r.target) { return r.target }
+	if r.clock.Now().Before(r.target) {
+		return r.target
+	}
 	return time.Time{}
 }
 
@@ -121,11 +124,13 @@ func (t *notifyingTimers) After(d time.Duration) <-chan time.Time {
 func TestSchedulerWakesForObservedEndBeforeCadence(t *testing.T) {
 	start := time.Date(2026, 11, 23, 20, 59, 50, 0, time.UTC)
 	fake := clock.NewFakeClock(start)
-	evaluator := &targetedRecorder{recorder:newRecorder(), clock:fake, target:start.Add(10*time.Second)}
-	timers := &notifyingTimers{clock:fake, armed:make(chan time.Duration, 8)}
+	evaluator := &targetedRecorder{recorder: newRecorder(), clock: fake, target: start.Add(10 * time.Second)}
+	timers := &notifyingTimers{clock: fake, armed: make(chan time.Duration, 8)}
 	_, logger := newLogger(t)
-	sched, err := scheduler.New(scheduler.Options{DB:openDB(t), Evaluator:evaluator, Clock:fake, Timers:timers, Logger:logger, Owner:"target-test", EvalInterval:time.Minute})
-	if err != nil { t.Fatal(err) }
+	sched, err := scheduler.New(scheduler.Options{DB: openDB(t), Evaluator: evaluator, Clock: fake, Timers: timers, Logger: logger, Owner: "target-test", EvalInterval: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
 	go func() { done <- sched.Run(ctx) }()
@@ -133,14 +138,15 @@ func TestSchedulerWakesForObservedEndBeforeCadence(t *testing.T) {
 	evaluator.wait(t, 1)
 	select {
 	case duration := <-timers.armed:
-		if duration != 10*time.Second { t.Fatalf("armed for %s, want observed end in 10 seconds", duration) }
+		if duration != 10*time.Second {
+			t.Fatalf("armed for %s, want observed end in 10 seconds", duration)
+		}
 	case <-time.After(time.Second):
 		t.Fatal("scheduler did not arm targeted end")
 	}
-	fake.Advance(10*time.Second)
+	fake.Advance(10 * time.Second)
 	evaluator.wait(t, 2)
 }
-
 
 func TestSchedulerRunsOneRoundPerCadence(t *testing.T) {
 	fake := clock.NewFakeClock(time.Now().UTC().Truncate(time.Second))

@@ -3,8 +3,11 @@ package telegram
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -14,6 +17,7 @@ import (
 	"energy-mk/internal/identity"
 	"energy-mk/internal/privacy"
 	"energy-mk/internal/schedule/model"
+	_ "energy-mk/internal/store"
 )
 
 type captureSender struct {
@@ -250,6 +254,126 @@ func (h *harness) send(t *testing.T, text string) string {
 	return parts[0]
 }
 
+func TestProfileCommandsArePrivateChatOnly(t *testing.T) {
+	commands := []string{
+		"/start", "/profiles", "/config", "/dnd", "/silence",
+		"/now", "/all", "/day", "/tomorrow",
+	}
+	for _, chatType := range []string{"group", "supergroup"} {
+		for _, command := range commands {
+			t.Run(chatType+"/"+strings.TrimPrefix(command, "/"), func(t *testing.T) {
+				h := newHarness(t)
+				update := updateFor(command)
+				update.Message.Chat = Chat{ID: -42, Type: chatType}
+				if err := h.router.Handle(context.Background(), update); err != nil {
+					t.Fatalf("handle: %v", err)
+				}
+				if len(h.profiles.calls) != 0 || len(h.status.scopes) != 0 || len(h.status.regions) != 0 {
+					t.Fatalf("group command accessed profile or schedule state: profiles=%v scopes=%v regions=%v", h.profiles.calls, h.status.scopes, h.status.regions)
+				}
+				if len(h.sender.texts) != 1 || h.sender.texts[0] != privateChatOnlyText {
+					t.Fatalf("reply = %q, want generic private-chat notice", h.sender.texts)
+				}
+			})
+		}
+	}
+}
+
+func TestPendingRedactedCallbackUpdateDoesNotReachCallbackOrProfiles(t *testing.T) {
+	ctx := context.Background()
+	db, err := sql.Open("turso", t.TempDir()+"/telegram-inbox.db")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	for _, stmt := range []string{
+		`CREATE TABLE inbox_updates (update_id INTEGER PRIMARY KEY, payload TEXT NOT NULL, received_at TEXT NOT NULL, processed_at TEXT, failed_at TEXT, failure_reason TEXT)`,
+		`CREATE TABLE telegram_offset (id INTEGER PRIMARY KEY, next_update_id INTEGER NOT NULL)`,
+		`INSERT INTO telegram_offset (id, next_update_id) VALUES (1, 0)`,
+		`INSERT INTO inbox_updates (update_id, payload, received_at) VALUES (91, '{"update_id":91}', '2026-11-17T12:00:00Z')`,
+	} {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			t.Fatalf("fixture SQL: %v", err)
+		}
+	}
+
+	inbox, err := NewSQLInbox(db, clock.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/bottest-token/getUpdates" {
+			t.Errorf("unexpected Telegram method path %q", r.URL.Path)
+		}
+		_, _ = w.Write([]byte(`{"ok":true,"result":[]}`))
+	}))
+	defer srv.Close()
+	api, err := NewAPI(srv.URL, "test-token", srv.Client())
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	h := newHarness(t)
+	router, err := NewRouter(RouterOptions{
+		Sender: h.sender, Profiles: h.profiles, Status: h.status,
+		Clock: clock.NewFakeClock(time.Date(2026, 11, 17, 12, 0, 0, 0, time.UTC)),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	poller, err := NewPoller(PollerOptions{API: api, Inbox: inbox, Handler: router})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := poller.PollOnce(ctx); err != nil {
+		t.Fatalf("poll pending redacted callback: %v", err)
+	}
+	if len(h.profiles.calls) != 0 || len(h.sender.texts) != 0 || len(h.status.scopes) != 0 || len(h.status.regions) != 0 {
+		t.Fatalf("redacted update caused callback/profile activity: profile=%v replies=%v scopes=%v regions=%v", h.profiles.calls, h.sender.texts, h.status.scopes, h.status.regions)
+	}
+	var payload string
+	var processed sql.NullString
+	if err := db.QueryRowContext(ctx, `SELECT payload, processed_at FROM inbox_updates WHERE update_id=91`).Scan(&payload, &processed); err != nil {
+		t.Fatal(err)
+	}
+	if payload != inboxRedactedPayload || !processed.Valid {
+		t.Fatalf("inbox acknowledgement payload=%q processed=%v; want redacted and processed", payload, processed.Valid)
+	}
+}
+
+func TestPrivateProfileCommandsAndGroupHelp(t *testing.T) {
+	for _, command := range []string{
+		"/start", "/profiles", "/config", "/dnd", "/silence",
+		"/now", "/all", "/day", "/tomorrow",
+	} {
+		t.Run(strings.TrimPrefix(command, "/"), func(t *testing.T) {
+			h := newHarness(t)
+			if err := h.router.Handle(context.Background(), updateFor(command)); err != nil {
+				t.Fatalf("handle: %v", err)
+			}
+			if len(h.sender.texts) == 0 {
+				t.Fatal("private command produced no response")
+			}
+		})
+	}
+	for _, chatType := range []string{"group", "supergroup"} {
+		t.Run(chatType+"/help", func(t *testing.T) {
+			h := newHarness(t)
+			update := updateFor("/help")
+			update.Message.Chat = Chat{ID: -42, Type: chatType}
+			if err := h.router.Handle(context.Background(), update); err != nil {
+				t.Fatalf("handle: %v", err)
+			}
+			if len(h.profiles.calls) != 0 || len(h.status.scopes) != 0 || len(h.status.regions) != 0 {
+				t.Fatalf("help accessed profile or schedule state")
+			}
+			if len(h.sender.texts) != 1 || h.sender.texts[0] != helpText() {
+				t.Fatalf("reply = %q, want generic help", h.sender.texts)
+			}
+		})
+	}
+}
+
 func TestMenuMatchesTheSupportedCommandSetExactly(t *testing.T) {
 	menu := Menu()
 	want := []string{"start", "now", "day", "tomorrow", "profiles", "config", "all", "dnd", "silence", "help"}
@@ -295,9 +419,9 @@ func TestNowRendersEveryScheduleState(t *testing.T) {
 		contains []string
 		excludes []string
 	}{
-		{"current outage", NowView{Queue: "1.1", State: model.StateScheduled, Current: current, Next: next, Source: "ranok"}, []string{"<b>🔴 Відключення за графіком</b>", "Черга <b>1.1</b>", "<b>до 16:00</b>", "наступне: 🔴 18:00–20:00"}, []string{"Джерело", "Ranok", "(Київ)"}},
-		{"no current with next", NowView{Queue: "1.1", State: model.StateScheduled, Next: next, Source: "ranok", PreviousDayCovered: true}, []string{"<b>🟢 Відключень не заплановано</b>", "наступне: 🔴 18:00–20:00"}, nil},
-		{"no upcoming", NowView{Queue: "1.1", State: model.StateScheduled, PreviousDayCovered: true}, []string{"<b>🟢 Відключень не заплановано</b>"}, nil},
+		{"current outage", NowView{Queue: "1.1", State: model.StateScheduled, Current: current, Source: "ranok"}, []string{"<b>🔴 Відключення за графіком</b>", "Черга <b>1.1</b>", "<b>до 16:00</b>"}, []string{"Джерело", "Ranok", "(Київ)", "наступне"}},
+		{"no current with next", NowView{Queue: "1.1", State: model.StateScheduled, Next: next, Source: "ranok", PreviousDayCovered: true}, []string{"Немає даних"}, []string{"наступне", "🟢", "🔴", "🟡"}},
+		{"no upcoming", NowView{Queue: "1.1", State: model.StateScheduled, PreviousDayCovered: true}, []string{"Немає даних"}, []string{"🟢"}},
 		{"empty published day", NowView{Queue: "1.1", State: model.StateNoScheduledOutages, PreviousDayCovered: true}, []string{"<b>🟢 Відключень не заплановано</b>"}, []string{"невідомий"}},
 		{"unpublished", NowView{Queue: "1.1", State: model.StateUnpublished}, []string{"Розклад на сьогодні ще не опубліковано"}, []string{"не заплановано"}},
 		{"unknown stale", NowView{Queue: "1.1", State: model.StateUnknown, Stale: true}, []string{"невідомий", "застаріли"}, []string{"не заплановано"}},

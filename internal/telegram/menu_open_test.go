@@ -1,6 +1,7 @@
 package telegram
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -262,5 +263,39 @@ func TestMenuOpenAttachUnconfirmedKeepsBoundHandles(t *testing.T) {
 	}
 	if transport.answerCalls != 2 || transport.answerTexts[1] != MenuExpiredText {
 		t.Fatalf("replay answer = %#v", transport.answerTexts)
+	}
+}
+
+// TestMenuOpenSendAndCleanupFailuresRecordIndependently proves the failed send
+// and the failed pending-row cleanup are distinct: the exchange attempt is the
+// API client's record, while the handler records exactly one cleanup failure.
+func TestMenuOpenSendAndCleanupFailuresRecordIndependently(t *testing.T) {
+	var logs bytes.Buffer
+	events := []string{}
+	store := &openFakeMenuStore{fakeMenuStore: newFakeMenuStore(&events)}
+	store.data = ""
+	store.deleteErr = errors.New("cleanup transaction failed")
+	transport := &fakeMenuTransport{events: &events}
+	transport.sendResultErr = errors.New("send failed")
+	handler, err := NewMenuHandler(MenuHandlerOptions{
+		Profiles:  newFakeMenuProfiles(),
+		Menus:     store,
+		Transport: transport,
+		Clock:     clock.NewFakeClock(fixedNow),
+		Logger:    slog.New(slog.NewJSONHandler(&logs, &slog.HandlerOptions{Level: slog.LevelDebug})),
+		Timeout:   5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new menu handler: %v", err)
+	}
+	if err := handler.Open(context.Background(), identity.UserID(failureUserID), identity.ChatID(failureChatID), MenuOpenConfig); err == nil {
+		t.Fatal("expected the send failure to surface")
+	}
+	records := decodeMenuLogRecords(t, &logs)
+	if len(records) != 1 {
+		t.Fatalf("records = %d, want exactly one cleanup record: %s", len(records), logs.String())
+	}
+	if records[0]["msg"] != "cleanup failed" || records[0]["stage"] != "cleanup" || records[0]["component"] != "telegram" {
+		t.Fatalf("cleanup record = %v", records[0])
 	}
 }

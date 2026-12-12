@@ -25,7 +25,6 @@ type quietPolicyPayload struct {
 	EndMinute   *int `json:"end_minute"`
 }
 
-
 func marshalPolicyPayload(payload any) (string, error) {
 	raw, err := json.Marshal(payload)
 	if err != nil {
@@ -45,7 +44,6 @@ func quietPolicyJSON(window *QuietHours) (string, error) {
 	return marshalPolicyPayload(payload)
 }
 
-
 // transactPolicy runs fn in the service's current write transaction, or in a
 // new one when the service is not already bound. WithTx rebinds the intent
 // invalidator too, so an invalidating change commits or rolls back as one unit.
@@ -57,13 +55,15 @@ func (s *Service) transactPolicy(ctx context.Context, fn func(*Service) error) e
 	if err != nil {
 		return fmt.Errorf("begin profile policy transaction: %w", translate(err))
 	}
-	if err := fn(s.WithTx(tx)); err != nil {
+	bound := s.WithTx(tx)
+	if err := fn(bound); err != nil {
 		_ = tx.Rollback()
 		return err
 	}
 	if err := tx.Commit(); err != nil {
 		return fmt.Errorf("commit profile policy transaction: %w", translate(err))
 	}
+	bound.EmitCommitted(ctx)
 	return nil
 }
 

@@ -11,13 +11,13 @@ import (
 	"testing"
 )
 
-// This file covers task 5.3 for every terminal callback path. Locally handled
-// failures (ack, edit, and the deletion-confirmation edit) log exactly once at
-// the handler boundary; a cause returned to the durable inbox stays unlogged by
-// the handler and is recorded by the poller as bounded attempt events plus one
-// terminal dropped event. Every assertion also proves no callback data, handle,
-// token, message text, user identity, quiet hours, or queue target reaches the
-// log.
+// This file covers the exchange-ownership split: the Bot API attempt record is
+// written by the API client, so locally handled send, edit, acknowledgement,
+// and deletion-confirmation failures add no handler record. A locally handled
+// failure still returns nil, while a returned cause stays in the durable inbox
+// and is recorded only by the poller's terminal dropped event. Every assertion
+// also proves no callback data, handle, token, message text, user identity,
+// quiet hours, or queue target reaches the log.
 
 type expectedMenuLog struct {
 	level      string
@@ -62,10 +62,6 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 			prepare: func(t *testing.T, _ *fakeMenuStore, transport *fakeMenuTransport, _ *fakeMenuProfiles) {
 				transport.editErr = decodeAPIError(t, http.StatusBadRequest, "Bad Request: message is not modified")
 			},
-			want: []expectedMenuLog{{
-				level: "ERROR", msg: "telegram callback edit failed",
-				stage: "callback_edit", result: "unconfirmed", updateID: 23, errorClass: "transport", attempt: 1,
-			}},
 		},
 		{
 			name:     "edit forbidden",
@@ -73,10 +69,6 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 			prepare: func(t *testing.T, _ *fakeMenuStore, transport *fakeMenuTransport, _ *fakeMenuProfiles) {
 				transport.editErr = decodeAPIError(t, http.StatusForbidden, "Forbidden: bot was blocked by the user")
 			},
-			want: []expectedMenuLog{{
-				level: "ERROR", msg: "telegram callback edit failed",
-				stage: "callback_edit", result: "unconfirmed", updateID: 24, errorClass: "transport", attempt: 1,
-			}},
 		},
 		{
 			name:     "edit transport timeout",
@@ -84,10 +76,6 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 			prepare: func(_ *testing.T, _ *fakeMenuStore, transport *fakeMenuTransport, _ *fakeMenuProfiles) {
 				transport.editErr = &transportError{Method: "editMessageText", Category: "timeout"}
 			},
-			want: []expectedMenuLog{{
-				level: "ERROR", msg: "telegram callback edit failed",
-				stage: "callback_edit", result: "unconfirmed", updateID: 25, errorClass: "transport", attempt: 2,
-			}},
 		},
 		{
 			name:     "deletion confirmation edit failure",
@@ -96,10 +84,6 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 				store.button = MenuButton{Action: "delete_confirm", Target: "confirm"}
 				transport.editErr = decodeAPIError(t, http.StatusBadRequest, "Bad Request: message is not modified")
 			},
-			want: []expectedMenuLog{{
-				level: "ERROR", msg: "telegram callback edit failed",
-				stage: "callback_edit", result: "unconfirmed", updateID: 27, errorClass: "transport", attempt: 1,
-			}},
 			assertRun: func(t *testing.T, _ *fakeMenuStore, transport *fakeMenuTransport, profiles *fakeMenuProfiles) {
 				t.Helper()
 				if !profiles.deleted || profiles.deleteCalls != 1 {
@@ -119,10 +103,6 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 				transport.answerErr = errors.New("acknowledgement unavailable")
 			},
 			want: []expectedMenuLog{
-				{
-					level: "ERROR", msg: "telegram callback answer failed",
-					stage: "callback_ack", result: "error", updateID: 26, errorClass: "transport", attempt: 1,
-				},
 				{
 					level: "INFO", msg: "telegram callback applied",
 					stage: "callback", result: "ok", updateID: 26,
@@ -204,14 +184,8 @@ func TestMenuReturnedFailureLoggingIsPollerOwned(t *testing.T) {
 		t.Fatalf("handler logged a returned failure %d times, want the poller to own it: %s", len(got), logs.String())
 	}
 	attempts := menuLogRecordsWithMessage(records, "telegram update handling failed")
-	if len(attempts) != 2 {
-		t.Fatalf("attempt records = %d, want one per attempt: %s", len(attempts), logs.String())
-	}
-	for i, want := range []int{1, 2} {
-		assertMenuLogRecord(t, i, attempts[i], expectedMenuLog{
-			level: "ERROR", msg: "telegram update handling failed",
-			stage: "drain", result: "error", updateID: updateID, errorClass: "internal", attempt: want,
-		})
+	if len(attempts) != 0 {
+		t.Fatalf("handler attempt records = %d, want none: the API exchange owns the attempt: %s", len(attempts), logs.String())
 	}
 	dropped := menuLogRecordsWithMessage(records, "telegram update dropped after repeated failures")
 	if len(dropped) != 1 {
@@ -282,14 +256,9 @@ func TestMenuLocalEditFailureLoggingThroughPoller(t *testing.T) {
 			}
 			records := decodeMenuLogRecords(t, &logs)
 			edits := menuLogRecordsWithMessage(records, "telegram callback edit failed")
-			if len(edits) != 1 {
-				t.Fatalf("edit failure records = %d, want exactly 1: %s", len(edits), logs.String())
+			if len(edits) != 0 {
+				t.Fatalf("local edit failure records = %d, want none: the API exchange owns the attempt: %s", len(edits), logs.String())
 			}
-			assertMenuLogRecord(t, 0, edits[0], expectedMenuLog{
-				level: "ERROR", msg: "telegram callback edit failed",
-				stage: "callback_edit", result: "unconfirmed", updateID: updateID,
-				errorClass: "transport", attempt: 1,
-			})
 			for _, message := range []string{
 				"telegram update handling failed",
 				"telegram update dropped after repeated failures",

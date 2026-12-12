@@ -13,13 +13,16 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"os"
 	"sync"
 	"time"
 
 	"energy-mk/internal/app"
+	"energy-mk/internal/apperr"
 	"energy-mk/internal/config"
 	"energy-mk/internal/logging"
 	"energy-mk/internal/scheduler"
+	"energy-mk/internal/telegram"
 )
 
 const (
@@ -45,6 +48,10 @@ type Dependencies struct {
 	Admin http.Handler
 	// Listen overrides the network listener, mainly for tests.
 	Listen func(network, addr string) (net.Listener, error)
+	// Bootstrap receives fixed-schema pre-logger startup events. When nil, Run
+	// writes them to os.Stderr. main passes the shared emitter so it can avoid
+	// a duplicate event for a failure Run already reported.
+	Bootstrap *bootstrapEmitter
 }
 
 // Runtime is the serving application wired into the scheduler and HTTP server.
@@ -109,12 +116,18 @@ func (j evaluationJob) NextWake() time.Time {
 // Run starts the service and blocks until ctx is canceled or a fatal runtime
 // error occurs. Configuration and startup failures are returned, never served.
 func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps Dependencies) error {
+	boot := deps.Bootstrap
+	if boot == nil {
+		boot = newBootstrapEmitter(os.Stderr)
+	}
 	cfg, err := config.LoadFrom(lookup)
 	if err != nil {
+		boot.Emit(bootstrapStageConfig, bootstrapClassOf(err), bootstrapFieldOf(err))
 		return err
 	}
 	log, err := logging.New(stdout, cfg.LogLevel)
 	if err != nil {
+		boot.Emit(bootstrapStageLogging, bootstrapClassOf(err), "")
 		return err
 	}
 	health := logging.NewHealth()
@@ -129,7 +142,7 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		}
 		defer func() {
 			if err := service.Close(); err != nil {
-				log.Warn("close application failed", "error", err.Error())
+				logApplicationCloseFailure(log, err)
 			}
 		}()
 		runtime = application{app: service}
@@ -239,23 +252,21 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		serveDone <- nil
 	}()
 
-	log.Info("service started",
-		"http_addr", listener.Addr().String(),
-		"db_path", cfg.DBPath,
-		"poll_interval", cfg.PollInterval.String(),
-		"eval_interval", cfg.EvalInterval.String(),
-		"admin_transport", string(cfg.AdminTransport),
-		"admin_bind", cfg.AdminBind,
+	logging.EmitContext(ctx, log, slog.LevelInfo, logging.MsgServiceStarted,
+		logging.Component("app"),
+		logging.LogLevel(cfg.LogLevel),
+		logging.PollIntervalMS(cfg.PollInterval.Milliseconds()),
+		logging.EvalIntervalMS(cfg.EvalInterval.Milliseconds()),
+		logging.SourcePolicy("official_primary"),
 	)
 
 	var runErr error
 	select {
 	case <-ctx.Done():
-		log.Info("shutdown requested")
 	case err := <-serveDone:
 		if err != nil {
 			runErr = fmt.Errorf("serve http: %w", err)
-			log.Error("http server failed", "error", err.Error())
+			logHTTPServeFailure(log, err)
 		}
 	case <-stopSig:
 		stopMu.Lock()
@@ -267,7 +278,7 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 			} else {
 				runErr = fmt.Errorf("%s pipeline stopped unexpectedly", last.component)
 			}
-			log.Error("pipeline component stopped", "component", last.component, "error", runErr.Error())
+			logPipelineStop(log, slog.LevelError, last.component, last.err)
 		}
 	}
 
@@ -278,7 +289,7 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 
 	shutdownCtx, cancelShutdown := context.WithTimeout(context.Background(), shutdownTimeout)
 	if err := server.Shutdown(shutdownCtx); err != nil {
-		log.Warn("http shutdown failed", "error", err.Error())
+		logHTTPShutdownFailure(log, err)
 		if runErr == nil {
 			runErr = fmt.Errorf("shutdown http server: %w", err)
 		}
@@ -308,14 +319,79 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 			runErr = fmt.Errorf("%s pipeline: %w", stop.component, stop.err)
 			continue
 		}
-		log.Warn("pipeline component stopped", "component", stop.component, "error", stop.err.Error())
+		logPipelineStop(log, slog.LevelWarn, stop.component, stop.err)
 	}
 	stopMu.Unlock()
 
 	if runErr == nil {
-		log.Info("service stopped")
+		logging.Emit(log, slog.LevelInfo, logging.MsgServiceStopped, logging.Component("app"))
 	}
 	return runErr
+}
+
+// Runtime failure records use the closed operational contract. They carry a
+// bounded component, stage, operation, and error class only; the raw error
+// text, addresses, tokens, and identity values are never written.
+
+func logApplicationCloseFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelWarn, logging.MsgCleanupFailed,
+		logging.Component("app"),
+		logging.Stage("cleanup"),
+		logging.Operation("close"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+// logHTTPServeFailure records a failed HTTP accept loop. The process still
+// shuts down and returns the same wrapped error.
+func logHTTPServeFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelError, logging.MsgServiceFailed,
+		logging.Component(logging.ComponentHTTP),
+		logging.Stage("serve"),
+		logging.Operation("unknown"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+// logPipelineStop records a pipeline component that stopped outside shutdown.
+// The component name is mapped into the closed component set.
+func logPipelineStop(log *slog.Logger, level slog.Level, component string, err error) {
+	logging.Emit(log, level, logging.MsgServiceFailed,
+		logging.Component(pipelineComponent(component)),
+		logging.Stage("shutdown"),
+		logging.Operation("shutdown"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+func logHTTPShutdownFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelWarn, logging.MsgCleanupFailed,
+		logging.Component(logging.ComponentHTTP),
+		logging.Stage("shutdown"),
+		logging.Operation("shutdown"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+// pipelineComponent maps the runtime component names onto the closed
+// component set; the scheduled-jobs worker is reported as a job boundary.
+func pipelineComponent(component string) string {
+	switch component {
+	case "telegram", "delivery":
+		return component
+	default:
+		return "job"
+	}
+}
+
+// runtimeErrorClass prefers the Telegram transport or API class when the
+// failure carries one, and falls back to the application error class. It never
+// returns raw error text.
+func runtimeErrorClass(err error) string {
+	if class := telegram.ErrorClass(err); class != "internal" {
+		return class
+	}
+	return apperr.Class(err)
 }
 
 func livenessHandler() http.Handler {

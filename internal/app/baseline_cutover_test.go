@@ -140,6 +140,7 @@ WHERE profile_id='profile-4242' AND source='miyinvertor'`).Scan(&restartedSeq, &
 	// A later semantic revision keeps normal future behaviour: a new interval
 	// starting after the baseline warns normally and produces a change alert.
 	now.Set(at(7, 45))
+	refreshDayBoundaryClearEmergency(t, reopened, now.Now())
 	if err := (&snapshotSink{db: reopened}).SaveSnapshots(ctx, []model.Snapshot{
 		miySnapshot(snapshotID, "miy-digest-2", now.Now(),
 			miyInterval("1.1/2026-11-23/420-510", started, firstEnd),

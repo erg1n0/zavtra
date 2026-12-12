@@ -36,6 +36,12 @@ func (e *responseError) Error() string {
 	return fmt.Sprintf("telegram %s: unexpected response status %d", e.Method, e.Status)
 }
 
+// ErrExchangeDecode reports a valid Bot API envelope whose result could not be
+// decoded. It marks the failure as owned by the API exchange attempt record, so
+// a poll loop must not repeat it. The wrapped message stays redacted and the
+// class is bounded by [errorClass].
+var ErrExchangeDecode = errors.New("telegram: undecodable result")
+
 // networkErrorClass maps a transport failure to a fixed allowlisted category.
 // The categories must stay stable: they are the only network detail allowed in
 // diagnostic logs.
@@ -124,6 +130,8 @@ func errorClass(err error) string {
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
 		return "deadline_exceeded"
+	case errors.Is(err, ErrExchangeDecode):
+		return "invalid_response"
 	}
 	var transportErr *transportError
 	if errors.As(err, &transportErr) {
@@ -140,9 +148,120 @@ func errorClass(err error) string {
 	return "internal"
 }
 
+// isExchangeFailure reports whether err is a Bot API exchange failure whose
+// single attempt record is owned by the API client. A loop or handler boundary
+// must not repeat it.
+func isExchangeFailure(err error) bool {
+	var transportErr *transportError
+	var responseErr *responseError
+	var apiErr *APIError
+	return errors.Is(err, ErrExchangeDecode) ||
+		errors.As(err, &transportErr) || errors.As(err, &responseErr) || errors.As(err, &apiErr)
+}
+
 // plausibleStatus reports whether code is a valid HTTP or Bot API status.
 func plausibleStatus(code int) bool {
 	return code >= 100 && code <= 599
+}
+
+// botAPIMethods is the closed set of methods this client issues. An accessor
+// returns a method only when it belongs to the set, so an arbitrary string in
+// an error value can never be surfaced as a method.
+var botAPIMethods = map[string]struct{}{
+	"getUpdates":             {},
+	"sendMessage":            {},
+	"answerCallbackQuery":    {},
+	"editMessageText":        {},
+	"editMessageReplyMarkup": {},
+	"setMyCommands":          {},
+}
+
+// ErrorClass returns the bounded diagnostic class for err. It never returns
+// raw error text or an upstream description, and a sanitized [MenuSetupError]
+// keeps the class it was built with.
+func ErrorClass(err error) string {
+	var setup *MenuSetupError
+	if errors.As(err, &setup) && boundedDiagnosticToken(setup.ErrorClass) {
+		return setup.ErrorClass
+	}
+	return errorClass(err)
+}
+
+// ErrorStage returns the polling or handler stage recorded on err, or "" when
+// the error carries no bounded stage. It never returns raw error text.
+func ErrorStage(err error) string {
+	var staged *stageError
+	if !errors.As(err, &staged) || !boundedDiagnosticToken(staged.stage) {
+		return ""
+	}
+	return staged.stage
+}
+
+// ErrorMethod returns the Bot API method recorded on err, or "" when no
+// bounded method is present. A sanitized [MenuSetupError] always names
+// setMyCommands, the only method that produces it.
+func ErrorMethod(err error) string {
+	var setup *MenuSetupError
+	if errors.As(err, &setup) {
+		return "setMyCommands"
+	}
+	var method string
+	var apiErr *APIError
+	var transportErr *transportError
+	var respErr *responseError
+	switch {
+	case errors.As(err, &apiErr):
+		method = apiErr.Method
+	case errors.As(err, &transportErr):
+		method = transportErr.Method
+	case errors.As(err, &respErr):
+		method = respErr.Method
+	default:
+		return ""
+	}
+	if _, ok := botAPIMethods[method]; !ok {
+		return ""
+	}
+	return method
+}
+
+// ErrorStatus returns the HTTP status observed for err and whether it is a
+// plausible status. It reports no status for a transport failure or a
+// sanitized [MenuSetupError], which retains only a Bot API code.
+func ErrorStatus(err error) (int, bool) {
+	var apiErr *APIError
+	if errors.As(err, &apiErr) && plausibleStatus(apiErr.HTTPStatus) {
+		return apiErr.HTTPStatus, true
+	}
+	var respErr *responseError
+	if errors.As(err, &respErr) && plausibleStatus(respErr.Status) {
+		return respErr.Status, true
+	}
+	return 0, false
+}
+
+// maxDiagnosticTokenLen bounds an exposed class or stage value. Every value
+// the service uses is far shorter, so a longer value is raw text.
+const maxDiagnosticTokenLen = 32
+
+// boundedDiagnosticToken reports whether value is a short lowercase identifier
+// suitable for a structured log attribute: 1..maxDiagnosticTokenLen bytes of
+// [a-z0-9_-] starting with a letter. Raw error text and identifiers fail.
+func boundedDiagnosticToken(value string) bool {
+	if len(value) == 0 || len(value) > maxDiagnosticTokenLen {
+		return false
+	}
+	if value[0] < 'a' || value[0] > 'z' {
+		return false
+	}
+	for i := range len(value) {
+		switch c := value[i]; {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
 }
 
 // MenuSetupError is the fixed diagnostic for a failed command-menu

@@ -87,6 +87,48 @@ func TestDayUntrustedPreviousTimelineRendersTrailingGreenOnly(t *testing.T) {
 		})
 	}
 }
+// TestDayApplicabilityUnknownKeepsPublishedTimeline pins the warning-qualified
+// branch to the same colored rows as an ordinary fresh publication.
+func TestDayApplicabilityUnknownKeepsPublishedTimeline(t *testing.T) {
+	for _, render := range []struct {
+		name string
+		fn   func(DayView) []string
+	}{
+		{"day", todayMessages},
+		{"tomorrow", tomorrowMessages},
+	} {
+		t.Run(render.name, func(t *testing.T) {
+			view := DayView{
+				Queue: "4.1", Label: "2026-12-09", State: model.StateScheduled,
+				Trust: TrustApplicabilityUnknown, FetchedAt: renderFetchedAt,
+				Segments: []DaySegment{
+					{Kind: DaySegmentOutage, StartLocal: "10:00", EndLocal: "12:00", Position: PositionCurrent},
+					{Kind: DaySegmentPowerGap, StartLocal: "12:00", EndLocal: "14:00"},
+					{Kind: DaySegmentOutage, StartLocal: "14:00", EndLocal: "16:00", Certainty: model.CertaintyPossible},
+					{Kind: DaySegmentPowerGap, StartLocal: "16:00", EndLocal: "18:00"},
+				},
+			}
+			ordinary := view
+			ordinary.Trust = TrustTrusted
+			got := singleDayMessage(t, render.fn(view))
+			want := singleDayMessage(t, render.fn(ordinary))
+			for _, row := range []string{
+				"• 🔴 • <b>10:00–12:00</b>",
+				"• 🟢 <b>+</b> 12:00–14:00",
+				"• 🟡 <b>+</b> 14:00–16:00",
+				"• 🟢 <b>+</b> 16:00–18:00",
+			} {
+				if !strings.Contains(got, row) || !strings.Contains(want, row) {
+					t.Errorf("published row %q missing from qualified/ordinary output:\n%s\n%s", row, got, want)
+				}
+			}
+			if !strings.Contains(got, unknownApplicabilityNotice) ||
+				!strings.Contains(got, unknownApplicabilityLabel) {
+				t.Errorf("warning framing missing:\n%s", got)
+			}
+		})
+	}
+}
 
 // TestDayUntrustedPreviousNonScheduledStatesKeepExplicitSentence pins the
 // renderer-owned explicit sentence for every selected-day state that carries no
@@ -193,4 +235,38 @@ func TestNowRenderingStaysByteIdenticalForGreenGapsScope(t *testing.T) {
 		t.Fatalf("renderNow:\n%s\nwant:\n%s", got, want)
 	}
 	assertValidBotHTML(t, "now", got)
+}
+
+// TestDayPublishedEmptyWithCrossingRendersTimeline pins the renderer half of
+// the crossing fix: a published-empty day the resolver supplied with a trusted
+// previous-day crossing timeline renders those rows instead of the no-outages
+// sentence, while a published-empty day without a timeline keeps the explicit
+// sentence.
+func TestDayPublishedEmptyWithCrossingRendersTimeline(t *testing.T) {
+	view := DayView{
+		Queue:     "1.1",
+		Label:     "2026-11-18",
+		State:     model.StateNoScheduledOutages,
+		FetchedAt: renderFetchedAt,
+		Segments: []DaySegment{
+			segment(DaySegmentOutage, "23:00", "01:00", model.CertaintyDefinite, PositionCurrent),
+			segment(DaySegmentPowerGap, "01:00", "00:00", model.CertaintyDefinite, PositionUpcoming),
+		},
+	}
+	got := singleDayMessage(t, todayMessages(view))
+	want := "Черга <b>1.1</b> розклад на сьогодні (2026-11-18):\n" +
+		"• 🔴 • <b>23:00–01:00</b>\n" +
+		"• 🟢 <b>+</b> 01:00–00:00" +
+		"\n\nОновлено: 14:20"
+	if got != want {
+		t.Fatalf("day reply:\n%s\nwant:\n%s", got, want)
+	}
+	assertValidBotHTML(t, "published-empty crossing", got)
+
+	empty := DayView{Queue: "1.1", Label: "2026-11-18", State: model.StateNoScheduledOutages, FetchedAt: renderFetchedAt}
+	got = singleDayMessage(t, todayMessages(empty))
+	want = "Черга <b>1.1</b> розклад на сьогодні (2026-11-18): відключень не заплановано.\n\nОновлено: 14:20"
+	if got != want {
+		t.Fatalf("empty day reply:\n%s\nwant:\n%s", got, want)
+	}
 }

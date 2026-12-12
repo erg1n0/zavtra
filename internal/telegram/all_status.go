@@ -20,12 +20,32 @@ const (
 	neutralRegionLabel   = "Обраний регіон"
 	neutralOperatorLabel = "Оператор без назви"
 )
+const unknownApplicabilityLabel = "🟡 Стан невідомий"
+const unknownApplicabilityNotice = "Опублікований графік може не застосовуватися."
 
 // queueStatusText projects one queue into the compact body of its single /all
 // row, after «Черга X — ». Untrustworthy data never shows a status emoji or an
 // all-clear; green means only that nothing is current, and any later window
 // stays on the same row under lowercase «наступне:».
 func queueStatusText(view NowView) string {
+	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
+		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
+		parts := []string{unknownApplicabilityLabel, unknownApplicabilityNotice}
+		if view.Current != nil {
+			parts = append(parts, intervalWindow(*view.Current))
+		}
+		if view.PossibleCurrent != nil {
+			parts = append(parts, intervalWindow(*view.PossibleCurrent)+" (можливе)")
+		}
+		if next, possible := earliestNext(view); next != nil {
+			part := "наступне: " + intervalWindow(*next)
+			if possible {
+				part += " (можливе)"
+			}
+			parts = append(parts, part)
+		}
+		return strings.Join(parts, " · ")
+	}
 	switch view.Trust {
 	case TrustEmergency:
 		return "надзвичайна ситуація"

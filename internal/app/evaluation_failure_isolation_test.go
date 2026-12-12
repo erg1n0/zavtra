@@ -110,6 +110,13 @@ VALUES ('snap-home','miyinvertor','mykolaiv','mykolaivoblenergo','1.1',?,
 VALUES ('snap-home','home-iv-1','1.1',?,'2026-11-23T05:30:00Z','2026-11-23T06:30:00Z','definite')`, label)
 	exec(`INSERT INTO source_health(source_id,region_id,operator_id,last_success_at,declared,enabled)
 VALUES ('miyinvertor','mykolaiv','mykolaivoblenergo',?,1,1)`, fetched)
+	// The sibling's prewarning circle requires a trustworthy clear state, which
+	// needs the previous Kyiv day's published coverage.
+	exec(`INSERT INTO snapshots(id,source_id,region_id,operator_id,queue_key,date_label,
+ publication_state,fetched_at,has_published_at,first_observed_at,payload_version,canonical_digest,stale)
+VALUES ('snap-home-prev','miyinvertor','mykolaiv','mykolaivoblenergo','1.1','2026-11-22',
+ 'no_scheduled_outages',?,0,?,'miyinvertor-v1','digest-home-prev',0)`,
+		fetched, fetched)
 
 	// Replace only the evaluator wiring: the production pipeline's Evaluate
 	// pass stays, while one queue's schedule read is unavailable.
@@ -192,23 +199,25 @@ VALUES ('miyinvertor','mykolaiv','mykolaivoblenergo',?,1,1)`, fetched)
 		t.Fatalf("error log entries = %d, want exactly one scheduler round failure: %s", len(failures), buf.String())
 	}
 	failure := failures[0]
-	if failure["component"] != "evaluator" || failure["lease"] != scheduler.LeaseAlertEval {
-		t.Fatalf("failure log boundary = component %v lease %v, want the evaluator round", failure["component"], failure["lease"])
+	if failure["component"] != "scheduler" || failure["msg"] != logging.MsgSchedulerRoundFailed {
+		t.Fatalf("failure log boundary = component %v msg %v, want the scheduler round", failure["component"], failure["msg"])
 	}
-	message, _ := failure["error"].(string)
-	// The terminating log carries only bounded context: the failing profile and
-	// its fixed stage. The injected cause carries source scope, a token, a chat
-	// id, and message text, and none of it may survive the log boundary.
-	const wantMessage = "alert: profile profile-work: load snapshots"
-	if message != wantMessage {
-		t.Fatalf("failure error = %q, want the bounded %q", message, wantMessage)
+	if failure["error_class"] != "internal" {
+		t.Fatalf("failure error_class = %v, want internal", failure["error_class"])
+	}
+	// The terminating log carries only bounded context: the owning boundary and
+	// the classified outcome. The injected cause carries source scope, a token,
+	// a chat id, and message text, and none of it may survive the log boundary.
+	if raw, ok := failure["error"]; ok {
+		t.Fatalf("failure carries raw error text: %v", raw)
 	}
 	for _, leak := range []string{
 		"profile-home", "987654321", "home-iv-1", "digest-home-1",
 		"https://", "work-secret", "queue 1.2", "Світло зникне",
+		"alert: profile",
 	} {
-		if strings.Contains(message, leak) {
-			t.Fatalf("failure error %q leaks %q", message, leak)
+		if strings.Contains(buf.String(), leak) {
+			t.Fatalf("log output leaks %q: %s", leak, buf.String())
 		}
 	}
 

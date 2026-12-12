@@ -2,6 +2,7 @@ package offenergy
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net/http"
@@ -100,6 +101,70 @@ func TestFetchReadsFiveEndpointsAndRoundTrips(t *testing.T) {
 		if record.paths[path] != 1 {
 			t.Errorf("path %s requested %d times, want 1", path, record.paths[path])
 		}
+	}
+}
+
+func TestFetchEnvelopePreservesEndpointInputWhitespace(t *testing.T) {
+	bodies := map[string]string{
+		PathGPVQueues:  " \n" + fixture(t, "queues-type3") + "\t",
+		PathGAVQueues:  " \n" + fixture(t, "gav-clear") + "\t",
+		PathSGAVQueues: " \n" + fixture(t, "sgav-clear") + "\t",
+		PathTimeSeries: " \n" + fixture(t, "time-series") + "\t",
+		PathActiveDays: " \n" + fixture(t, "active-nov30") + "\t",
+	}
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.WriteString(w, bodies[r.URL.Path])
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fetches, err := client.Fetch(context.Background(), source.FetchRequest{Region: Region, Kind: source.CapabilitySchedules})
+	if err != nil || len(fetches) != 1 || fetches[0].Err != nil {
+		t.Fatalf("fetch = %#v, error = %v", fetches, err)
+	}
+	var envelope endpointBundle
+	if err := json.Unmarshal(fetches[0].Payload.Body, &envelope); err != nil {
+		t.Fatal(err)
+	}
+	for path, got := range map[string][]byte{
+		PathGPVQueues: envelope.GPV, PathGAVQueues: envelope.GAV,
+		PathSGAVQueues: envelope.SGAV, PathTimeSeries: envelope.TimeSeries,
+		PathActiveDays: envelope.Active,
+	} {
+		if string(got) != bodies[path] {
+			t.Errorf("%s input bytes changed", path)
+		}
+	}
+	if _, err := ParseBundle(fetches[0].Payload.Body, fetches[0].Payload.FetchedAt); err != nil {
+		t.Fatalf("parse bundle: %v", err)
+	}
+	if _, _, err := ParseEvidence(fetches[0].Payload.Body, fetches[0].Payload.FetchedAt); err != nil {
+		t.Fatalf("parse evidence: %v", err)
+	}
+}
+
+func TestFetchRejectsMalformedEndpointJSON(t *testing.T) {
+	for _, malformedPath := range []string{PathGPVQueues, PathGAVQueues} {
+		t.Run(malformedPath, func(t *testing.T) {
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.Path == malformedPath {
+					_, _ = io.WriteString(w, `[{`)
+					return
+				}
+				_, _ = io.WriteString(w, `[]`)
+			}))
+			t.Cleanup(server.Close)
+			client, err := NewClient(server.URL)
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetches, err := client.Fetch(context.Background(), source.FetchRequest{Region: Region, Kind: source.CapabilitySchedules})
+			if err != nil || len(fetches) != 1 || !errors.Is(fetches[0].Err, apperr.ErrPayloadIncompatible) {
+				t.Fatalf("fetch = %#v, error = %v; want incompatible operator outcome", fetches, err)
+			}
+		})
 	}
 }
 

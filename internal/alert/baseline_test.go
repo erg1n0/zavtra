@@ -145,8 +145,12 @@ func TestDurableHistoryKeepsPreviousRevisionAfterSnapshotReplacement(t *testing.
 	}
 	h.run(t)
 
-	if got := h.store.byKind(alert.KindChange); len(got) != 1 {
+	got := h.store.byKind(alert.KindChange)
+	if len(got) != 1 {
 		t.Fatalf("change intents from durable history = %d, want 1", len(got))
+	}
+	if facts := got[0].PlannedFacts; facts.RevisionID != "2" || facts.Basis != "publication_observed" || !facts.TriggerAt.Equal(at(t, "2026-11-24", "14:05")) {
+		t.Errorf("change provenance = %+v, want journal revision 2 observed at 14:05", facts)
 	}
 }
 
@@ -254,8 +258,12 @@ func TestTomorrowRevisionUsesDurableHistoryAfterSnapshotReplacement(t *testing.T
 	}
 	h.run(t)
 
-	if got := h.store.byKind(alert.KindTomorrowRevision); len(got) != 1 {
+	got := h.store.byKind(alert.KindTomorrowRevision)
+	if len(got) != 1 {
 		t.Fatalf("tomorrow revision intents = %d, want 1", len(got))
+	}
+	if facts := got[0].PlannedFacts; facts.RevisionID != "2" || facts.Basis != "publication_observed" || !facts.TriggerAt.Equal(at(t, "2026-11-24", "19:55")) {
+		t.Errorf("tomorrow provenance = %+v, want journal revision 2 observed at 19:55", facts)
 	}
 	if got := h.store.byKind(alert.KindTomorrowPublication); len(got) != 0 {
 		t.Fatalf("tomorrow publication intents = %d, want 0 for a revision", len(got))

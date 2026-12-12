@@ -57,6 +57,19 @@ func replaceOnce(t *testing.T, body []byte, old, new string) []byte {
 	return []byte(strings.Replace(string(body), old, new, 1))
 }
 
+// dnemFixture derives the ДнЕМ page from the observed ЦЕК document: the
+// source serves the same layout, and the operator identity appears in the
+// title, headings, metadata and breadcrumb. A title-only edit would leave a
+// contradictory heading and must be rejected by identity validation.
+func dnemFixture(t *testing.T, cek []byte) []byte {
+	t.Helper()
+	const cekIdentity = "Дніпропетровська область (ЦЕК)"
+	if !bytes.Contains(cek, []byte(cekIdentity)) {
+		t.Fatalf("fixture does not contain %q", cekIdentity)
+	}
+	return []byte(strings.ReplaceAll(string(cek), cekIdentity, "Дніпропетровська область"))
+}
+
 // --- parsing observed fixtures (tasks 1.3, 1.5, 1.6) ---
 
 func TestParseObservedOperatorPages(t *testing.T) {
@@ -396,8 +409,7 @@ func TestNormalizeMykolaivAndCEK(t *testing.T) {
 }
 
 func TestNormalizeDNEMOperator(t *testing.T) {
-	body := replaceOnce(t, fixture(t, "dnipro-cek"),
-		"Дніпропетровська область (ЦЕК)", "Дніпропетровська область")
+	body := dnemFixture(t, fixture(t, "dnipro-cek"))
 	result := mustNormalize(t, source.RawPayload{
 		Region: "dnipro", Kind: source.CapabilitySchedules, Body: body,
 		FetchedAt: kyivFetch(2026, time.November, 23, 12, 0),
@@ -596,7 +608,7 @@ func TestNormalizeEmptyWindowContentIsUnknown(t *testing.T) {
 
 func TestNormalizeNeverEmitsNoScheduledOutages(t *testing.T) {
 	cek := fixture(t, "dnipro-cek")
-	dnem := replaceOnce(t, cek, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область")
+	dnem := dnemFixture(t, cek)
 	cases := []struct {
 		name   string
 		region model.RegionID
@@ -726,7 +738,7 @@ func TestOperatorRegistrySelectsOnlyTheMiyinvertorPlugin(t *testing.T) {
 // the plugin's provenance on each independent outcome (task 1.2).
 func TestOperatorRegistrySelectionFetchesDniproOperatorProvenance(t *testing.T) {
 	cek := fixture(t, "dnipro-cek")
-	dnem := replaceOnce(t, cek, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область")
+	dnem := dnemFixture(t, cek)
 	var requests int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		atomic.AddInt32(&requests, 1)
@@ -791,7 +803,7 @@ func TestOperatorRegistrySelectionFetchesDniproOperatorProvenance(t *testing.T) 
 
 func TestSourceFetchReturnsIndependentOutcomePerDniproOperator(t *testing.T) {
 	cek := fixture(t, "dnipro-cek")
-	dnem := replaceOnce(t, cek, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область")
+	dnem := dnemFixture(t, cek)
 	var requests int32
 	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
 		atomic.AddInt32(&requests, 1)
@@ -840,7 +852,7 @@ func TestSourceFetchReturnsIndependentOutcomePerDniproOperator(t *testing.T) {
 
 func TestNormalizeMapsEveryVerifiedQueuePerOperator(t *testing.T) {
 	cek := fixture(t, "dnipro-cek")
-	dnem := replaceOnce(t, cek, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область")
+	dnem := dnemFixture(t, cek)
 	cases := []struct {
 		name         string
 		region       model.RegionID

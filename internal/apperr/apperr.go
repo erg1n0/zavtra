@@ -153,6 +153,41 @@ func ClassAttr(err error) slog.Attr {
 	return slog.String("error_class", Class(err))
 }
 
+// Operation returns the bounded operation recorded by the nearest
+// [SourceError], or "" when err carries none. It never returns raw error text:
+// a value that is not a short lowercase identifier is dropped.
+func Operation(err error) string {
+	var sourceErr *SourceError
+	if !errors.As(err, &sourceErr) || !boundedToken(sourceErr.Op) {
+		return ""
+	}
+	return sourceErr.Op
+}
+
+// maxBoundedTokenLen bounds an exposed operation or stage value. The limit is
+// far above every identifier the service uses, so a longer value is raw text.
+const maxBoundedTokenLen = 32
+
+// boundedToken reports whether value is a short lowercase identifier suitable
+// for a structured log attribute: 1..maxBoundedTokenLen bytes of [a-z0-9_-]
+// starting with a letter. Raw error text, paths, and identifiers fail.
+func boundedToken(value string) bool {
+	if len(value) == 0 || len(value) > maxBoundedTokenLen {
+		return false
+	}
+	if value[0] < 'a' || value[0] > 'z' {
+		return false
+	}
+	for i := range len(value) {
+		switch c := value[i]; {
+		case c >= 'a' && c <= 'z', c >= '0' && c <= '9', c == '_', c == '-':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 var sentinelClasses = []struct {
 	err   error
 	class string

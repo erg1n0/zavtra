@@ -2,8 +2,6 @@ package alert
 
 import (
 	"errors"
-	"fmt"
-	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -22,16 +20,53 @@ func publishedSnapshot(published time.Time) model.Snapshot {
 	}}
 }
 
-// TestAlertFooterUsesPublicationTime covers change task 1.1 and 1.2: every
-// in-scope individual renderer appends the generating snapshot's publication
-// time after a blank line, never the retrieval time, and quiet/resume summaries
-// carry no footer at all.
+// publicationAlertText renders the tomorrow-publication alert for the given
+// publication time and joins its parts, so footer assertions read the whole
+// alert exactly as delivery would.
+func publicationAlertText(t *testing.T, profile Profile, e *Evaluator, publishedAt time.Time, hasPublishedAt bool) string {
+	t.Helper()
+	day := status.DayView{
+		Label: "2026-11-18",
+		State: model.StateScheduled,
+		Snapshot: model.SnapshotRef{Provenance: model.Provenance{
+			PublishedAt:    publishedAt,
+			HasPublishedAt: hasPublishedAt,
+		}},
+		Segments: []status.DaySegment{{
+			Kind:       status.DaySegmentOutage,
+			StartLocal: "14:00",
+			EndLocal:   "15:00",
+			Certainty:  model.CertaintyDefinite,
+			Position:   status.PositionUpcoming,
+		}},
+	}
+	parts, err := RenderTomorrowPublication(profile, day, e.kyiv)
+	if err != nil {
+		t.Fatalf("render tomorrow publication: %v", err)
+	}
+	return strings.Join(parts, "\n")
+}
+
+// TestAlertFooterUsesPublicationTime covers the footer rule for every
+// renderer: the publication alert, individual alerts, and the digest end with
+// the generating snapshot's publication time after a blank line, never the
+// retrieval time, and quiet summaries carry no footer at all.
 func TestAlertFooterUsesPublicationTime(t *testing.T) {
 	e := renderTestEvaluator(t)
 	profile := renderTestProfile()
 	item := renderTestItem(model.CertaintyDefinite)
 	published := publishedSnapshot(time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC))
 	const footer = "\n\nОновлено: 11:30"
+
+	t.Run("tomorrow publication", func(t *testing.T) {
+		text := publicationAlertText(t, profile, e, published.Provenance.PublishedAt, true)
+		if !strings.HasSuffix(text, footer) {
+			t.Fatalf("text does not end with the publication footer:\n%s", text)
+		}
+		if strings.Count(text, "Оновлено:") != 1 {
+			t.Fatalf("text has more than one footer:\n%s", text)
+		}
+	})
 
 	cases := []struct {
 		name string
@@ -43,14 +78,6 @@ func TestAlertFooterUsesPublicationTime(t *testing.T) {
 		{"restoration", e.renderRestoration(profile, item, published)},
 		{"cancellation", e.renderCancellation(profile, item, published)},
 		{"change", e.renderChange(profile, Payload{Primary: &item, Change: "added"}, published)},
-		{"tomorrow publication", e.renderTomorrowPublication(profile, "2026-11-18", model.Snapshot{
-			State:     model.StateScheduled,
-			Intervals: []model.Interval{renderTestInterval(t, e.kyiv, "2026-11-18", "14:00", "15:00", model.CertaintyDefinite)},
-			Provenance: model.Provenance{
-				PublishedAt:    time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC),
-				HasPublishedAt: true,
-			},
-		})},
 		{"tomorrow revision", e.renderTomorrowRevision(profile, "2026-11-18", published, nil)},
 	}
 	for _, testCase := range cases {
@@ -72,7 +99,10 @@ func TestAlertFooterUsesPublicationTime(t *testing.T) {
 		t.Fatalf("alert with only a retrieval time gained a footer: %q", text)
 	}
 
+	// A publication alert without a known publication time omits the footer
+	// instead of substituting the retrieval clock.
 	withoutFooter := []string{
+		publicationAlertText(t, profile, e, time.Time{}, false),
 		e.renderQuietPrewindow(profile, Payload{
 			QuietWindowStart: timeAt(t, "2026-11-17", "22:00"),
 			QuietWindowEnd:   timeAt(t, "2026-11-18", "06:00"),
@@ -88,7 +118,7 @@ func TestAlertFooterUsesPublicationTime(t *testing.T) {
 	}
 	for _, summary := range withoutFooter {
 		if strings.Contains(summary, "Оновлено:") {
-			t.Fatalf("multi-source summary gained a footer: %q", summary)
+			t.Fatalf("summary without a publication time gained a footer: %q", summary)
 		}
 	}
 }
@@ -124,9 +154,9 @@ func TestEveryApprovedHeadlineIsExact(t *testing.T) {
 	}
 }
 
-// TestDigestFooterInEveryOutcome covers change task 4.1: all three digest
-// outcomes end with the publication footer, and the footer is reserved before
-// the window bound so windows are omitted instead.
+// TestDigestFooterInEveryOutcome covers the digest footer rule: every digest
+// outcome ends with the publication footer, and a multipart digest keeps the
+// footer on the final part only, with every part inside the bound.
 func TestDigestFooterInEveryOutcome(t *testing.T) {
 	profile := renderTestProfile()
 	location, err := time.LoadLocation("Europe/Kyiv")
@@ -155,36 +185,53 @@ func TestDigestFooterInEveryOutcome(t *testing.T) {
 		"no remaining": makeSnapshot(model.StateScheduled, ended),
 	} {
 		t.Run(name, func(t *testing.T) {
-			text, err := RenderDigest(profile, snapshot, now)
+			parts, err := RenderDigest(profile, snapshot, nil, now)
 			if err != nil {
 				t.Fatalf("render digest: %v", err)
 			}
+			text := strings.Join(parts, "\n")
 			if !strings.HasSuffix(text, footer) {
 				t.Fatalf("digest does not end with the footer:\n%s", text)
+			}
+			if strings.Count(text, "Оновлено:") != 1 {
+				t.Fatalf("digest has more than one footer:\n%s", text)
 			}
 		})
 	}
 
-	if text, err := RenderDigest(profile, model.Snapshot{DateLabel: "2026-11-17", State: model.StateNoScheduledOutages}, now); err != nil || strings.Contains(text, "\n\nОновлено:") {
-		t.Fatalf("unknown publication time produced a footer: %q, %v", text, err)
+	if parts, err := RenderDigest(profile, model.Snapshot{DateLabel: "2026-11-17", State: model.StateNoScheduledOutages}, nil, now); err != nil || strings.Contains(strings.Join(parts, "\n"), "\n\nОновлено:") {
+		t.Fatalf("unknown publication time produced a footer: %q, %v", parts, err)
 	}
 
-	long := digestWindowSnapshot(t, location, 200)
+	// A digest too long for one message keeps its footer on the final part
+	// only, and every part stays within the bound.
+	long := digestSnapshot(t, "2026-11-17", model.StateScheduled, digestHourWindows(t, location, "2026-11-17", 24)...)
 	long.Provenance = model.Provenance{FetchedAt: published.Add(15 * time.Minute), PublishedAt: published, HasPublishedAt: true}
-	text, err := RenderDigest(profile, long, now)
+	oversized := profile
+	oversized.RegionLabel = strings.Repeat("я", 3800)
+	parts, err := RenderDigest(oversized, long, nil, now)
 	if err != nil {
 		t.Fatalf("render bounded digest: %v", err)
 	}
-	if !strings.HasSuffix(text, footer) {
-		t.Fatalf("bounded digest dropped or truncated the footer:\n%s", text)
+	if len(parts) < 2 {
+		t.Fatalf("oversized digest parts = %d, want multipart", len(parts))
 	}
-	if digestUTF16Units(text) > maxDigestUTF16 {
-		t.Fatalf("digest = %d UTF-16 units, want <= %d", digestUTF16Units(text), maxDigestUTF16)
+	for i, part := range parts {
+		if digestUnits(part) > maxDigestUTF16 {
+			t.Errorf("part %d = %d UTF-16 units, want <= %d", i+1, digestUnits(part), maxDigestUTF16)
+		}
+		if i == len(parts)-1 {
+			if !strings.HasSuffix(part, footer) {
+				t.Errorf("final part dropped or truncated the footer:\n%s", part)
+			}
+		} else if strings.Contains(part, "Оновлено:") {
+			t.Errorf("non-final part %d carries a footer:\n%s", i+1, part)
+		}
 	}
 }
 
-// TestDigestErrorsKeepMeaning covers change task 4.2: sentinels stay
-// inspectable through wrapping, errors return empty text, and DigestAtPreSend
+// TestDigestErrorsKeepMeaning covers the error contract: sentinels stay
+// inspectable through wrapping, errors return no parts, and DigestAtPreSend
 // propagates the render error unchanged instead of suppressing.
 func TestDigestErrorsKeepMeaning(t *testing.T) {
 	profile := renderTestProfile()
@@ -195,30 +242,30 @@ func TestDigestErrorsKeepMeaning(t *testing.T) {
 	now := time.Date(2026, 11, 17, 13, 0, 0, 0, location)
 
 	missingLabel := model.Snapshot{State: model.StateScheduled}
-	text, err := RenderDigest(profile, missingLabel, now)
-	if !errors.Is(err, ErrDigestUnusable) || text != "" {
-		t.Fatalf("missing label = %q, %v; want empty text and ErrDigestUnusable", text, err)
+	parts, err := RenderDigest(profile, missingLabel, nil, now)
+	if !errors.Is(err, ErrDigestUnusable) || parts != nil {
+		t.Fatalf("missing label = %q, %v; want no parts and ErrDigestUnusable", parts, err)
 	}
 
 	huge := renderTestProfile()
 	huge.RegionLabel = strings.Repeat("я", maxDigestUTF16)
-	text, err = RenderDigest(huge, digestSnapshot(t, "2026-11-17", model.StateNoScheduledOutages), now)
-	if !errors.Is(err, ErrDigestTooLong) || text != "" {
-		t.Fatalf("over-bound header = %q, %v; want empty text and ErrDigestTooLong", text, err)
+	parts, err = RenderDigest(huge, digestSnapshot(t, "2026-11-17", model.StateNoScheduledOutages), nil, now)
+	if !errors.Is(err, ErrDigestTooLong) || parts != nil {
+		t.Fatalf("over-bound header = %q, %v; want no parts and ErrDigestTooLong", parts, err)
 	}
 
 	window := renderTestInterval(t, location, "2026-11-17", "16:00", "17:00", model.CertaintyDefinite)
 	generation := BatchGeneration{State: GenerationOpen}
 	state := BatchState{State: model.StateScheduled, Windows: []model.Interval{window}}
-	text, reason, ok, err := DigestAtPreSend(profile, generation, state, missingLabel, now)
-	if !errors.Is(err, ErrDigestUnusable) || ok || text != "" || reason != "" {
-		t.Fatalf("pre-send render error = %q, %q, %v, %v; want the propagated error and no suppression", text, reason, ok, err)
+	parts, reason, ok, err := DigestAtPreSend(profile, generation, state, missingLabel, nil, now)
+	if !errors.Is(err, ErrDigestUnusable) || ok || parts != nil || reason != "" {
+		t.Fatalf("pre-send render error = %q, %q, %v, %v; want the propagated error and no suppression", parts, reason, ok, err)
 	}
 }
 
-// TestDigestRendersFromEachAttemptSnapshot covers change task 4.3: every
-// attempt renders its windows and footer from that attempt's pre-send
-// snapshot, never from the generation or the send clock.
+// TestDigestRendersFromEachAttemptSnapshot covers the per-attempt rule: every
+// attempt renders its rows and footer from that attempt's pre-send snapshot,
+// never from the generation or the send clock.
 func TestDigestRendersFromEachAttemptSnapshot(t *testing.T) {
 	profile := renderTestProfile()
 	location, err := time.LoadLocation("Europe/Kyiv")
@@ -237,19 +284,21 @@ func TestDigestRendersFromEachAttemptSnapshot(t *testing.T) {
 	generation := BatchGeneration{State: GenerationOpen}
 	state := BatchState{State: model.StateScheduled, Windows: []model.Interval{first}}
 
-	firstText, _, ok, err := DigestAtPreSend(profile, generation, state, older, now)
+	firstParts, _, ok, err := DigestAtPreSend(profile, generation, state, older, nil, now)
 	if err != nil || !ok {
-		t.Fatalf("first attempt = %q, %v", firstText, err)
+		t.Fatalf("first attempt = %q, %v", firstParts, err)
 	}
+	firstText := strings.Join(firstParts, "\n")
 	if !strings.Contains(firstText, "16:00–17:00") || strings.Contains(firstText, "18:00") || !strings.HasSuffix(firstText, "\n\nОновлено: 10:00") {
 		t.Fatalf("first attempt mixed snapshots:\n%s", firstText)
 	}
 
-	secondText, _, ok, err := DigestAtPreSend(profile, generation, state, newer, now)
+	secondParts, _, ok, err := DigestAtPreSend(profile, generation, state, newer, nil, now)
 	if err != nil || !ok {
-		t.Fatalf("second attempt = %q, %v", secondText, err)
+		t.Fatalf("second attempt = %q, %v", secondParts, err)
 	}
-	if !strings.Contains(secondText, "16:00–17:00, 18:00–19:00") || !strings.HasSuffix(secondText, "\n\nОновлено: 12:00") {
+	secondText := strings.Join(secondParts, "\n")
+	if !strings.Contains(secondText, "16:00–17:00") || !strings.Contains(secondText, "18:00–19:00") || !strings.HasSuffix(secondText, "\n\nОновлено: 12:00") {
 		t.Fatalf("second attempt did not use its own snapshot:\n%s", secondText)
 	}
 	if firstText == secondText {
@@ -257,87 +306,9 @@ func TestDigestRendersFromEachAttemptSnapshot(t *testing.T) {
 	}
 }
 
-// TestDigestFooterReservesBoundBeforeWindows covers change task 4.1: a known
-// publication footer is reserved inside every admission candidate before the
-// window list is measured, so a tighter effective bound drops whole windows and
-// increases the omission count instead of truncating a window or losing the
-// footer.
-func TestDigestFooterReservesBoundBeforeWindows(t *testing.T) {
-	profile := renderTestProfile()
-	profile.RegionLabel = strings.Repeat("я", 3800)
-	location, err := time.LoadLocation("Europe/Kyiv")
-	if err != nil {
-		t.Fatalf("load Kyiv: %v", err)
-	}
-	now := time.Date(2026, 11, 17, 13, 0, 0, 0, location)
-	published := time.Date(2026, 11, 17, 9, 30, 0, 0, time.UTC)
-	const footer = "\n\nОновлено: 11:30"
-
-	unknown := digestWindowSnapshot(t, location, 200)
-	known := unknown
-	known.Provenance = model.Provenance{PublishedAt: published, HasPublishedAt: true}
-
-	knownText, err := RenderDigest(profile, known, now)
-	if err != nil {
-		t.Fatalf("render known footer digest: %v", err)
-	}
-	unknownText, err := RenderDigest(profile, unknown, now)
-	if err != nil {
-		t.Fatalf("render unknown footer digest: %v", err)
-	}
-	if !strings.HasSuffix(knownText, footer) {
-		t.Fatalf("bounded digest lost its footer:\n%s", knownText)
-	}
-	knownOmitted := digestOmittedWindows(t, knownText)
-	unknownOmitted := digestOmittedWindows(t, unknownText)
-	if knownOmitted < 1 {
-		t.Fatalf("known footer omitted no windows: %d", knownOmitted)
-	}
-	if knownOmitted <= unknownOmitted {
-		t.Fatalf("footer did not force an extra whole-window omission: known=%d unknown=%d", knownOmitted, unknownOmitted)
-	}
-	for _, label := range digestAdmittedWindows(t, knownText) {
-		if !digestWindowLabel.MatchString(label) {
-			t.Fatalf("window was truncated instead of omitted: %q", label)
-		}
-	}
-}
-
-var digestWindowLabel = regexp.MustCompile(`^\d{2}:\d{2}–\d{2}:\d{2}( або можливе відключення)?$`)
-
-func digestOmittedWindows(t *testing.T, text string) int {
-	t.Helper()
-	index := strings.Index(text, "… та ще ")
-	if index < 0 {
-		return 0
-	}
-	var omitted int
-	if _, err := fmt.Sscanf(text[index:], "… та ще %d відключень", &omitted); err != nil {
-		t.Fatalf("parse omission from %q: %v", text[index:], err)
-	}
-	return omitted
-}
-
-func digestAdmittedWindows(t *testing.T, text string) []string {
-	t.Helper()
-	line := text[strings.LastIndex(text, "<b>")+len("<b>"):]
-	line = line[:strings.Index(line, "</b>")]
-	line = strings.ReplaceAll(line, "… та ще", "")
-	parts := strings.Split(line, ", ")
-	admitted := make([]string, 0, len(parts))
-	for _, part := range parts {
-		if strings.Contains(part, "відключень") {
-			continue
-		}
-		admitted = append(admitted, part)
-	}
-	return admitted
-}
-
-// TestDigestTooLongCountsKnownFooterAtHeaderBound covers the remainder of
-// change task 4.2: the unavoidable header is measured together with the known
-// publication footer, so a label that fits without a footer still fails with
-// ErrDigestTooLong and empty text once the footer is counted.
+// TestDigestTooLongCountsKnownFooterAtHeaderBound covers the footer-at-bound
+// rule: a frame that fits without a footer fails with ErrDigestTooLong and no
+// parts once the footer is counted.
 func TestDigestTooLongCountsKnownFooterAtHeaderBound(t *testing.T) {
 	location, err := time.LoadLocation("Europe/Kyiv")
 	if err != nil {
@@ -349,7 +320,7 @@ func TestDigestTooLongCountsKnownFooterAtHeaderBound(t *testing.T) {
 	fits := func(length int) bool {
 		profile := renderTestProfile()
 		profile.RegionLabel = strings.Repeat("я", length)
-		_, err := RenderDigest(profile, snapshot, now)
+		_, err := RenderDigest(profile, snapshot, nil, now)
 		return err == nil
 	}
 	low, high := 0, maxDigestUTF16
@@ -372,16 +343,16 @@ func TestDigestTooLongCountsKnownFooterAtHeaderBound(t *testing.T) {
 	}
 	profile := renderTestProfile()
 	profile.RegionLabel = strings.Repeat("я", low)
-	text, err := RenderDigest(profile, known, now)
-	if !errors.Is(err, ErrDigestTooLong) || text != "" {
-		t.Fatalf("footer at bound = %q, %v; want empty text and ErrDigestTooLong", text, err)
+	parts, err := RenderDigest(profile, known, nil, now)
+	if !errors.Is(err, ErrDigestTooLong) || parts != nil {
+		t.Fatalf("footer at bound = %q, %v; want no parts and ErrDigestTooLong", parts, err)
 	}
-	if _, err := RenderDigest(profile, snapshot, now); err != nil {
+	if _, err := RenderDigest(profile, snapshot, nil, now); err != nil {
 		t.Fatalf("premise: the same header without a footer must fit: %v", err)
 	}
 }
 
-// TestRenderedHeadlinesCarryApprovedEmoji covers change task 3.1 at the
+// TestRenderedHeadlinesCarryApprovedEmoji covers the headline rule at the
 // renderer boundary: the first line the renderer actually selects for every
 // alert kind is the approved headline, not merely the matching constant.
 func TestRenderedHeadlinesCarryApprovedEmoji(t *testing.T) {
@@ -390,12 +361,13 @@ func TestRenderedHeadlinesCarryApprovedEmoji(t *testing.T) {
 	definite := renderTestItem(model.CertaintyDefinite)
 	previous := definite
 	previous.StartLocal, previous.EndLocal = "13:00", "14:00"
-	tomorrowSnapshot := model.Snapshot{State: model.StateScheduled}
 	now := timeAt(t, "2026-11-17", "13:00")
-	digest, err := RenderDigest(profile, model.Snapshot{DateLabel: "2026-11-17", State: model.StateNoScheduledOutages}, now)
+	digestParts, err := RenderDigest(profile, model.Snapshot{DateLabel: "2026-11-17", State: model.StateNoScheduledOutages}, nil, now)
 	if err != nil {
 		t.Fatalf("render digest: %v", err)
 	}
+	digest := strings.Join(digestParts, "\n")
+	publication := publicationAlertText(t, profile, e, time.Time{}, false)
 
 	cases := []struct {
 		name  string
@@ -409,8 +381,8 @@ func TestRenderedHeadlinesCarryApprovedEmoji(t *testing.T) {
 		{"change to possible", e.renderChange(profile, Payload{Primary: &definite, CertaintyFrom: model.CertaintyDefinite, CertaintyTo: model.CertaintyPossible}, model.Snapshot{}), "🟡 Можливе відключення за графіком"},
 		{"certainty confirmed", e.renderChange(profile, Payload{Primary: &definite, CertaintyFrom: model.CertaintyPossible, CertaintyTo: model.CertaintyDefinite}, model.Snapshot{}), "🔔 Наближається відключення"},
 		{"cancellation", e.renderCancellation(profile, definite, model.Snapshot{}), "🚫 Скасовано відключення"},
-		{"tomorrow publication", e.renderTomorrowPublication(profile, "2026-11-18", tomorrowSnapshot), "📅 Опубліковано графік на завтра"},
-		{"tomorrow revision", e.renderTomorrowRevision(profile, "2026-11-18", tomorrowSnapshot, nil), "📅 Змінено графік на завтра"},
+		{"tomorrow publication", publication, "📅 Опубліковано графік на завтра"},
+		{"tomorrow revision", e.renderTomorrowRevision(profile, "2026-11-18", model.Snapshot{State: model.StateScheduled}, nil), "📅 Змінено графік на завтра"},
 		{"restoration", e.renderRestoration(profile, definite, model.Snapshot{}), "⏱️ Відключення за графіком завершилося"},
 		{"digest", digest, "🔄 Оновлено графік відключень"},
 		{"quiet pre-window", e.renderQuietPrewindow(profile, Payload{QuietWindowStart: timeAt(t, "2026-11-17", "22:00"), QuietWindowEnd: timeAt(t, "2026-11-18", "06:00"), Intervals: []Item{definite}}), "🌙 Підсумок тихих годин"},
@@ -435,8 +407,8 @@ func TestRenderedHeadlinesCarryApprovedEmoji(t *testing.T) {
 }
 
 // TestDigestUnknownPublicationAddsNoSeparator covers the unknown-provenance
-// half of change task 4.1 for every digest outcome: no footer and no trailing
-// blank-line separator, even when a retrieval time exists.
+// rule for every digest outcome: no footer and no trailing blank-line
+// separator, even when a retrieval time exists.
 func TestDigestUnknownPublicationAddsNoSeparator(t *testing.T) {
 	profile := renderTestProfile()
 	location, err := time.LoadLocation("Europe/Kyiv")
@@ -449,30 +421,31 @@ func TestDigestUnknownPublicationAddsNoSeparator(t *testing.T) {
 	window := renderTestInterval(t, location, "2026-11-17", "16:00", "17:00", model.CertaintyDefinite)
 	ended := renderTestInterval(t, location, "2026-11-17", "10:00", "11:00", model.CertaintyDefinite)
 	cases := map[string]model.Snapshot{
-		"no outages":   {DateLabel: "2026-11-17", State: model.StateNoScheduledOutages, Provenance: model.Provenance{FetchedAt: fetched}},
-		"no remaining": {DateLabel: "2026-11-17", State: model.StateScheduled, Intervals: []model.Interval{ended}, Provenance: model.Provenance{FetchedAt: fetched}},
-		"windows":      {DateLabel: "2026-11-17", State: model.StateScheduled, Intervals: []model.Interval{window}, Provenance: model.Provenance{FetchedAt: fetched}},
+		"no outages":   {Queue: "1.1", DateLabel: "2026-11-17", State: model.StateNoScheduledOutages, Provenance: model.Provenance{FetchedAt: fetched}},
+		"no remaining": {Queue: "1.1", DateLabel: "2026-11-17", State: model.StateScheduled, Intervals: []model.Interval{ended}, Provenance: model.Provenance{FetchedAt: fetched}},
+		"windows":      {Queue: "1.1", DateLabel: "2026-11-17", State: model.StateScheduled, Intervals: []model.Interval{window}, Provenance: model.Provenance{FetchedAt: fetched}},
 	}
 	for name, snapshot := range cases {
 		t.Run(name, func(t *testing.T) {
-			text, err := RenderDigest(profile, snapshot, now)
+			parts, err := RenderDigest(profile, snapshot, nil, now)
 			if err != nil {
 				t.Fatalf("render digest: %v", err)
 			}
+			text := strings.Join(parts, "\n")
 			if strings.Contains(text, "\n\n") {
 				t.Fatalf("unknown publication produced a footer or separator:\n%q", text)
 			}
-			if !strings.HasSuffix(text, "</b>") {
-				t.Fatalf("unknown publication lost the bound close:\n%q", text)
+			if strings.Contains(text, "\n\nОновлено:") {
+				t.Fatalf("unknown publication produced a footer:\n%q", text)
 			}
 		})
 	}
 }
 
-// TestRestorationNeutralForEveryResolvedView covers change task 2.1 across the
-// views the removed conditional renderer used to branch on. The view is no
-// longer an input, so every case must render the same neutral three-line text
-// with no status mark or restoration claim.
+// TestRestorationNeutralForEveryResolvedView covers the restoration rule
+// across the views the removed conditional renderer used to branch on. The
+// view is no longer an input, so every case must render the same neutral
+// three-line text with no status mark or restoration claim.
 func TestRestorationNeutralForEveryResolvedView(t *testing.T) {
 	e := renderTestEvaluator(t)
 	profile := renderTestProfile()

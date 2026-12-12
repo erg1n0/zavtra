@@ -259,6 +259,88 @@ func TestRetentionPurgeRespectsBoundary(t *testing.T) {
 	}
 }
 
+func TestRetentionPurgeSharesBudgetWithAuxiliaryRecords(t *testing.T) {
+	f := newJobsFixture(t, config.Config{})
+	f.seedReferenceData(t)
+	f.addUser(t, 1)
+	f.addDelivery(t, 1, "sent", 181*24*time.Hour)
+	expired := formatTime(f.clock.Now().Add(-time.Hour))
+	for i := range 255 {
+		if _, err := f.db.Exec(`INSERT INTO transient_confirmations(chat_id,user_id,expires_at) VALUES (?,1,?)`, i+1, expired); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.pipeline.purgeRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM deliveries`); got != 0 {
+		t.Fatalf("expired deliveries remaining = %d", got)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM intents`); got != 0 {
+		t.Fatalf("expired intents remaining = %d", got)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM transient_confirmations`); got != 1 {
+		t.Fatalf("confirmations remaining after shared budget = %d, want 1", got)
+	}
+	if err := f.pipeline.purgeRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM transient_confirmations`); got != 0 {
+		t.Fatalf("expired confirmations after second pass = %d", got)
+	}
+}
+
+func TestRetentionPurgeExpiresLegacyAggregates(t *testing.T) {
+	f := newJobsFixture(t, config.Config{})
+	expired := formatTime(f.clock.Now().Add(-time.Hour))
+	future := formatTime(f.clock.Now().Add(time.Hour))
+	for _, row := range []struct{ metric, expiry string }{{"expired", expired}, {"fresh", future}} {
+		if _, err := f.db.Exec(`INSERT INTO aggregates(period,metric,region_id,operator_id,queue_key,count,expires_at) VALUES ('2020-01',?,'','','',5,?)`, row.metric, row.expiry); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.pipeline.purgeRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM aggregates WHERE metric='expired'`); got != 0 {
+		t.Fatalf("expired legacy aggregates = %d", got)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM aggregates WHERE metric='fresh'`); got != 1 {
+		t.Fatalf("fresh legacy aggregates = %d", got)
+	}
+}
+
+func TestRetentionPurgeBoundsExpiredMenuFanout(t *testing.T) {
+	f := newJobsFixture(t, config.Config{})
+	f.seedReferenceData(t)
+	f.addUser(t, 1)
+	token := "abcdefghijklmnopqrstuv"
+	expired := store.TelegramMenuTime(f.clock.Now().Add(-time.Hour))
+	if _, err := f.db.Exec(`INSERT INTO telegram_menus(token,user_id,chat_id,screen,stack,draft,revision,expires_at,created_at,updated_at) VALUES (?,1,100,'home','[]','{}',1,?,?,?)`, token, expired, expired, expired); err != nil {
+		t.Fatal(err)
+	}
+	for i := range 300 {
+		if _, err := f.db.Exec(`INSERT INTO telegram_menu_buttons(handle,menu_token,action,target,issued_revision,created_at) VALUES (?,?,'navigate','home',1,?)`, fmt.Sprintf("%016d", i), token, expired); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := f.pipeline.purgeRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM telegram_menu_buttons`); got != 44 {
+		t.Fatalf("remaining menu buttons after one pass = %d, want 44", got)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM telegram_menus`); got != 1 {
+		t.Fatalf("menu removed before its buttons: %d", got)
+	}
+	if err := f.pipeline.purgeRetention(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(t, `SELECT COUNT(*) FROM telegram_menus`); got != 0 {
+		t.Fatalf("expired menus after second pass = %d", got)
+	}
+}
+
 func TestRunScheduledJobsStopsCleanlyOnCancellation(t *testing.T) {
 	f := newJobsFixture(t, config.Config{})
 	f.seedReferenceData(t)
@@ -281,6 +363,45 @@ func TestRunScheduledJobsStopsCleanlyOnCancellation(t *testing.T) {
 		}
 	case <-time.After(5 * time.Second):
 		t.Fatal("run scheduled jobs did not stop after cancellation")
+	}
+}
+
+func TestScheduledJobsIdleCleanupProgressesEveryMinute(t *testing.T) {
+	f := newJobsFixture(t, config.Config{})
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(cancel)
+	for i := range 3 {
+		id := fmt.Sprintf("expired-%d", i)
+		if err := store.ReserveSourceHistoryAttempt(ctx, f.db, store.SourceHistoryAttempt{
+			ID: id, GroupID: id, Source: "official", Region: "mykolaiv",
+			Endpoint: "gpv", Ordinal: 1, StartedAt: f.clock.Now().Add(-31 * 24 * time.Hour), Coordinator: true,
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	ticks := make(chan time.Time)
+	interval := make(chan time.Duration, 1)
+	f.pipeline.scheduledTicks = func(d time.Duration) (<-chan time.Time, func()) {
+		interval <- d
+		return ticks, func() {}
+	}
+	done := make(chan error, 1)
+	go func() { done <- f.pipeline.RunScheduledJobs(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Errorf("scheduled jobs: %v", err)
+		}
+	}()
+	if d := <-interval; d > time.Minute || d <= 0 {
+		t.Fatalf("cleanup cadence = %v, want at most one minute", d)
+	}
+	remaining := func() int { return f.count(t, `SELECT count(*) FROM source_attempts`) }
+	jobsWaitFor(t, func() bool { return remaining() == 2 })
+	for want := 1; want >= 0; want-- {
+		f.clock.Advance(time.Minute)
+		ticks <- f.clock.Now()
+		jobsWaitFor(t, func() bool { return remaining() == want })
 	}
 }
 

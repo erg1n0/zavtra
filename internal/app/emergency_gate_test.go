@@ -16,7 +16,7 @@ func TestEmergencyEvidenceSourceFailsClosed(t *testing.T) {
 	db := openTestDB(t, cfg)
 	ctx := context.Background()
 	now := clock.NewFakeClock(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC))
-	source := newEmergencyEvidenceSource(db, now, 15*time.Minute, 24*time.Hour)
+	source := newEmergencyEvidenceSource(db, now, 15*time.Minute)
 
 	expect := func(state alert.EmergencyState, episode string) {
 		t.Helper()
@@ -50,6 +50,15 @@ ON CONFLICT(source_id,region_id,operator_id) DO UPDATE SET
 			updated); err != nil {
 			t.Fatalf("write episode: %v", err)
 		}
+		if _, err := db.ExecContext(ctx, `
+INSERT INTO snapshot_observations(source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at,last_observed_at)
+VALUES (?,?,?,?,?,?,?,?), (?,?,?,?,?,?,?,?)
+ON CONFLICT(source_id,region_id,operator_id,queue_key,date_label,digest) DO UPDATE SET
+ last_observed_at=excluded.last_observed_at`,
+			string(offenergy.SourceID), "mykolaiv", string(offenergy.Operator), "gav", "primary", "gav", updated, updated,
+			string(offenergy.SourceID), "mykolaiv", string(offenergy.Operator), "sgav", "primary", "sgav", updated, updated); err != nil {
+			t.Fatalf("write catalogue observations: %v", err)
+		}
 	}
 
 	expect(alert.EmergencyUnknown, "")
@@ -81,6 +90,36 @@ ON CONFLICT(source_id,region_id,operator_id) DO UPDATE SET
 	}
 	if evidence.State != alert.EmergencyUnknown {
 		t.Fatalf("dnipro evidence = %+v, want unknown", evidence)
+	}
+}
+
+// TestEmergencyEvidenceSourceDBErrorFailsClosed proves a read failure can never
+// be reported as a verified clear, even when a fresh clear episode is durable.
+func TestEmergencyEvidenceSourceDBErrorFailsClosed(t *testing.T) {
+	cfg := pipelineConfig(t)
+	db := openTestDB(t, cfg)
+	ctx := context.Background()
+	now := clock.NewFakeClock(time.Date(2026, 12, 3, 9, 0, 0, 0, time.UTC))
+	seedDayBoundaryClearEmergency(t, db, now.Now())
+	source := newEmergencyEvidenceSource(db, now, 15*time.Minute)
+
+	evidence, err := source.forScope(ctx, alert.MykolaivRegion)
+	if err != nil {
+		t.Fatalf("seeded clear precondition: %v", err)
+	}
+	if evidence.State != alert.EmergencyClear {
+		t.Fatalf("seeded evidence state = %q, want clear", evidence.State)
+	}
+
+	if err := db.Close(); err != nil {
+		t.Fatalf("close database: %v", err)
+	}
+	evidence, err = source.forScope(ctx, alert.MykolaivRegion)
+	if err == nil {
+		t.Fatal("forScope on a closed database returned no error")
+	}
+	if evidence.State == alert.EmergencyClear {
+		t.Fatalf("failed read returned clear evidence: %+v", evidence)
 	}
 }
 
@@ -148,69 +187,78 @@ ON CONFLICT(source_id,region_id,operator_id) DO UPDATE SET
 	}
 }
 
-func TestEmergencyClearExpiresByCatalogueObservationAge(t *testing.T) {
+func TestEmergencyClearExpiresByCatalogueLastObservation(t *testing.T) {
 	cfg := pipelineConfig(t)
 	db := openTestDB(t, cfg)
 	ctx := context.Background()
 	now := clock.NewFakeClock(time.Date(2026, 11, 30, 9, 0, 0, 0, time.UTC))
-	source := newEmergencyEvidenceSource(db, now, 15*time.Minute, 24*time.Hour)
+	source := newEmergencyEvidenceSource(db, now, 15*time.Minute)
 
-	write := func(firstObserved time.Time) {
+	writeEpisode := func(updated time.Time) {
 		t.Helper()
 		if _, err := db.ExecContext(ctx, `
 INSERT OR REPLACE INTO emergency_episodes(source_id,region_id,operator_id,state,episode_id,evidence_digest,version,updated_at)
-VALUES ('official','mykolaiv','mykolaivoblenergo','clear','','clear',1,?)`, formatTime(now.Now())); err != nil {
+VALUES ('official','mykolaiv','mykolaivoblenergo','clear','','clear',1,?)`, formatTime(updated)); err != nil {
 			t.Fatalf("write episode: %v", err)
 		}
-		if _, err := db.ExecContext(ctx, `
+	}
+	if _, err := db.ExecContext(ctx, `
 INSERT OR REPLACE INTO emergency_evidence(source_id,region_id,operator_id,state,gav_state,sgav_state,gav_digest,sgav_digest,evidence_digest,observed_at,first_observed_at,recorded_at)
-VALUES ('official','mykolaiv','mykolaivoblenergo','clear','clear','clear','clear','clear','clear',?,?,?)`,
-			formatTime(firstObserved), formatTime(firstObserved), formatTime(now.Now())); err != nil {
-			t.Fatalf("write evidence: %v", err)
+VALUES ('official','mykolaiv','mykolaivoblenergo','clear','clear','clear','gav','sgav','clear',?,?,?)`,
+		formatTime(now.Now()), formatTime(now.Now().Add(-25*time.Hour)), formatTime(now.Now())); err != nil {
+		t.Fatalf("write evidence: %v", err)
+	}
+	observe := func(gav, sgav time.Time) {
+		t.Helper()
+		if _, err := db.ExecContext(ctx, `
+INSERT OR REPLACE INTO snapshot_observations(source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at,last_observed_at)
+VALUES ('official','mykolaiv','mykolaivoblenergo','gav','primary','gav',?,?),
+       ('official','mykolaiv','mykolaivoblenergo','sgav','primary','sgav',?,?)`,
+			formatTime(gav.Add(-24*time.Hour)), formatTime(gav),
+			formatTime(sgav.Add(-24*time.Hour)), formatTime(sgav)); err != nil {
+			t.Fatalf("write catalogue observations: %v", err)
+		}
+	}
+	expect := func(want alert.EmergencyState, label string) {
+		t.Helper()
+		evidence, err := source.forScope(ctx, alert.MykolaivRegion)
+		if err != nil {
+			t.Fatalf("%s: %v", label, err)
+		}
+		if evidence.State != want {
+			t.Fatalf("%s state = %q, want %q", label, evidence.State, want)
 		}
 	}
 
-	write(now.Now().Add(-25 * time.Hour))
-	evidence, err := source.forScope(ctx, alert.MykolaivRegion)
-	if err != nil {
-		t.Fatalf("expired clear: %v", err)
-	}
-	if evidence.State != alert.EmergencyUnknown {
-		t.Fatalf("expired clear state = %q, want unknown", evidence.State)
-	}
+	// An old first observation does not matter when the last successful fetch
+	// of each unchanged digest is recent; the episode's own UpdatedAt age no
+	// longer expires a verified clear.
+	writeEpisode(now.Now().Add(-25 * time.Hour))
+	observe(now.Now().Add(-time.Minute), now.Now().Add(-time.Minute))
+	expect(alert.EmergencyClear, "old first observation with recent last")
 
-	write(now.Now())
-	evidence, err = source.forScope(ctx, alert.MykolaivRegion)
-	if err != nil {
-		t.Fatalf("fresh clear: %v", err)
-	}
-	if evidence.State != alert.EmergencyClear {
-		t.Fatalf("fresh clear state = %q, want clear", evidence.State)
-	}
+	observe(now.Now().Add(-16*time.Minute), now.Now())
+	expect(alert.EmergencyUnknown, "stale gav")
 
-	if _, err := db.ExecContext(ctx, `
-INSERT OR REPLACE INTO snapshot_observations(source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at)
-VALUES ('official','mykolaiv','mykolaivoblenergo','gav','primary','clear',?),
-       ('official','mykolaiv','mykolaivoblenergo','sgav','primary','clear',?)`,
-		formatTime(now.Now().Add(-25*time.Hour)), formatTime(now.Now())); err != nil {
-		t.Fatalf("write catalogue observations: %v", err)
-	}
-	evidence, err = source.forScope(ctx, alert.MykolaivRegion)
-	if err != nil {
-		t.Fatalf("expired catalogue: %v", err)
-	}
-	if evidence.State != alert.EmergencyUnknown {
-		t.Fatalf("expired catalogue state = %q, want unknown", evidence.State)
-	}
+	observe(now.Now(), now.Now().Add(-16*time.Minute))
+	expect(alert.EmergencyUnknown, "stale sgav")
 
-	if _, err := db.ExecContext(ctx, `UPDATE snapshot_observations SET first_observed_at=? WHERE queue_key='gav'`, formatTime(now.Now())); err != nil {
-		t.Fatalf("refresh catalogue observation: %v", err)
+	observe(now.Now(), now.Now())
+	expect(alert.EmergencyClear, "both current")
+
+	if _, err := db.ExecContext(ctx, `DELETE FROM snapshot_observations WHERE queue_key='sgav'`); err != nil {
+		t.Fatalf("delete sgav observation: %v", err)
 	}
-	evidence, err = source.forScope(ctx, alert.MykolaivRegion)
-	if err != nil {
-		t.Fatalf("fresh catalogues: %v", err)
+	expect(alert.EmergencyUnknown, "missing sgav observation")
+
+	observe(now.Now(), now.Now())
+	if _, err := db.ExecContext(ctx, `UPDATE snapshot_observations SET last_observed_at=? WHERE queue_key='sgav'`, formatTime(now.Now().Add(time.Minute))); err != nil {
+		t.Fatalf("future sgav observation: %v", err)
 	}
-	if evidence.State != alert.EmergencyClear {
-		t.Fatalf("fresh catalogues state = %q, want clear", evidence.State)
+	expect(alert.EmergencyUnknown, "future sgav observation")
+
+	if _, err := db.ExecContext(ctx, `UPDATE snapshot_observations SET last_observed_at=NULL WHERE queue_key='sgav'`); err != nil {
+		t.Fatalf("null sgav observation: %v", err)
 	}
+	expect(alert.EmergencyUnknown, "null sgav observation")
 }

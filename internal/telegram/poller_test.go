@@ -106,10 +106,11 @@ func TestInboxMarkProcessedIsIdempotent(t *testing.T) {
 }
 
 type fakeUpdatesServer struct {
-	mu      sync.Mutex
-	updates []Update
-	offsets []int64
-	server  *httptest.Server
+	mu         sync.Mutex
+	updates    []Update
+	offsets    []int64
+	server     *httptest.Server
+	failStatus int
 }
 
 func newUpdatesServer(t *testing.T, updates ...Update) *fakeUpdatesServer {
@@ -120,6 +121,14 @@ func newUpdatesServer(t *testing.T, updates ...Update) *fakeUpdatesServer {
 			Offset int64 `json:"offset"`
 		}
 		_ = json.NewDecoder(r.Body).Decode(&body)
+		fake.mu.Lock()
+		status := fake.failStatus
+		fake.mu.Unlock()
+		if status != 0 {
+			w.WriteHeader(status)
+			_ = json.NewEncoder(w).Encode(map[string]any{"ok": false, "error_code": status, "description": "injected failure"})
+			return
+		}
 		fake.mu.Lock()
 		fake.offsets = append(fake.offsets, body.Offset)
 		result := []Update{}

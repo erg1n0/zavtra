@@ -231,20 +231,24 @@ BEGIN SELECT RAISE(ABORT, 'injected activation failure'); END`)
 
 	err := f.pipe.Deliver(context.Background())
 	if err == nil {
-		t.Fatal("deliver succeeded, want injected activation failure")
+		t.Fatal("deliver succeeded, want injected cleanup failure")
 	}
-	if !strings.Contains(err.Error(), "cancel previous-source intents") {
-		t.Fatalf("deliver error = %v, want activation-transaction failure", err)
+	if !strings.Contains(err.Error(), "cancel stale activation intent") {
+		t.Fatalf("deliver error = %v, want bounded activation cleanup failure", err)
 	}
 
-	f.wantSteps("recovery")
-	if got := countRows(t, f.db, `SELECT COUNT(*) FROM source_activation`); got != 0 {
-		t.Errorf("source activation rows = %d, want 0 after rollback", got)
+	// The switch and its startup step commit before the bounded cleanup, which
+	// is retried from the durable activation marker.
+	f.wantSteps("recovery,activation")
+	// The switch rows survive the failed chunk for that retry.
+	if got := countRows(t, f.db, `SELECT COUNT(*) FROM source_activation`); got == 0 {
+		t.Error("source activation rows = 0, want the committed switch retained for cleanup retry")
 	}
 
 	f.wantIntentState("legacy-inflight", "uncertain")
 	f.wantDeliveryState("delivery-legacy-inflight", "uncertain")
-	// The cancellation rolled back with the activation transaction.
+	// The failed cleanup chunk rolled back; its intents stay pending for the
+	// next reconciliation pass.
 	f.wantIntentState("legacy-due", "pending")
 	f.wantIntentState("fresh-due", "pending")
 	f.wantNoSends()

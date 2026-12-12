@@ -10,6 +10,7 @@ import (
 	"time"
 	_ "time/tzdata"
 
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 )
 
@@ -192,7 +193,8 @@ WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date
 	storedSeq := result.FromSeq
 	result.Gap = result.FromSeq > 0 && anchored == 0
 	if result.Gap && log != nil {
-		log.WarnContext(ctx, "batch journal history gap", "scope", scope.String())
+		logging.EmitContext(ctx, log, slog.LevelWarn, logging.MsgJournalHistoryGap,
+			logging.Component("storage"), logging.Stage("ledger"), logging.Reason("storage_fault"))
 	}
 
 	rows, err := tx.QueryContext(ctx, `
@@ -874,7 +876,6 @@ func nullJournalString(value string) any {
 type journalRowQuerier interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
-
 
 // LoadBatchGeneration reads one generation by id. It accepts the caller's
 // transaction so pre-send checks see the same snapshot as their writes.

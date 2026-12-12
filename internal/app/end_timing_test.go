@@ -19,6 +19,10 @@ func endTimingFixture(t *testing.T, before time.Time) *pipelineFixture {
 		t.Fatal(err)
 	}
 	f.now.Set(before)
+	refreshDayBoundaryClearEmergency(t, f.db, before)
+	// A trustworthy clear state, which restoration/prewarning circles require,
+	// needs the previous Kyiv day's published coverage.
+	seedDayBoundarySnapshot(t, f.db, "end-timing-prev-day", "2026-11-22", "no_scheduled_outages", before, nil)
 	for _, statement := range []string{
 		`UPDATE profiles SET alert_prewarning=0,alert_start=0,alert_change=0,alert_cancel=0,alert_tomorrow_publication=0,alert_tomorrow_revision=0,alert_restoration=1 WHERE id='profile-4242'`,
 		`UPDATE source_health SET last_success_at='2026-11-23T18:59:00Z',incompatible=0 WHERE source_id='miyinvertor' AND region_id='mykolaiv' AND operator_id='mykolaivoblenergo'`,

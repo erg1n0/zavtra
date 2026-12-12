@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"sync"
 	"time"
@@ -59,6 +60,7 @@ type Config struct {
 	Clock             clock.Clock
 	SessionKey        []byte
 	TOTPEncryptionKey []byte
+	Logger            *slog.Logger
 
 	Params            Params
 	Issuer            string
@@ -73,6 +75,7 @@ type Config struct {
 // Service owns administrator authentication.
 type Service struct {
 	db                *sql.DB
+	logger            *slog.Logger
 	clock             clock.Clock
 	params            Params
 	issuer            string
@@ -207,6 +210,7 @@ func New(cfg Config) (*Service, error) {
 		lockoutThreshold:  cfg.LockoutThreshold,
 		lockoutDuration:   cfg.LockoutDuration,
 		minPasswordLength: cfg.MinPasswordLength,
+		logger:            cfg.Logger,
 		dummyHash:         dummy,
 		unknown:           make(map[string]attemptState),
 	}, nil
@@ -522,7 +526,7 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (Session, e
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("load session: %w", translate(err))
+			return s.sessionFault(ctx, actionSessionValidate, "session", fmt.Errorf("load session: %w", translate(err)))
 		}
 		if record.Revoked {
 			authErr = ErrNoSession
@@ -530,26 +534,26 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (Session, e
 		}
 		if !now.Before(record.ExpiresAt) {
 			if err := revokeSession(ctx, tx, hash, now); err != nil {
-				return err
+				return s.sessionFault(ctx, actionSessionValidate, "session", err)
 			}
 			if err := store.Append(ctx, tx, record.AdminUserID, "auth.session_revoked", "absolute_expiry", ""); err != nil {
-				return err
+				return s.sessionFault(ctx, actionSessionValidate, "audit", err)
 			}
 			authErr = ErrSessionExpired
 			return nil
 		}
 		if now.Sub(record.LastSeenAt) > s.idleTimeout {
 			if err := revokeSession(ctx, tx, hash, now); err != nil {
-				return err
+				return s.sessionFault(ctx, actionSessionValidate, "session", err)
 			}
 			if err := store.Append(ctx, tx, record.AdminUserID, "auth.session_revoked", "idle_expiry", ""); err != nil {
-				return err
+				return s.sessionFault(ctx, actionSessionValidate, "audit", err)
 			}
 			authErr = ErrSessionExpired
 			return nil
 		}
 		if err := touchSession(ctx, tx, hash, now); err != nil {
-			return err
+			return s.sessionFault(ctx, actionSessionValidate, "session", err)
 		}
 		out = Session{
 			AdminUserID: record.AdminUserID,
@@ -562,7 +566,7 @@ func (s *Service) ValidateSession(ctx context.Context, token string) (Session, e
 		return nil
 	})
 	if txErr != nil {
-		return Session{}, txErr
+		return Session{}, s.sessionFault(ctx, actionSessionValidate, "transaction", txErr)
 	}
 	if authErr != nil {
 		return Session{}, authErr
@@ -591,22 +595,26 @@ func (s *Service) Logout(ctx context.Context, token string) error {
 	}
 	now := s.clock.Now().UTC()
 	hash := s.sessionTokenHash(token)
-	return store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+	txErr := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
 		record, err := getSession(ctx, tx, hash)
 		if errors.Is(err, sql.ErrNoRows) {
 			return nil
 		}
 		if err != nil {
-			return fmt.Errorf("load session: %w", translate(err))
+			return s.sessionFault(ctx, actionSessionLogout, "session", fmt.Errorf("load session: %w", translate(err)))
 		}
 		if record.Revoked {
 			return nil
 		}
 		if err := revokeSession(ctx, tx, hash, now); err != nil {
-			return err
+			return s.sessionFault(ctx, actionSessionLogout, "session", err)
 		}
-		return store.Append(ctx, tx, record.AdminUserID, "auth.logout", "success", "")
+		return s.sessionFault(ctx, actionSessionLogout, "audit", store.Append(ctx, tx, record.AdminUserID, "auth.logout", "success", ""))
 	})
+	if txErr != nil {
+		return s.sessionFault(ctx, actionSessionLogout, "transaction", txErr)
+	}
+	return nil
 }
 
 // ResetPassword is the offline credential reset used by adminctl password. It

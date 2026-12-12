@@ -3,10 +3,12 @@ package admin
 import (
 	"context"
 	"errors"
+	"log/slog"
 	"net/http"
 	"sort"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/logging"
 )
 
 // snapshotOrEmpty keeps announcement pages usable during a source outage: only
@@ -81,6 +83,8 @@ func (s *Server) announcementCreate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	logging.EmitContext(r.Context(), s.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+		logging.Component("admin"), logging.Action("announcement.create"))
 	http.Redirect(w, r, "/admin/announcements/"+created.ID, http.StatusSeeOther)
 }
 
@@ -214,9 +218,14 @@ func (s *Server) announcementSchedule(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, err := s.announcements.Schedule(r.Context(), id, *at); err != nil {
+	scheduled, err := s.announcements.Schedule(r.Context(), id, *at)
+	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	if scheduled.State == "scheduled" && (item.State != scheduled.State || item.ScheduledAt == nil || scheduled.ScheduledAt == nil || !item.ScheduledAt.Equal(*scheduled.ScheduledAt)) {
+		logging.EmitContext(r.Context(), s.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+			logging.Component("admin"), logging.Action("announcement.schedule"))
 	}
 	http.Redirect(w, r, "/admin/announcements/"+id, http.StatusSeeOther)
 }
@@ -238,9 +247,14 @@ func (s *Server) announcementCancel(w http.ResponseWriter, r *http.Request) {
 		s.render(w, "announcement_detail.html", http.StatusBadRequest, page)
 		return
 	}
-	if _, err := s.announcements.Cancel(r.Context(), id); err != nil {
+	cancelled, err := s.announcements.Cancel(r.Context(), id)
+	if err != nil {
 		s.fail(w, r, err)
 		return
+	}
+	if item.State != "cancelled" && cancelled.State == "cancelled" {
+		logging.EmitContext(r.Context(), s.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+			logging.Component("admin"), logging.Action("announcement.cancel"))
 	}
 	http.Redirect(w, r, "/admin/announcements/"+id, http.StatusSeeOther)
 }
@@ -270,6 +284,8 @@ func (s *Server) announcementDuplicate(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, r, err)
 		return
 	}
+	logging.EmitContext(r.Context(), s.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+		logging.Component("admin"), logging.Action("announcement.create"))
 	http.Redirect(w, r, "/admin/announcements/"+created.ID, http.StatusSeeOther)
 }
 

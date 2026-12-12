@@ -36,6 +36,11 @@ func (t *telegramProfiles) WithTx(tx *sql.Tx) telegram.MenuProfiles {
 	return &telegramProfiles{service: t.service.WithTx(tx), privacy: t.privacy.WithTx(tx), db: t.db, tx: tx}
 }
 
+// EmitCommitted reports delivery decisions after the menu transaction commits.
+func (t *telegramProfiles) EmitCommitted(ctx context.Context) {
+	t.service.EmitCommitted(ctx)
+}
+
 // ApplyInteractive applies one absolute interactive change in the current
 // transaction and returns the revalidated menu state.
 func (t *telegramProfiles) ApplyInteractive(ctx context.Context, userID identity.UserID, change telegram.MenuUpdate) (telegram.ProfileView, error) {

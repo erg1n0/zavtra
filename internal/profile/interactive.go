@@ -136,6 +136,10 @@ func (s *Service) menuSlots(ctx context.Context, profiles []Profile, regions []R
 				slot.QueueName = queue.Name
 			}
 		}
+		if memberProfile.Region == "dnipro" && memberProfile.Operator == "dnem" &&
+			(s.source == "miyinvertor" || s.source == "") && slot.QueueName == "" {
+			slot.QueueName = string(memberProfile.Queue) + " (недоступна)"
+		}
 		slots = append(slots, slot)
 	}
 	return slots, nil
@@ -175,12 +179,22 @@ func (s *Service) WithTx(tx *sql.Tx) *Service {
 	if s == nil || tx == nil {
 		return s
 	}
+	if current, ok := s.db.(txDB); ok && current.tx == tx {
+		return s
+	}
 	copy := *s
 	copy.db = txDB{tx: tx}
 	if binder, ok := s.intents.(TxIntentInvalidator); ok {
 		copy.intents = binder.WithTx(tx)
 	}
 	return &copy
+}
+
+// EmitCommitted reports transaction-bound invalidations after the owner commits.
+func (s *Service) EmitCommitted(ctx context.Context) {
+	if emitter, ok := s.intents.(interface{ EmitCommitted(context.Context) }); ok {
+		emitter.EmitCommitted(ctx)
+	}
 }
 
 // MenuView derives the visible menu state from the active profile and the

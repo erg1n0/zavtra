@@ -30,6 +30,7 @@ type typedWriteProfiles struct {
 	tx       *sql.Tx
 	view     ProfileView
 	writeErr error
+	commits  *int
 }
 
 func (p *typedWriteProfiles) record(ctx context.Context, kind string) (ProfileView, error) {
@@ -83,7 +84,6 @@ func (p *typedWriteProfiles) SetQuietHours(ctx context.Context, _ identity.UserI
 	return p.record(ctx, "quiet")
 }
 
-
 func (p *typedWriteProfiles) SetEmergencyBypass(ctx context.Context, _ identity.UserID, _ bool) (ProfileView, error) {
 	return p.record(ctx, "bypass")
 }
@@ -99,6 +99,12 @@ func (p *typedWriteProfiles) WithTx(tx *sql.Tx) MenuProfiles {
 	copy := *p
 	copy.tx = tx
 	return &copy
+}
+
+func (p *typedWriteProfiles) EmitCommitted(context.Context) {
+	if p.commits != nil {
+		*p.commits++
+	}
 }
 
 func (p *typedWriteProfiles) ApplyInteractive(context.Context, identity.UserID, MenuUpdate) (ProfileView, error) {
@@ -219,9 +225,10 @@ func TestTypedSettingsWriteInvalidatesMenusAtomically(t *testing.T) {
 			db := typedWriteDB(t)
 			repo := NewMenuRepository(db)
 			handle := seedTypedWriteMenu(t, repo)
+			commits := 0
 			router, err := NewRouter(RouterOptions{
 				Sender:   &fakeMenuTransport{},
-				Profiles: &typedWriteProfiles{db: db, view: flowView()},
+				Profiles: &typedWriteProfiles{db: db, view: flowView(), commits: &commits},
 				Status:   &fakeStatus{},
 				Menus:    repo,
 				Clock:    clock.NewFakeClock(typedWriteNow),
@@ -232,6 +239,9 @@ func TestTypedSettingsWriteInvalidatesMenusAtomically(t *testing.T) {
 			text, err := tc.run(router)
 			if err != nil {
 				t.Fatalf("command: %v", err)
+			}
+			if commits != 1 {
+				t.Fatalf("commit notifications = %d, want 1", commits)
 			}
 			if text == "" {
 				t.Fatal("command produced no reply")
@@ -259,9 +269,10 @@ func TestTypedSettingsWriteRollsBackWhenMenuExpiryFails(t *testing.T) {
 			db := typedWriteDB(t)
 			repo := NewMenuRepository(db)
 			handle := seedTypedWriteMenu(t, repo)
+			commits := 0
 			router, err := NewRouter(RouterOptions{
 				Sender:   &fakeMenuTransport{},
-				Profiles: &typedWriteProfiles{db: db, view: flowView()},
+				Profiles: &typedWriteProfiles{db: db, view: flowView(), commits: &commits},
 				Status:   &fakeStatus{},
 				Menus:    expireFailureStore{MenuStore: repo, err: failure},
 				Clock:    clock.NewFakeClock(typedWriteNow),
@@ -271,6 +282,9 @@ func TestTypedSettingsWriteRollsBackWhenMenuExpiryFails(t *testing.T) {
 			}
 			if _, err := tc.run(router); !errors.Is(err, failure) {
 				t.Fatalf("command error = %v, want %v", err, failure)
+			}
+			if commits != 0 {
+				t.Fatalf("rollback notifications = %d, want 0", commits)
 			}
 			var count int
 			if err := db.QueryRow(`SELECT COUNT(*) FROM typed_write_probe WHERE id=?`, typedWriteUserID).Scan(&count); err != nil {

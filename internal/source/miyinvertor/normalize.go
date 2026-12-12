@@ -132,8 +132,16 @@ func Normalize(raw source.RawPayload, registry *source.RegionRegistry) (Result, 
 	// Gaps are computed before structural checks. Structural completeness
 	// outranks a mapping gap, but the gap observed on the same page still has
 	// to reach failure health, so every rejection below carries it.
-	result.MappingGaps = registry.MappingGaps(raw.Region, result.Observed)
-	if !publication.Suspended {
+	dynamic := raw.Region == "dnipro" && scope.Operator == "dnem"
+	if dynamic {
+		operator.Queues = make([]source.Queue, 0, len(publication.Queues))
+		for _, queue := range publication.Queues {
+			operator.Queues = append(operator.Queues, source.Queue{External: queue.External, Key: model.QueueKey(queue.External)})
+		}
+	} else {
+		result.MappingGaps = registry.MappingGaps(raw.Region, result.Observed)
+	}
+	if !publication.Suspended && !dynamic {
 		for _, queue := range operator.Queues {
 			if _, present := published[queue.External]; !present {
 				return Result{}, rejected(incompatible("operator %s is missing required queue %s", scope.Operator, queue.External), result.MappingGaps)
@@ -163,6 +171,9 @@ func Normalize(raw source.RawPayload, registry *source.RegionRegistry) (Result, 
 			snapshot, err := buildSnapshot(raw, scope, queue.External, queue.Key, label, state, intervals)
 			if err != nil {
 				return Result{}, rejected(err, result.MappingGaps)
+			}
+			if publication.ApplicabilityUnknown {
+				snapshot.UnavailableReason = "schedule_may_not_apply"
 			}
 			result.Snapshots = append(result.Snapshots, snapshot)
 		}

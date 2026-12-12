@@ -9,6 +9,7 @@ import (
 
 	"energy-mk/internal/privacy"
 	"energy-mk/internal/schedule/model"
+	"energy-mk/internal/schedule/presentation"
 )
 
 // KyivZone is the calendar zone used for every user-visible timestamp.
@@ -137,16 +138,6 @@ func nowUntil(iv IntervalView) string {
 	return escape(intervalWindow(iv))
 }
 
-// nowNextText renders the one displayed later window. A definite next is
-// labelled plainly; a possible-only next keeps «можливе».
-func nowNextText(iv IntervalView, possible bool) string {
-	text := "наступне: " + allCurrentEmoji + " "
-	if possible {
-		text = "наступне: " + allPossibleEmoji + " можливе "
-	}
-	return text + escape(intervalWindow(iv))
-}
-
 // sharedSnapshotPublishedAt returns the publication instant of the one snapshot
 // identity shared by every displayed clause. Distinct snapshots, a zero
 // identity, or a missing publication time report false; publication-time
@@ -238,13 +229,6 @@ func historicalNow(view NowView) string {
 	if view.PossibleCurrent != nil {
 		windows = append(windows, intervalWindow(*view.PossibleCurrent)+" (можливе)")
 	}
-	if next, possible := earliestNext(view); next != nil {
-		clause := "наступне: " + intervalWindow(*next)
-		if possible {
-			clause += " (можливе)"
-		}
-		windows = append(windows, clause)
-	}
 	if len(windows) > 0 {
 		third := escape(regionDateLabel(view.Label))
 		if third != "" {
@@ -262,6 +246,12 @@ func historicalNow(view NowView) string {
 // provably identical snapshot. Untrustworthy states keep their exact safety
 // sentence and never present an all-clear.
 func renderNow(view NowView) string {
+	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
+		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
+		text := historicalNow(view)
+		text = strings.Replace(text, historicalLabel, unknownApplicabilityLabel, 1)
+		return text + "\n" + unknownApplicabilityNotice
+	}
 	switch view.Trust {
 	case TrustEmergency:
 		return emergencyNow(view)
@@ -309,16 +299,18 @@ func renderNow(view NowView) string {
 		detail = nowCurrentText("можливе відключення", *view.PossibleCurrent)
 		refs = append(refs, view.PossibleCurrent.Snapshot)
 	default:
-		if !view.PreviousDayCovered {
+		// The clear state is schedule coverage, never measured supply: a
+		// resolver-established current power gap, or an explicitly published
+		// empty day whose previous Kyiv day is trustworthy. An unmarked
+		// leading window stays unavailable and uncoloured.
+		if !view.ClearCovered && !(view.State == model.StateNoScheduledOutages && view.PreviousDayCovered) {
 			return nowUnavailable(view, "Немає даних")
 		}
 		headline = "Відключень не заплановано"
 		emoji = allClearEmoji
+		refs = append(refs, view.Snapshot)
 	}
-	if next, possible := earliestNext(view); next != nil {
-		clauses = append(clauses, nowNextText(*next, possible))
-		refs = append(refs, next.Snapshot)
-	}
+	// /now never displays a next or later interval; /all renders those markers.
 	if len(refs) == 0 {
 		refs = append(refs, view.Snapshot)
 	}
@@ -355,26 +347,23 @@ func renderNow(view NowView) string {
 // dayLegend is the day color key; green denotes a schedule gap, not measured supply.
 const dayLegend = "🔴 відключення · 🟡 можливе · 🟢 живлення"
 
-// dayBullet renders one day segment: circle, position marker, range. Outages
-// keep their certainty circle; a power gap is green and carries no certainty.
+// dayBullet renders one day segment through the shared day-timeline renderer:
+// circle, position marker, range. Outages keep their certainty circle; a power
+// gap is green and carries no certainty.
 func dayBullet(seg DaySegment) string {
-	circle := "🟢"
-	if seg.Kind == DaySegmentOutage {
-		circle = "🔴"
-		if seg.Certainty == model.CertaintyPossible {
-			circle = "🟡"
-		}
+	return presentation.Row(sharedSegment(seg))
+}
+
+// sharedSegment maps the command view's segment onto the shared renderer's
+// input; the two enums carry identical values.
+func sharedSegment(seg DaySegment) presentation.Segment {
+	return presentation.Segment{
+		Kind:       presentation.DaySegmentKind(seg.Kind),
+		StartLocal: seg.StartLocal,
+		EndLocal:   seg.EndLocal,
+		Certainty:  seg.Certainty,
+		Position:   presentation.Position(seg.Position),
 	}
-	marker := "<b>+</b>"
-	rangeText := escape(seg.StartLocal + "–" + seg.EndLocal)
-	switch seg.Position {
-	case PositionPast:
-		marker = "−"
-	case PositionCurrent:
-		marker = "•"
-		rangeText = "<b>" + rangeText + "</b>"
-	}
-	return "• " + circle + " " + marker + " " + rangeText
 }
 
 // messageUTF16Units counts the escaped HTML the way Telegram does.
@@ -404,6 +393,14 @@ type dayReply struct {
 // newDayReply renders the shared /day and /tomorrow content for one view.
 func newDayReply(view DayView, header string) dayReply {
 	suffix := updatedLine(view.FetchedAt)
+	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
+		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
+		lines := []string{unknownApplicabilityNotice, header + ":"}
+		for _, seg := range view.Segments {
+			lines = append(lines, dayBullet(seg))
+		}
+		return dayReply{header: "<b>" + unknownApplicabilityLabel + "</b>", lines: lines, suffix: suffix}
+	}
 	switch view.Trust {
 	case TrustEmergency:
 		return singleDayReply(header+": "+emergencyHeadline, suffix)
@@ -413,7 +410,7 @@ func newDayReply(view DayView, header string) dayReply {
 			if seg.Kind != DaySegmentOutage {
 				continue
 			}
-			bullets = append(bullets, "• "+seg.StartLocal+"–"+seg.EndLocal)
+			bullets = append(bullets, presentation.ListedRow(sharedSegment(seg), false))
 		}
 		lines := append([]string{header + ":"}, bullets...)
 		return dayReply{header: "<b>" + historicalLabel + "</b>", lines: lines, suffix: suffix}
@@ -432,9 +429,9 @@ func newDayReply(view DayView, header string) dayReply {
 		return singleDayReply(header+": стан невідомий, дані джерела застаріли.", suffix)
 	case view.State == model.StateUnpublished:
 		return singleDayReply(header+": ще не опубліковано.", suffix)
-	case view.State == model.StateNoScheduledOutages:
+	case view.State == model.StateNoScheduledOutages && len(view.Segments) == 0:
 		return singleDayReply(header+": відключень не заплановано.", suffix)
-	case view.State == model.StateScheduled:
+	case view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages:
 		if len(view.Segments) == 0 {
 			return singleDayReply(header+": відключень не заплановано.", suffix)
 		}
@@ -466,34 +463,71 @@ func dayMessages(view DayView, header string) []string {
 // whole bullet boundaries; every message repeats the dated header and only the
 // final message carries the freshness line.
 func splitDayReply(reply dayReply) []string {
+	parts, err := splitDayReplyLabelled(reply, "")
+	if err != nil {
+		return []string{messageTooLongFallback}
+	}
+	return parts
+}
+
+// splitDayReplyLabelled renders one day reply with the optional visible test
+// label reserved on every part before any boundary is chosen: the label's
+// UTF-16 units plus its separator are subtracted from every part's budget, so
+// adding the label can never push a production part over the bound and the
+// split re-forms only at whole-bullet boundaries with the same repeated dated
+// header and the final freshness line. Production callers pass no label and
+// keep the unlabelled safe fallback; a labelled sequence that cannot keep a
+// whole row within the bound fails closed with an error instead of truncating
+// or dropping a row.
+func splitDayReplyLabelled(reply dayReply, label string) ([]string, error) {
+	prefix := ""
+	reserve := 0
+	if label != "" {
+		prefix = label + "\n\n"
+		reserve = messageUTF16Units(prefix)
+	}
 	if reply.header == "" {
-		return []string{dayFit(reply.lines[0] + reply.suffix)}
+		text := dayFit(reply.lines[0] + reply.suffix)
+		if messageUTF16Units(prefix+text) > maxMessageUTF16Units {
+			return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: the state sentence cannot carry the label")
+		}
+		return []string{prefix + text}, nil
 	}
 	full := reply.header + "\n" + strings.Join(reply.lines, "\n") + reply.suffix
-	if messageUTF16Units(full) <= maxMessageUTF16Units {
-		return []string{full}
+	if messageUTF16Units(prefix+full) <= maxMessageUTF16Units {
+		return []string{prefix + full}, nil
 	}
 	if len(reply.lines) == 0 {
-		return []string{messageTooLongFallback}
+		return []string{prefix + messageTooLongFallback}, nil
 	}
 
-	// Reserve the dated header on every part and the freshness suffix on the
-	// final part before choosing boundaries.
-	perPart := maxMessageUTF16Units - messageUTF16Units(reply.header) - 1
+	// Reserve every repeated frame component, including the warning lines that
+	// precede the dated header, before choosing row boundaries.
+	perPart := maxMessageUTF16Units - reserve - messageUTF16Units(reply.header) - 1
+	if reply.header == "<b>"+unknownApplicabilityLabel+"</b>" {
+		perPart -= messageUTF16Units(unknownApplicabilityNotice) + 1
+		perPart -= messageUTF16Units(reply.lines[1]) + 1
+	}
 	finalCapacity := perPart - messageUTF16Units(reply.suffix)
 	if perPart <= 0 || finalCapacity < 0 {
-		return []string{messageTooLongFallback}
+		return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: the dated header cannot carry the label")
 	}
-	for _, line := range reply.lines {
+	lines := reply.lines
+	repeated := []string{reply.header}
+	if reply.header == "<b>"+unknownApplicabilityLabel+"</b>" {
+		repeated = append(repeated, unknownApplicabilityNotice, reply.lines[1])
+		lines = reply.lines[2:]
+	}
+	for _, line := range lines {
 		if messageUTF16Units(line) > perPart {
-			return []string{messageTooLongFallback}
+			return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: a whole bullet cannot carry the label")
 		}
 	}
 
-	parts := splitLineParts(reply.lines, perPart, finalCapacity)
+	parts := splitLineParts(lines, perPart, finalCapacity)
 	messages := make([]string, 0, len(parts))
 	for i, part := range parts {
-		text := reply.header
+		text := prefix + strings.Join(repeated, "\n")
 		if len(part) > 0 {
 			text += "\n" + strings.Join(part, "\n")
 		}
@@ -501,11 +535,11 @@ func splitDayReply(reply dayReply) []string {
 			text += reply.suffix
 		}
 		if messageUTF16Units(text) > maxMessageUTF16Units {
-			return []string{messageTooLongFallback}
+			return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: a formed part exceeds the bound")
 		}
 		messages = append(messages, text)
 	}
-	return messages
+	return messages, nil
 }
 
 // splitLineParts partitions the ordered lines into the fewest parts that fit
@@ -553,19 +587,11 @@ func fillLineParts(lines []string, count, capacity, finalCapacity int) ([][]stri
 	return parts, next == len(lines)
 }
 
-// dayHeader renders the shared dated header. The queue number is the only bold
-// part; the literal stored label is escaped, never recomputed.
+// dayHeader renders the shared dated header through the shared day-timeline
+// renderer. The queue number is the only bold part; the literal stored label
+// is escaped, never recomputed.
 func dayHeader(view DayView, day string) string {
-	heading := queueHeading(view.Queue)
-	if heading == "" {
-		heading = "Розклад на " + day
-	} else {
-		heading += " розклад на " + day
-	}
-	if view.Label != "" {
-		heading += " (" + escape(view.Label) + ")"
-	}
-	return heading
+	return presentation.DayHeader(view.Queue, day, view.Label)
 }
 
 // tomorrowMessages renders /tomorrow with an explicit unpublished state.
@@ -578,6 +604,12 @@ func todayMessages(view DayView) []string {
 	return dayMessages(view, dayHeader(view, "сьогодні"))
 }
 
+// RenderNow renders the command-equivalent /now reply as one HTML message.
+// It is the production entry point the operator preview shares with the bot.
+func RenderNow(view NowView) string {
+	return renderNow(view)
+}
+
 // RenderTodayMessages renders the command-equivalent /day reply as ordered HTML
 // message parts, split only at whole-bullet boundaries.
 func RenderTodayMessages(view DayView) []string {
@@ -588,6 +620,21 @@ func RenderTodayMessages(view DayView) []string {
 // ordered HTML message parts, split only at whole-bullet boundaries.
 func RenderTomorrowMessages(view DayView) []string {
 	return tomorrowMessages(view)
+}
+
+// RenderTodayMessagesLabelled renders the command-equivalent /day reply with a
+// visible test label reserved on every part before the whole-bullet split, so
+// a labelled test send re-splits only at whole-row boundaries and every part
+// including the label stays within the production bound. It fails closed with
+// an error instead of truncating or dropping a row.
+func RenderTodayMessagesLabelled(view DayView, label string) ([]string, error) {
+	return splitDayReplyLabelled(newDayReply(view, dayHeader(view, "сьогодні")), label)
+}
+
+// RenderTomorrowMessagesLabelled renders the command-equivalent /tomorrow reply
+// with the same label reservation as RenderTodayMessagesLabelled.
+func RenderTomorrowMessagesLabelled(view DayView, label string) ([]string, error) {
+	return splitDayReplyLabelled(newDayReply(view, dayHeader(view, "завтра")), label)
 }
 
 // startText renders /start: the canonical transparency notice plus the current
@@ -663,7 +710,7 @@ func helpText() string {
 	builder.WriteString("· 🔴 відключення\n")
 	builder.WriteString("· 🟡 можливе\n")
 	builder.WriteString("· 🟢 відключень за графіком не заплановано\n")
-	builder.WriteString("· 🔴 наступне відключення · 🟡 наступне можливе відключення\n")
+	builder.WriteString("Наступний інтервал показує лише /all: 🔴 наступне відключення · 🟡 наступне можливе відключення; /now наступний інтервал не показує.\n")
 	builder.WriteString("У розкладі дня: " + dayLegend + "\n")
 	builder.WriteString("Після відключення: ⏱️ Відключення за графіком завершилося — кінець запланованого вікна, не підтвердження живлення.\n")
 	builder.WriteString("\n" + privacy.NoticeText() + "\n\n")

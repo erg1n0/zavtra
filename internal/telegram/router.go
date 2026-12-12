@@ -136,17 +136,13 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 	message := update.Message
 	if update.CallbackQuery != nil {
 		if r.menus == nil {
-			r.logger.Info("telegram callback ignored",
-				"stage", "dispatch", "result", "ignored", "update_id", update.UpdateID)
+			r.logger.DebugContext(ctx, "telegram callback ignored", "stage", "dispatch", "result", "ignored")
 			return nil
 		}
 		return r.menus.Handle(ctx, update)
 	}
 	if message == nil || message.Chat.ID == 0 || message.From == nil {
-		r.logger.Info("telegram update ignored",
-			"stage", "dispatch",
-			"result", "ignored",
-			"update_id", update.UpdateID)
+		r.logger.DebugContext(ctx, "telegram update ignored", "stage", "dispatch", "result", "ignored")
 		return nil
 	}
 	ctx, cancel := context.WithTimeout(ctx, r.timeout)
@@ -154,28 +150,22 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 
 	text := strings.TrimSpace(message.Text)
 	if text == "" {
-		r.logger.Info("telegram update ignored",
-			"stage", "dispatch",
-			"result", "empty",
-			"update_id", update.UpdateID)
+		r.logger.DebugContext(ctx, "telegram update ignored", "stage", "dispatch", "result", "empty")
 		return nil
 	}
 	name, args, isCommand := splitCommand(text)
 	if !isCommand {
-		r.logger.Info("telegram update dispatched",
-			"stage", "dispatch",
-			"result", "non_command",
-			"update_id", update.UpdateID,
-			"command_category", "non_command")
+		r.logger.DebugContext(ctx, "telegram update dispatched",
+			"stage", "dispatch", "result", "non_command", "command_category", "non_command")
 		return r.reply(ctx, update.UpdateID, "", "non_command", message.Chat.ID, unknownCommand)
 	}
 	command := strings.ToLower(name)
+	if message.Chat.Type != "private" && isPrivateProfileCommand(command) {
+		return r.reply(ctx, update.UpdateID, command, "", message.Chat.ID, privateChatOnlyText)
+	}
 	if multi, ok := r.multiHandlers[command]; ok {
-		r.logger.Info("telegram command dispatched",
-			"stage", "dispatch",
-			"result", "accepted",
-			"update_id", update.UpdateID,
-			"command", command)
+		r.logger.DebugContext(ctx, "telegram command dispatched",
+			"stage", "dispatch", "result", "accepted", "command", command)
 		parts, err := multi(ctx, *message, args)
 		if err != nil {
 			r.logger.Error("telegram command failed",
@@ -190,18 +180,12 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 	}
 	handler, ok := r.handlers[command]
 	if !ok {
-		r.logger.Info("telegram update dispatched",
-			"stage", "dispatch",
-			"result", "unsupported",
-			"update_id", update.UpdateID,
-			"command_category", "unsupported_command")
+		r.logger.DebugContext(ctx, "telegram update dispatched",
+			"stage", "dispatch", "result", "unsupported", "command_category", "unsupported_command")
 		return r.reply(ctx, update.UpdateID, "", "unsupported_command", message.Chat.ID, unknownCommand)
 	}
-	r.logger.Info("telegram command dispatched",
-		"stage", "dispatch",
-		"result", "accepted",
-		"update_id", update.UpdateID,
-		"command", command)
+	r.logger.DebugContext(ctx, "telegram command dispatched",
+		"stage", "dispatch", "result", "accepted", "command", command)
 	reply, err := handler(ctx, *message, args)
 	if err != nil {
 		r.logger.Error("telegram command failed",
@@ -223,29 +207,32 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 	return r.reply(ctx, update.UpdateID, command, "", message.Chat.ID, reply)
 }
 
+func isPrivateProfileCommand(command string) bool {
+	switch command {
+	case "start", "profiles", "config", "dnd", "silence", "now", "all", "day", "tomorrow":
+		return true
+	default:
+		return false
+	}
+}
+
+const privateChatOnlyText = "Ця команда доступна лише в приватному чаті."
+
 func (r *Router) reply(ctx context.Context, updateID int64, command, category string, chatID int64, text string) error {
 	err := r.sender.SendMessage(ctx, identity.ChatID(chatID), text)
 	if err != nil && errors.Is(err, ErrMessageTooLong) {
 		return r.replyTooLongFallback(ctx, updateID, command, category, chatID)
 	}
 	if err != nil {
-		attrs := []any{
-			"stage", "send",
-			"result", "error",
-			"update_id", updateID,
-		}
-		attrs = append(attrs, commandAttrs(command, category)...)
-		attrs = append(attrs, logErrorAttrs(err)...)
-		r.logger.Error("telegram reply send failed", attrs...)
+		// The Bot API exchange already recorded this failed attempt; a caller
+		// must not repeat it.
 		return err
 	}
-	attrs := []any{
-		"stage", "send",
-		"result", "ok",
-		"update_id", updateID,
+	if r.logger.Enabled(ctx, slog.LevelDebug) {
+		attrs := []any{"stage", "send", "result", "ok"}
+		attrs = append(attrs, commandAttrs(command, category)...)
+		r.logger.DebugContext(ctx, "telegram reply sent", attrs...)
 	}
-	attrs = append(attrs, commandAttrs(command, category)...)
-	r.logger.Info("telegram reply sent", attrs...)
 	return nil
 }
 
@@ -278,14 +265,7 @@ func (r *Router) replyParts(ctx context.Context, updateID int64, command string,
 // send error may already have been delivered and never triggers a fallback.
 func (r *Router) replyTooLongFallback(ctx context.Context, updateID int64, command, category string, chatID int64) error {
 	if err := r.sender.SendMessage(ctx, identity.ChatID(chatID), messageTooLongFallback); err != nil {
-		attrs := []any{
-			"stage", "send",
-			"result", "fallback_failed",
-			"update_id", updateID,
-		}
-		attrs = append(attrs, commandAttrs(command, category)...)
-		attrs = append(attrs, logErrorAttrs(err)...)
-		r.logger.Error("telegram reply send failed", attrs...)
+		// The Bot API exchange already recorded this failed attempt.
 		return err
 	}
 	attrs := []any{

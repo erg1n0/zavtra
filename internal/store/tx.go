@@ -13,7 +13,12 @@ import (
 // under the same generation and unexpired deadline; otherwise it fails with
 // apperr.ErrLeaseLost before writing anything.
 func WithTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error) {
-	tx, err := db.BeginTx(ctx, nil)
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire transaction connection: %w", err)
+	}
+	defer conn.Close()
+	tx, err := conn.BeginTx(ctx, nil)
 	if err != nil {
 		return fmt.Errorf("begin transaction: %w", err)
 	}
@@ -31,6 +36,12 @@ func WithTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error)
 		}
 	}
 	if err = tx.Commit(); err != nil {
+		// database/sql marks Tx done even when the driver's COMMIT fails.
+		// SQLite can leave that transaction open (e.g. deferred constraints).
+		// Keep the connection pinned until its pending writes are rolled back.
+		if _, rollbackErr := conn.ExecContext(context.WithoutCancel(ctx), "ROLLBACK"); rollbackErr != nil {
+			err = errors.Join(err, fmt.Errorf("rollback failed commit: %w", rollbackErr))
+		}
 		return fmt.Errorf("commit transaction: %w", err)
 	}
 	return nil

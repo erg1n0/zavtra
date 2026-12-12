@@ -277,6 +277,7 @@ func TestPipelineSuspensionSuppressesDeliveryAndDoesNotReplayAfterRecovery(t *te
 		t.Fatalf("recovery poll round: %v", err)
 	}
 	recoveredAt := f.now.Now().UTC()
+	refreshDayBoundaryClearEmergency(t, f.db, recoveredAt)
 	if err := f.pipe.Evaluate(ctx); err != nil {
 		t.Fatalf("recovery evaluate: %v", err)
 	}
@@ -320,45 +321,44 @@ func TestPipelineSuspensionSuppressesDeliveryAndDoesNotReplayAfterRecovery(t *te
 // TestPipelineRejectedPayloadRecordsMappingGapHealth proves a whole-payload
 // rejection still records the mapping gap observed on the same page in the
 // operator-scoped health row, stores no snapshots for that operator, and
-// leaves the sibling Dnipro operator usable.
+// leaves the sibling Dnipro operator usable. The rejection targets the ЦЕК
+// page, whose queue coverage is still fixed; the ДнЕМ page defines its own
+// exact catalogue, so an added or omitted queue ID is a valid publication.
 func TestPipelineRejectedPayloadRecordsMappingGapHealth(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := context.Background()
-	rejected := rejectedPageWithUnmappedQueue(t, []byte(strings.Replace(
-		string(readFixture(t, "dnipro-cek.html")),
-		"Дніпропетровська область (ЦЕК)", "Дніпропетровська область", 1)))
 	f.fake.mu.Lock()
-	f.fake.pages["dnipro"] = rejected
+	f.fake.pages["dnipro-cek"] = rejectedTsekPageWithUnmappedQueue(t)
 	f.fake.mu.Unlock()
 
 	err := f.pipe.PollRound(ctx)
 	if !errors.Is(err, apperr.ErrPayloadIncompatible) {
 		t.Fatalf("poll round error = %v, want payload incompatible", err)
 	}
-	const gap = "ДнЕМ (ДТЕК)/9.9"
+	const gap = "ЦЕК/9.9"
 	var (
 		failures         int
 		errorClass, gaps string
 	)
 	if err := f.db.QueryRowContext(ctx, `SELECT consecutive_failures, error_class, mapping_gaps
-FROM source_health WHERE source_id = 'miyinvertor' AND region_id = 'dnipro' AND operator_id = 'dnem'`).
+FROM source_health WHERE source_id = 'miyinvertor' AND region_id = 'dnipro' AND operator_id = 'tsek'`).
 		Scan(&failures, &errorClass, &gaps); err != nil {
-		t.Fatalf("load rejected dnem health: %v", err)
+		t.Fatalf("load rejected tsek health: %v", err)
 	}
 	if failures != 1 || errorClass != apperr.Class(apperr.ErrPayloadIncompatible) {
-		t.Fatalf("dnem health = failures %d class %q, want one payload_incompatible failure", failures, errorClass)
+		t.Fatalf("tsek health = failures %d class %q, want one payload_incompatible failure", failures, errorClass)
 	}
 	if !strings.Contains(gaps, gap) {
-		t.Fatalf("dnem mapping gaps = %s, want %q", gaps, gap)
+		t.Fatalf("tsek mapping gaps = %s, want %q", gaps, gap)
 	}
-	if got := f.count(`SELECT COUNT(*) FROM snapshots WHERE source_id = 'miyinvertor' AND operator_id = 'dnem'`); got != 0 {
-		t.Fatalf("rejected dnem stored %d snapshots, want 0", got)
+	if got := f.count(`SELECT COUNT(*) FROM snapshots WHERE source_id = 'miyinvertor' AND operator_id = 'tsek'`); got != 0 {
+		t.Fatalf("rejected tsek stored %d snapshots, want 0", got)
 	}
-	if got := f.count(`SELECT COUNT(*) FROM snapshots WHERE source_id = 'miyinvertor' AND operator_id = 'tsek'`); got == 0 {
-		t.Fatalf("usable tsek stored no snapshots")
+	if got := f.count(`SELECT COUNT(*) FROM snapshots WHERE source_id = 'miyinvertor' AND operator_id = 'dnem'`); got == 0 {
+		t.Fatalf("usable dnem stored no snapshots")
 	}
-	if got := f.count(`SELECT COUNT(*) FROM source_health WHERE source_id = 'miyinvertor' AND operator_id = 'tsek' AND consecutive_failures = 0`); got != 1 {
-		t.Fatalf("tsek health was degraded by the dnem rejection")
+	if got := f.count(`SELECT COUNT(*) FROM source_health WHERE source_id = 'miyinvertor' AND operator_id = 'dnem' AND consecutive_failures = 0`); got != 1 {
+		t.Fatalf("dnem health was degraded by the tsek rejection")
 	}
 }
 

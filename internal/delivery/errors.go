@@ -13,6 +13,16 @@ import (
 	"energy-mk/internal/apperr"
 )
 
+// Pre-send schedule failures are distinct from provider parse errors and
+// Telegram transport outcomes. Providers may wrap these sentinels so delivery
+// can preserve an actionable category without exposing provider details.
+var (
+	// ErrScheduleRefreshUnavailable means a bounded refresh did not complete.
+	ErrScheduleRefreshUnavailable = errors.New("delivery: schedule refresh unavailable")
+	// ErrScheduleRefreshConflict means another owner held the refresh lease.
+	ErrScheduleRefreshConflict = errors.New("delivery: schedule refresh conflict")
+)
+
 // Class is the Telegram delivery error classification. It decides whether an
 // attempt may be retried and what the terminal delivery state becomes.
 type Class string

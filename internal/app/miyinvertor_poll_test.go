@@ -3,8 +3,10 @@ package app
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -17,10 +19,12 @@ import (
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/source"
 	"energy-mk/internal/source/miyinvertor"
 	"energy-mk/internal/source/ranok"
+	"energy-mk/internal/store"
 )
 
 // --- fakes -------------------------------------------------------------------
@@ -163,14 +167,14 @@ func readMiyinvertorFixture(t *testing.T, name string) []byte {
 	return body
 }
 
-// dnemBody derives the ДнЕМ page from the captured ЦЕК page: the only
-// difference the parser relies on is the document title.
+// dnemBody derives the ДнЕМ page from the captured ЦЕК page: the parser sees
+// the same layout with the operator identity in both title and heading.
 func dnemBody(t *testing.T) []byte {
 	t.Helper()
 	body := string(readMiyinvertorFixture(t, "dnipro-cek.html"))
-	replaced := strings.Replace(body, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область", 1)
+	replaced := strings.ReplaceAll(body, "Дніпропетровська область (ЦЕК)", "Дніпропетровська область (ДнЕМ)")
 	if replaced == body {
-		t.Fatal("fixture title was not replaced")
+		t.Fatal("fixture identity was not replaced")
 	}
 	return []byte(replaced)
 }
@@ -640,12 +644,15 @@ func TestSuccessfulPollPreservesIncompatibleCount(t *testing.T) {
 	}
 }
 
-// rejectedPageWithUnmappedQueue derives an operator page that carries an extra
-// unmapped queue and is missing a required one, so the payload is rejected as
-// a whole while the mapping gap observed on the same page must still reach
-// failure health.
-func rejectedPageWithUnmappedQueue(t *testing.T, base []byte) []byte {
+// rejectedTsekPageWithUnmappedQueue derives the ЦЕК page carrying an extra
+// unmapped queue and missing a required one. Fixed queue coverage still applies
+// to every non-ДнЕМ operator, so the payload is rejected as a whole while the
+// mapping gap observed on the same page must still reach failure health. The
+// ДнЕМ page cannot serve this purpose: only its latest validated publication
+// defines its exact queue IDs, so an added or omitted ID is a valid catalogue.
+func rejectedTsekPageWithUnmappedQueue(t *testing.T) []byte {
 	t.Helper()
+	base := readMiyinvertorFixture(t, "dnipro-cek.html")
 	injected := strings.Replace(string(base), "</ul>", `<li class="qc" id="q-9-9" data-q="9.9"><div class="day"><div class="day-h"><b>Сьогодні, 23 листопада</b></div><p class="times">Без світла: <span>01:00–02:00</span></p></div></li></ul>`, 1)
 	if injected == string(base) {
 		t.Fatal("fixture queues list was not found")
@@ -658,16 +665,17 @@ func rejectedPageWithUnmappedQueue(t *testing.T, base []byte) []byte {
 }
 
 // TestMiyinvertorPollRoundRecordsMappingGapWhenPayloadRejected covers the
-// precedence rule at ingestion: a structural defect rejects the whole operator
-// payload and stores no snapshot for it, the mapping gap observed on that same
-// rejected page is recorded in the affected operator's health, and the other
-// Dnipro operator stays usable and undegraded.
+// precedence rule at ingestion on the operator whose coverage is still fixed:
+// a structural defect rejects the whole ЦЕК payload and stores no snapshot for
+// it, the mapping gap observed on that same rejected page is recorded in the
+// affected operator's health, and the sibling ДнЕМ operator, whose catalogue is
+// dynamic, stays usable and undegraded.
 func TestMiyinvertorPollRoundRecordsMappingGapWhenPayloadRejected(t *testing.T) {
 	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
 	transport := &recordingTransport{
 		pages: map[string][]byte{
-			"/grafik/dnipro":     rejectedPageWithUnmappedQueue(t, dnemBody(t)),
-			"/grafik/dnipro-cek": readMiyinvertorFixture(t, "dnipro-cek.html"),
+			"/grafik/dnipro":     dnemBody(t),
+			"/grafik/dnipro-cek": rejectedTsekPageWithUnmappedQueue(t),
 		},
 		failures: map[string]bool{},
 	}
@@ -681,46 +689,265 @@ func TestMiyinvertorPollRoundRecordsMappingGapWhenPayloadRejected(t *testing.T) 
 		t.Fatalf("round results/failures = %d/%d, want exactly one of each: %+v", len(round.Results), len(round.Failures), round)
 	}
 
-	const gap = "ДнЕМ (ДТЕК)/9.9"
-	failure, ok := operatorFailureFor(round, "dnem")
+	const gap = "ЦЕК/9.9"
+	failure, ok := operatorFailureFor(round, "tsek")
 	if !ok {
-		t.Fatal("rejected dnem operator has no failure outcome")
+		t.Fatal("rejected tsek operator has no failure outcome")
 	}
 	if failure.ErrorClass != apperr.Class(apperr.ErrPayloadIncompatible) {
-		t.Fatalf("dnem failure = %+v, want a payload-incompatible class", failure)
+		t.Fatalf("tsek failure = %+v, want a payload-incompatible class", failure)
 	}
 	if len(failure.Health.MappingGaps) != 1 || failure.Health.MappingGaps[0] != gap {
-		t.Fatalf("dnem failure health mapping gaps = %v, want [%s]", failure.Health.MappingGaps, gap)
+		t.Fatalf("tsek failure health mapping gaps = %v, want [%s]", failure.Health.MappingGaps, gap)
 	}
-	degraded, ok := health.get("dnem")
+	degraded, ok := health.get("tsek")
 	if !ok || degraded.ConsecutiveFailures != 1 {
-		t.Fatalf("dnem health = %+v (present %v), want one recorded failure", degraded, ok)
+		t.Fatalf("tsek health = %+v (present %v), want one recorded failure", degraded, ok)
 	}
 	if len(degraded.MappingGaps) != 1 || degraded.MappingGaps[0] != gap {
-		t.Fatalf("dnem stored health mapping gaps = %v, want [%s]", degraded.MappingGaps, gap)
+		t.Fatalf("tsek stored health mapping gaps = %v, want [%s]", degraded.MappingGaps, gap)
 	}
-	if len(sink.get("dnem")) != 0 {
-		t.Fatalf("rejected dnem stored %d snapshots, want none", len(sink.get("dnem")))
+	if len(sink.get("tsek")) != 0 {
+		t.Fatalf("rejected tsek stored %d snapshots, want none", len(sink.get("tsek")))
 	}
-	if _, ok := operatorResultFor(round, "dnem"); ok {
-		t.Fatal("rejected dnem must not produce a usable result")
+	if _, ok := operatorResultFor(round, "tsek"); ok {
+		t.Fatal("rejected tsek must not produce a usable result")
 	}
 
-	result, ok := operatorResultFor(round, "tsek")
+	result, ok := operatorResultFor(round, "dnem")
 	if !ok {
-		t.Fatal("usable tsek operator has no result")
+		t.Fatal("usable dnem operator has no result")
 	}
 	if len(result.Snapshots) != 24 || result.Health.Stale {
-		t.Fatalf("tsek result = %+v, want fresh usable data", result)
+		t.Fatalf("dnem result = %+v, want fresh usable data", result)
 	}
 	if len(result.MappingGaps) != 0 || len(result.Health.MappingGaps) != 0 {
-		t.Fatalf("tsek mapping gaps = %v/%v, want none", result.MappingGaps, result.Health.MappingGaps)
+		t.Fatalf("dnem mapping gaps = %v/%v, want none", result.MappingGaps, result.Health.MappingGaps)
 	}
-	if len(sink.get("tsek")) != 24 {
-		t.Fatalf("tsek stored snapshots = %d, want 24", len(sink.get("tsek")))
+	if len(sink.get("dnem")) != 24 {
+		t.Fatalf("dnem stored snapshots = %d, want 24", len(sink.get("dnem")))
 	}
-	unaffected, ok := health.get("tsek")
+	unaffected, ok := health.get("dnem")
 	if !ok || unaffected.ConsecutiveFailures != 0 || unaffected.Stale || len(unaffected.MappingGaps) != 0 {
-		t.Fatalf("tsek health = %+v (present %v), want an unaffected success", unaffected, ok)
+		t.Fatalf("dnem health = %+v (present %v), want an unaffected success", unaffected, ok)
+	}
+}
+
+// --- operational records -----------------------------------------------------
+
+// failingOperatorSource fails the shared request itself, so the registry owns
+// the single request-scoped record and no operator is fanned out.
+type failingOperatorSource struct{ err error }
+
+func (failingOperatorSource) ID() model.SourceID { return miyinvertor.SourceID }
+
+func (failingOperatorSource) Capabilities() []source.Capability {
+	return []source.Capability{{
+		Region:    "dnipro",
+		Kind:      source.CapabilitySchedules,
+		Operators: []model.OperatorID{"dnem", "tsek"},
+	}}
+}
+
+func (source failingOperatorSource) Fetch(context.Context, source.FetchRequest) ([]source.OperatorFetch, error) {
+	return nil, source.err
+}
+
+// failingRoundCommit fails every durable operator round commit.
+type failingRoundCommit struct{ err error }
+
+func (f failingRoundCommit) SaveOperatorRound(context.Context, []model.Snapshot, model.SourceHealth, ...store.DNEMPublication) (bool, error) {
+	return false, f.err
+}
+
+// failingHealthSave loads the previous health normally but fails every write.
+type failingHealthSave struct {
+	*fakeOperatorHealth
+	err error
+}
+
+func (f *failingHealthSave) SaveSourceHealth(context.Context, model.SourceHealth) error {
+	return f.err
+}
+
+func newPollCaptureLogger() (*slog.Logger, *bytes.Buffer) {
+	buf := &bytes.Buffer{}
+	return slog.New(slog.NewJSONHandler(buf, nil)), buf
+}
+
+func recordsForMessage(t *testing.T, buf *bytes.Buffer, message string) []map[string]any {
+	t.Helper()
+	var records []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(buf.String()), "\n") {
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("decode record %q: %v", line, err)
+		}
+		if record["msg"] == message {
+			records = append(records, record)
+		}
+	}
+	return records
+}
+
+func singleRegionRegistry(t *testing.T, id model.RegionID) *source.RegionRegistry {
+	t.Helper()
+	var regions []source.Region
+	for _, region := range source.DefaultRegions() {
+		if region.ID == id {
+			regions = append(regions, region)
+		}
+	}
+	registry, err := source.NewRegionRegistry(regions)
+	if err != nil {
+		t.Fatalf("region registry: %v", err)
+	}
+	return registry
+}
+
+// TestMiyinvertorPollSharedRequestFailureLogsOneRequestRecord proves a failed
+// shared request yields exactly one request-scoped record and never fans the
+// same failure out per operator.
+func TestMiyinvertorPollSharedRequestFailureLogsOneRequestRecord(t *testing.T) {
+	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
+	log, buf := newPollCaptureLogger()
+	poller, _, _ := newOperatorPoller(t, dniproRegistry(t), now, &recordingTransport{})
+	failing, err := source.NewOperatorRegistry(failingOperatorSource{err: apperr.ErrSourceUnavailable})
+	if err != nil {
+		t.Fatalf("failing operator registry: %v", err)
+	}
+	poller.registry = failing.WithLogger(log)
+	poller.logger = log
+
+	round := poller.Poll(context.Background())
+	if round.Err == nil {
+		t.Fatal("round error = nil, want the shared request failure")
+	}
+	requestRecords := recordsForMessage(t, buf, logging.MsgOutboundRequestFailed)
+	if len(requestRecords) != 1 {
+		t.Fatalf("request records = %d, want exactly 1", len(requestRecords))
+	}
+	if got := requestRecords[0]["region"]; got != "dnipro" {
+		t.Fatalf("request record region = %v, want dnipro", got)
+	}
+	if got := requestRecords[0]["error_class"]; got != "source_unavailable" {
+		t.Fatalf("request record class = %v, want source_unavailable", got)
+	}
+	if operatorRecords := recordsForMessage(t, buf, logging.MsgSourceOperatorFailed); len(operatorRecords) != 0 {
+		t.Fatalf("operator records = %d, want none for a shared request failure", len(operatorRecords))
+	}
+	if len(round.Failures) != 0 {
+		t.Fatalf("round failures = %d, want none for a shared request failure", len(round.Failures))
+	}
+}
+
+// TestMiyinvertorPollBadOperatorLogsOneOperatorRecord proves a shared success
+// plus one rejected page yields exactly one operator-scoped record and no
+// request-failure record.
+func TestMiyinvertorPollBadOperatorLogsOneOperatorRecord(t *testing.T) {
+	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
+	transport := &recordingTransport{
+		pages: map[string][]byte{
+			"/grafik/dnipro":     malformedOperatorPage("Дніпропетровська область"),
+			"/grafik/dnipro-cek": readMiyinvertorFixture(t, "dnipro-cek.html"),
+		},
+		failures: map[string]bool{},
+	}
+	log, buf := newPollCaptureLogger()
+	poller, _, _ := newOperatorPoller(t, dniproRegistry(t), now, transport)
+	poller.registry = poller.registry.WithLogger(log)
+	poller.logger = log
+
+	round := poller.Poll(context.Background())
+	if len(round.Results) != 1 || len(round.Failures) != 1 {
+		t.Fatalf("round results/failures = %d/%d, want exactly one of each", len(round.Results), len(round.Failures))
+	}
+	operatorRecords := recordsForMessage(t, buf, logging.MsgSourceOperatorFailed)
+	if len(operatorRecords) != 1 {
+		t.Fatalf("operator records = %d, want exactly 1: %v", len(operatorRecords), operatorRecords)
+	}
+	record := operatorRecords[0]
+	if record["operator"] != "dnem" || record["stage"] != "parse" || record["error_class"] != "payload_incompatible" {
+		t.Fatalf("operator record = %v, want dnem/parse/payload_incompatible", record)
+	}
+	if record["source"] != string(miyinvertor.SourceID) || record["region"] != "dnipro" {
+		t.Fatalf("operator record scope = %v/%v, want miyinvertor/dnipro", record["source"], record["region"])
+	}
+	if requestRecords := recordsForMessage(t, buf, logging.MsgOutboundRequestFailed); len(requestRecords) != 0 {
+		t.Fatalf("request records = %d, want none after a shared success", len(requestRecords))
+	}
+}
+
+// TestMiyinvertorPollCommitFailureLogsOneStorageRecord proves a durable commit
+// failure is logged once with a bounded stage and keeps the existing failure
+// health persistence.
+func TestMiyinvertorPollCommitFailureLogsOneStorageRecord(t *testing.T) {
+	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
+	transport := &recordingTransport{
+		pages:    map[string][]byte{"/grafik/mykolaiv": readMiyinvertorFixture(t, "mykolaiv.html")},
+		failures: map[string]bool{},
+	}
+	log, buf := newPollCaptureLogger()
+	poller, health, _ := newOperatorPoller(t, singleRegionRegistry(t, "mykolaiv"), now, transport)
+	poller.logger = log
+	poller.commit = failingRoundCommit{err: errors.New("commit unavailable")}
+
+	round := poller.Poll(context.Background())
+	if round.Err == nil {
+		t.Fatal("round error = nil, want the commit failure")
+	}
+	records := recordsForMessage(t, buf, logging.MsgInternalStorageFault)
+	if len(records) != 1 {
+		t.Fatalf("storage records = %d, want exactly 1: %v", len(records), records)
+	}
+	record := records[0]
+	if record["stage"] != "commit" || record["operation"] != "commit" || record["error_class"] != "internal" {
+		t.Fatalf("storage record = %v, want commit/internal", record)
+	}
+	if record["operator"] != "mykolaivoblenergo" || record["region"] != "mykolaiv" {
+		t.Fatalf("storage record scope = %v/%v", record["operator"], record["region"])
+	}
+	if changes := recordsForMessage(t, buf, logging.MsgContentChanged); len(changes) != 0 {
+		t.Fatalf("content-change records after failed commit = %d, want none: %v", len(changes), changes)
+	}
+	stored, ok := health.get("mykolaivoblenergo")
+	if !ok || stored.ConsecutiveFailures != 1 {
+		t.Fatalf("health = %+v (present %v), want the preserved one-failure row", stored, ok)
+	}
+}
+
+// TestMiyinvertorPollHealthSaveFailureLogsOneStorageRecord proves a failed
+// health persistence is logged once and leaves the stored health rows
+// unchanged.
+func TestMiyinvertorPollHealthSaveFailureLogsOneStorageRecord(t *testing.T) {
+	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
+	transport := &recordingTransport{
+		pages:    map[string][]byte{"/grafik/mykolaiv": readMiyinvertorFixture(t, "mykolaiv.html")},
+		failures: map[string]bool{},
+	}
+	log, buf := newPollCaptureLogger()
+	poller, health, sink := newOperatorPoller(t, singleRegionRegistry(t, "mykolaiv"), now, transport)
+	poller.logger = log
+	poller.health = &failingHealthSave{fakeOperatorHealth: health, err: errors.New("health unavailable")}
+
+	round := poller.Poll(context.Background())
+	if round.Err == nil {
+		t.Fatal("round error = nil, want the health save failure")
+	}
+	records := recordsForMessage(t, buf, logging.MsgInternalStorageFault)
+	if len(records) != 1 {
+		t.Fatalf("storage records = %d, want exactly 1: %v", len(records), records)
+	}
+	if records[0]["stage"] != "health" {
+		t.Fatalf("storage record stage = %v, want health", records[0]["stage"])
+	}
+	if got, _ := health.get("mykolaivoblenergo"); len(got.Source) != 0 {
+		t.Fatalf("stored health = %+v, want unchanged empty rows", got)
+	}
+	if len(sink.get("mykolaivoblenergo")) != 24 {
+		t.Fatalf("stored snapshots = %d, want the 24 already persisted", len(sink.get("mykolaivoblenergo")))
 	}
 }

@@ -12,6 +12,7 @@ import (
 
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/profile"
 	"energy-mk/internal/schedule/model"
 )
@@ -192,6 +193,12 @@ type MenuProfiles interface {
 	RequestDeletion(ctx context.Context, userID identity.UserID) (DeletionStatus, error)
 }
 
+func emitProfileCommit(ctx context.Context, profiles MenuProfiles) {
+	if emitter, ok := profiles.(interface{ EmitCommitted(context.Context) }); ok {
+		emitter.EmitCommitted(ctx)
+	}
+}
+
 // menuViewProvider is implemented by the production adapter to expose the
 // revalidated durable setup draft for one fixed slot.
 type menuViewProvider interface {
@@ -352,8 +359,10 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 	if change != nil && change.Kind == "delete" {
 		// The terminal deletion transaction writes under the already-held guard
 		// and never acknowledges the callback a second time.
+		var committedProfiles MenuProfiles
 		txErr := h.menus.Transact(ctx, func(tx *sql.Tx) error {
-			if _, err := h.profiles.WithTx(tx).RequestDeletion(ctx, userID); err != nil {
+			committedProfiles = h.profiles.WithTx(tx)
+			if _, err := committedProfiles.RequestDeletion(ctx, userID); err != nil {
 				return err
 			}
 			return h.menus.RemoveAll(ctx, tx, menu.UserID)
@@ -364,10 +373,9 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 			}
 			return h.fail(ctx, identity.ChatID(menu.ChatID), MenuDeleteConfirmFailedText, txErr)
 		}
+		emitProfileCommit(ctx, committedProfiles)
 		if err := h.transport.EditMessageText(ctx, identity.ChatID(menu.ChatID), menu.MessageID,
 			MenuDeletionRecordedText, nil); err != nil {
-			h.logger.Error("telegram callback edit failed", "stage", "callback_edit", "result", "unconfirmed",
-				"update_id", update.UpdateID, "error_class", classOf(err), "attempt", 1)
 			h.notice(ctx, identity.ChatID(menu.ChatID), MenuDeletionRecordedText)
 		}
 		return nil
@@ -375,8 +383,10 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 
 	var data []string
 	var nextButtons []MenuButton
+	var committedProfiles MenuProfiles
 	txErr := h.menus.Transact(ctx, func(tx *sql.Tx) error {
 		txProfiles := h.profiles.WithTx(tx)
+		committedProfiles = txProfiles
 		if change != nil {
 			updated, err := txProfiles.ApplyInteractive(ctx, userID, *change)
 			if err != nil {
@@ -413,6 +423,7 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 	if txErr != nil {
 		return h.failChange(ctx, identity.ChatID(menu.ChatID), txErr)
 	}
+	emitProfileCommit(ctx, committedProfiles)
 	nextText := menuText(nextProfile, nextState)
 	markup := menuMarkup(nextProfile, nextButtons, data)
 	var editErr error
@@ -431,8 +442,6 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 		}
 	}
 	if editErr != nil {
-		h.logger.Error("telegram callback edit failed", "stage", "callback_edit", "result", "unconfirmed",
-			"update_id", update.UpdateID, "error_class", classOf(editErr), "attempt", attempts)
 		notice := MenuNavigationEditFailedText
 		if change != nil && change.Kind != menuKindClearDraft {
 			notice = MenuSavedEditFailedText
@@ -494,7 +503,17 @@ func (h *MenuHandler) Open(ctx context.Context, userID identity.UserID, chatID i
 	}
 	sent, err := h.transport.SendMessageResult(ctx, chatID, text)
 	if err != nil {
-		_ = h.menus.Transact(ctx, func(tx *sql.Tx) error { return h.menus.DeletePending(ctx, tx, menu) })
+		// The send attempt is owned by the Bot API exchange record. The pending
+		// row cleanup is an independent failure and is recorded separately
+		// instead of being swallowed.
+		if cleanupErr := h.menus.Transact(ctx, func(tx *sql.Tx) error { return h.menus.DeletePending(ctx, tx, menu) }); cleanupErr != nil {
+			logging.Emit(h.logger, slog.LevelWarn, logging.MsgCleanupFailed,
+				logging.Component("telegram"),
+				logging.Stage("cleanup"),
+				logging.Operation("cleanup"),
+				logging.ErrorClass(ErrorClass(cleanupErr)),
+			)
+		}
 		return err
 	}
 	buttons := menuButtons(view, state)
@@ -507,8 +526,6 @@ func (h *MenuHandler) Open(ctx context.Context, userID identity.UserID, chatID i
 	}
 	markup := menuMarkup(view, buttons, data)
 	if err := h.transport.EditMessageReplyMarkup(ctx, chatID, sent.MessageID, markup); err != nil {
-		h.logger.Error("telegram menu keyboard attach unconfirmed", "stage", "menu_attach", "result", "unconfirmed",
-			"error_class", classOf(err))
 		h.notice(ctx, chatID, MenuAttachUnconfirmedText)
 	}
 	return nil
@@ -516,8 +533,6 @@ func (h *MenuHandler) Open(ctx context.Context, userID identity.UserID, chatID i
 
 func (h *MenuHandler) answer(ctx context.Context, updateID int64, callbackID, text string) error {
 	if err := h.transport.AnswerCallbackQuery(ctx, callbackID, text); err != nil {
-		h.logger.Error("telegram callback answer failed", "stage", "callback_ack", "result", "error",
-			"update_id", updateID, "error_class", classOf(err), "attempt", 1)
 	}
 	return nil
 }
@@ -526,8 +541,6 @@ func (h *MenuHandler) answer(ctx context.Context, updateID int64, callbackID, te
 // Its failure is logged once at this boundary and never blocks the action.
 func (h *MenuHandler) ack(ctx context.Context, updateID int64, callbackID string) {
 	if err := h.transport.AnswerCallbackQuery(ctx, callbackID, ""); err != nil {
-		h.logger.Error("telegram callback answer failed", "stage", "callback_ack", "result", "error",
-			"update_id", updateID, "error_class", classOf(err), "attempt", 1)
 	}
 }
 
@@ -563,9 +576,7 @@ func (h *MenuHandler) notice(ctx context.Context, chatID identity.ChatID, text s
 	if chatID == 0 || strings.TrimSpace(text) == "" {
 		return
 	}
-	if err := h.transport.SendMessage(ctx, chatID, text); err != nil {
-		h.logger.Error("telegram menu notice failed", "stage", "menu_notice", "result", "error", "error_class", classOf(err))
-	}
+	_ = h.transport.SendMessage(ctx, chatID, text)
 }
 
 // closeMenu applies any draft cleanup and removes the actionable keyboard
@@ -583,9 +594,11 @@ func (h *MenuHandler) closeMenu(ctx context.Context, update Update, menu MenuEnt
 		return h.fail(ctx, identity.ChatID(menu.ChatID), MenuPersistenceNoticeText, err)
 	}
 	h.ack(ctx, update.UpdateID, update.CallbackQuery.ID)
+	var committedProfiles MenuProfiles
 	txErr := h.menus.Transact(ctx, func(tx *sql.Tx) error {
 		if change != nil {
-			if _, err := h.profiles.WithTx(tx).ApplyInteractive(ctx, userID, *change); err != nil {
+			committedProfiles = h.profiles.WithTx(tx)
+			if _, err := committedProfiles.ApplyInteractive(ctx, userID, *change); err != nil {
 				return err
 			}
 		}
@@ -598,6 +611,7 @@ func (h *MenuHandler) closeMenu(ctx context.Context, update Update, menu MenuEnt
 		}
 		return h.fail(ctx, identity.ChatID(menu.ChatID), MenuPersistenceNoticeText, txErr)
 	}
+	emitProfileCommit(ctx, committedProfiles)
 	empty := &InlineKeyboardMarkup{InlineKeyboard: [][]InlineKeyboardButton{}}
 	editErr := h.transport.EditMessageText(ctx, identity.ChatID(menu.ChatID), menu.MessageID, MenuClosedText, empty)
 	attempts := 1
@@ -606,8 +620,6 @@ func (h *MenuHandler) closeMenu(ctx context.Context, update Update, menu MenuEnt
 		editErr = h.transport.EditMessageText(ctx, identity.ChatID(menu.ChatID), menu.MessageID, MenuClosedText, empty)
 	}
 	if editErr != nil {
-		h.logger.Error("telegram callback edit failed", "stage", "callback_edit", "result", "unconfirmed",
-			"update_id", update.UpdateID, "error_class", classOf(editErr), "attempt", attempts)
 		h.notice(ctx, identity.ChatID(menu.ChatID), MenuCloseFailedText)
 		return nil
 	}

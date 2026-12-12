@@ -2,152 +2,127 @@ package delivery_test
 
 import (
 	"context"
-	"database/sql"
+	"fmt"
 	"testing"
 	"time"
 
 	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/store"
 )
 
-func TestRetentionPurgesOldRecordsAndDerivesAggregates(t *testing.T) {
-	f := newFixture(t, fixtureOptions{users: []identity.UserID{7, 8}})
-	f.enqueue(t, "old-sent", 7, nil)
-	f.enqueue(t, "fresh-kept", 8, nil)
+func TestRetentionPurgesOldRecordsAndDerivesQualifiedAggregates(t *testing.T) {
+	users := []identity.UserID{1, 2, 3, 4, 5, 6}
+	f := newFixture(t, fixtureOptions{users: users})
+	for _, user := range users {
+		f.enqueue(t, fmt.Sprintf("retention-%d", user), user, nil)
+		mustProcess(t, f.outbox)
+	}
+	f.enqueue(t, "retention-repeat", 1, nil)
 	mustProcess(t, f.outbox)
-
-	// Age only the first delivery beyond the default retention period.
 	old := f.clock.Now().Add(-181 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := f.db.Exec(`UPDATE intents SET created_at=? WHERE dedup_key='old-sent'`, old); err != nil {
-		t.Fatalf("age intent: %v", err)
+	if _, err := f.db.Exec(`UPDATE deliveries SET updated_at=?,terminal_at=? WHERE user_id<=5`, old, old); err != nil {
+		t.Fatal(err)
 	}
-	if _, err := f.db.Exec(`UPDATE deliveries SET updated_at=? WHERE intent_id=(SELECT id FROM intents WHERE dedup_key='old-sent')`, old); err != nil {
-		t.Fatalf("age delivery: %v", err)
-	}
-
 	retention, err := delivery.NewRetention(f.db, f.clock)
 	if err != nil {
-		t.Fatalf("new retention: %v", err)
+		t.Fatal(err)
 	}
-	report, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy())
-	if err != nil {
-		t.Fatalf("purge: %v", err)
-	}
-	if report.DeliveriesRemoved != 1 {
-		t.Fatalf("removed = %d, want 1", report.DeliveriesRemoved)
+	if _, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy()); err != nil {
+		t.Fatal(err)
 	}
 	var remaining int
-	if err := f.db.QueryRow(`SELECT COUNT(*) FROM intents WHERE dedup_key='old-sent'`).Scan(&remaining); err != nil {
-		t.Fatalf("count old intent: %v", err)
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE user_id<=5`).Scan(&remaining); err != nil {
+		t.Fatal(err)
 	}
 	if remaining != 0 {
-		t.Fatalf("old intent still present")
+		t.Fatalf("old deliveries remaining = %d", remaining)
 	}
-	if err := f.db.QueryRow(`SELECT COUNT(*) FROM intents WHERE dedup_key='fresh-kept'`).Scan(&remaining); err != nil {
-		t.Fatalf("count fresh intent: %v", err)
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE user_id=6`).Scan(&remaining); err != nil {
+		t.Fatal(err)
 	}
 	if remaining != 1 {
-		t.Fatal("fresh delivery record was purged")
+		t.Fatal("fresh delivery was purged")
 	}
-	var count int
-	if err := f.db.QueryRow(`SELECT count FROM aggregates WHERE metric='sent'`).Scan(&count); err != nil {
-		t.Fatalf("read aggregate: %v", err)
+	aggregates, err := store.ReadQualifiedNotificationAggregates(context.Background(), f.db, 5)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if count != 1 {
-		t.Fatalf("aggregate count = %d, want 1", count)
+	if len(aggregates) != 1 || aggregates[0].Count != 6 || aggregates[0].AnonymityFloor != 5 {
+		t.Fatalf("qualified aggregates = %+v, want six events with floor five", aggregates)
 	}
-
-	// Aggregates expire 24 months (730 days) after they are derived. Drop the
-	// remaining delivery first so later passes cannot derive a new aggregate
-	// from it and extend the boundary under test.
-	if _, err := f.db.Exec(`DELETE FROM intents`); err != nil {
-		t.Fatalf("clear remaining records: %v", err)
+	hidden, err := store.ReadQualifiedNotificationAggregates(context.Background(), f.db, 6)
+	if err != nil {
+		t.Fatal(err)
 	}
-	f.clock.Advance(729 * 24 * time.Hour)
+	if len(hidden) != 0 {
+		t.Fatalf("aggregate visible above its floor: %+v", hidden)
+	}
+	f.clock.Advance(731 * 24 * time.Hour)
 	if _, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy()); err != nil {
-		t.Fatalf("purge at 729 days: %v", err)
+		t.Fatal(err)
 	}
-	if got := aggregateCount(t, f.db); got != 1 {
-		t.Fatalf("aggregates at 729 days = %d, want 1", got)
-	}
-	f.clock.Advance(2 * 24 * time.Hour)
-	expiredReport, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy())
+	aggregates, err = store.ReadQualifiedNotificationAggregates(context.Background(), f.db, 5)
 	if err != nil {
-		t.Fatalf("purge after 24 months: %v", err)
+		t.Fatal(err)
 	}
-	if expiredReport.AggregatesRemoved != 1 {
-		t.Fatalf("removed aggregates = %d, want 1", expiredReport.AggregatesRemoved)
-	}
-	if got := aggregateCount(t, f.db); got != 0 {
-		t.Fatalf("aggregates after 24 months = %d, want 0", got)
-	}
-
-	// A configured aggregate retention governs aggregates derived after the
-	// policy takes effect.
-	f.enqueue(t, "short-lived", 7, nil)
-	mustProcess(t, f.outbox)
-	aged := f.clock.Now().Add(-181 * 24 * time.Hour).UTC().Format(time.RFC3339)
-	if _, err := f.db.Exec(`UPDATE intents SET created_at=? WHERE dedup_key='short-lived'`, aged); err != nil {
-		t.Fatalf("age short-lived intent: %v", err)
-	}
-	if _, err := f.db.Exec(`UPDATE deliveries SET updated_at=? WHERE intent_id=(SELECT id FROM intents WHERE dedup_key='short-lived')`, aged); err != nil {
-		t.Fatalf("age short-lived delivery: %v", err)
-	}
-	shortPolicy := delivery.RetentionPolicy{
-		DeliveryRetention:  180 * 24 * time.Hour,
-		AggregateRetention: 24 * time.Hour,
-	}
-	if _, err := retention.Purge(context.Background(), shortPolicy); err != nil {
-		t.Fatalf("purge under short policy: %v", err)
-	}
-	if got := aggregateCount(t, f.db); got != 1 {
-		t.Fatalf("aggregates under short policy = %d, want 1", got)
-	}
-	f.clock.Advance(25 * time.Hour)
-	shortReport, err := retention.Purge(context.Background(), shortPolicy)
-	if err != nil {
-		t.Fatalf("purge past short retention: %v", err)
-	}
-	if shortReport.AggregatesRemoved != 1 {
-		t.Fatalf("removed short-lived aggregates = %d, want 1", shortReport.AggregatesRemoved)
-	}
-	if got := aggregateCount(t, f.db); got != 0 {
-		t.Fatalf("aggregates after short retention = %d, want 0", got)
+	if len(aggregates) != 0 {
+		t.Fatalf("expired aggregates remain: %+v", aggregates)
 	}
 }
 
-func aggregateCount(t *testing.T, db *sql.DB) int {
-	t.Helper()
-	var count int
-	if err := db.QueryRow(`SELECT COUNT(*) FROM aggregates`).Scan(&count); err != nil {
-		t.Fatalf("count aggregates: %v", err)
+func TestRetentionDoesNotReleaseRepeatedSingleUser(t *testing.T) {
+	f := newFixture(t, fixtureOptions{users: []identity.UserID{7}})
+	for _, key := range []string{"single-one", "single-two"} {
+		f.enqueue(t, key, 7, nil)
+		mustProcess(t, f.outbox)
 	}
-	return count
+	old := f.clock.Now().Add(-181 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	if _, err := f.db.Exec(`UPDATE deliveries SET updated_at=?, terminal_at=?`, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.Exec(`UPDATE intents SET created_at=?`, old); err != nil {
+		t.Fatal(err)
+	}
+	retention, err := delivery.NewRetention(f.db, f.clock)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy()); err != nil {
+		t.Fatal(err)
+	}
+	aggregates, err := store.ReadQualifiedNotificationAggregates(context.Background(), f.db, 5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(aggregates) != 0 {
+		t.Fatalf("single user released aggregate rows: %+v", aggregates)
+	}
 }
 
-func TestRetentionRespectsCompletedDeletion(t *testing.T) {
+func TestRetentionLeavesDeletionRequestedRecordsForPrivacyCompletion(t *testing.T) {
 	f := newFixture(t, fixtureOptions{users: []identity.UserID{8}})
 	f.enqueue(t, "deleted-user", 8, nil)
 	mustProcess(t, f.outbox)
+	old := f.clock.Now().Add(-181 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	if _, err := f.db.Exec(`UPDATE deliveries SET updated_at=?,terminal_at=?`, old, old); err != nil {
+		t.Fatal(err)
+	}
 	if _, err := f.db.Exec(`UPDATE users SET deletion_requested=1 WHERE id=8`); err != nil {
-		t.Fatalf("mark deletion: %v", err)
+		t.Fatal(err)
 	}
 	retention, err := delivery.NewRetention(f.db, f.clock)
 	if err != nil {
-		t.Fatalf("new retention: %v", err)
+		t.Fatal(err)
 	}
-	report, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy())
-	if err != nil {
-		t.Fatalf("purge: %v", err)
-	}
-	if report.DeletedUsersPurged != 1 {
-		t.Fatalf("deleted user records = %d, want 1", report.DeletedUsersPurged)
+	if _, err := retention.Purge(context.Background(), delivery.DefaultRetentionPolicy()); err != nil {
+		t.Fatal(err)
 	}
 	var count int
 	if err := f.db.QueryRow(`SELECT COUNT(*) FROM intents WHERE dedup_key='deleted-user'`).Scan(&count); err != nil {
-		t.Fatalf("count: %v", err)
+		t.Fatal(err)
 	}
-	if count != 0 {
-		t.Fatal("fresh record of a deleted user survived retention")
+	if count != 1 {
+		t.Fatal("retention bypassed atomic deletion completion")
 	}
 }

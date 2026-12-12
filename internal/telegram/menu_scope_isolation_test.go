@@ -233,7 +233,6 @@ func TestMenuOpenAndSharedWriteKeepProfileScopeMenu(t *testing.T) {
 	}
 }
 
-
 // blockingApplyProfiles pauses the first setting change on a channel so the
 // tests can observe the state of the press while the member guard is held.
 type blockingApplyProfiles struct {

@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"energy-mk/internal/clock"
@@ -182,6 +183,41 @@ type IntentStore interface {
 	Cancel(ctx context.Context, dedupKeys []string) error
 }
 
+// EventReserver is an optional IntentStore extension. It reports whether a
+// committed accepted (sent) or uncertain decision already exists for the same
+// source-neutral semantic subject, independent of the deduplication key. A
+// revision that re-keys a warning to a new key therefore never replays an
+// event whose earlier key was already accepted or may have been accepted.
+// Without it the evaluator keeps deduplication-key-only replay protection.
+type EventReserver interface {
+	Reserved(ctx context.Context, profileID string, kind Kind, subject string) (bool, error)
+}
+
+// RekeyOutcome reports what a PrewarningRekey store did with a revised pending
+// prewarning.
+type RekeyOutcome int
+
+const (
+	// RekeyUnchanged means nothing was written: the row was already current,
+	// or it is no longer a pending, unstarted prewarning.
+	RekeyUnchanged RekeyOutcome = iota
+	// RekeyRefreshed means the pending row was rewritten in place with the
+	// revised trigger provenance and payload.
+	RekeyRefreshed
+	// RekeySuperseded means a committed accepted or uncertain decision already
+	// exists for the revised semantic event, so the stale pending row was
+	// cancelled instead of re-sending the event.
+	RekeySuperseded
+)
+
+// PrewarningRekey is an optional IntentStore extension that atomically
+// refreshes or cancels a pending prewarning whose trigger provenance changed
+// after a schedule revision. It must never revive a terminal row, write after
+// a durable send start, or create a second row for the revised event.
+type PrewarningRekey interface {
+	RekeyPrewarning(ctx context.Context, previous, revised Intent) (RekeyOutcome, error)
+}
+
 // StateStore records when the evaluator last ran so restoration alerts can be
 // restricted to ends the running service actually observed.
 type StateStore interface {
@@ -233,6 +269,8 @@ type Evaluator struct {
 	profiles           ProfileSource
 	schedules          ScheduleSource
 	intents            IntentStore
+	reserver           EventReserver
+	rekey              PrewarningRekey
 	state              StateStore
 	batch              *BatchEngine
 	boundaries         BoundaryMaterializer
@@ -264,7 +302,7 @@ func New(c clock.Clock, cfg Config, profiles ProfileSource, schedules ScheduleSo
 	if err != nil {
 		return nil, fmt.Errorf("alert: build status resolver: %w", err)
 	}
-	return &Evaluator{
+	evaluator := &Evaluator{
 		clock:        c,
 		kyiv:         kyiv,
 		resolver:     resolver,
@@ -275,7 +313,12 @@ func New(c clock.Clock, cfg Config, profiles ProfileSource, schedules ScheduleSo
 		schedules:    schedules,
 		intents:      intents,
 		state:        state,
-	}, nil
+	}
+	// The re-key safety seams are optional: stores without them keep the
+	// deduplication-key-only behavior and existing fakes stay valid.
+	evaluator.reserver, _ = intents.(EventReserver)
+	evaluator.rekey, _ = intents.(PrewarningRekey)
+	return evaluator, nil
 }
 
 // SetBoundaryMaterializer configures the durable boundary-view producer.
@@ -486,13 +529,9 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 
 	if e.boundaries != nil {
 		if prewindow != nil {
-			for _, view := range []BoundaryView{
-				{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: today, Pre: true},
-				{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: tomorrow, Tomorrow: true, Pre: true},
-			} {
-				if err := e.boundaries.Materialize(ctx, view); err != nil {
-					return failStage("materialize quiet view", err)
-				}
+			view := BoundaryView{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: tomorrow, Tomorrow: true, Pre: true}
+			if err := e.boundaries.Materialize(ctx, view); err != nil {
+				return failStage("materialize quiet view", err)
 			}
 		}
 		if postwindow != nil {
@@ -516,7 +555,7 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 		e.coverage[profile.ID] = previousCoverage
 		return err
 	}
-	if err := e.tomorrowIntents(ctx, profile, index, tomorrow, histories, mine, now, report); err != nil {
+	if err := e.tomorrowIntents(ctx, profile, snapshots, index, tomorrow, histories, mine, now, report); err != nil {
 		return err
 	}
 
@@ -621,6 +660,16 @@ func (e *Evaluator) cancelObsolete(ctx context.Context, profile Profile, index *
 			if !ok || current.interval.Certainty != model.CertaintyDefinite {
 				keys = append(keys, intent.DedupKey)
 			}
+			if intent.Kind == KindPrewarning && ok && current.interval.Certainty == model.CertaintyDefinite {
+				lead := profile.Settings.Lead
+				if lead <= 0 {
+					lead = e.cfg.Lead
+				}
+				trigger, _ := prewarningTrigger(current, observed, lead)
+				if !trigger.Before(current.interval.Start) {
+					keys = append(keys, intent.DedupKey)
+				}
+			}
 		case KindChange:
 			if payload.Primary == nil {
 				continue
@@ -640,7 +689,7 @@ func (e *Evaluator) individualIntents(ctx context.Context, profile Profile, inde
 	if lead <= 0 {
 		lead = e.cfg.Lead
 	}
-	if err := e.outageIntents(ctx, profile, observed, lead, baselines, now, report); err != nil {
+	if err := e.outageIntents(ctx, profile, observed, lead, baselines, pending, now, report); err != nil {
 		return err
 	}
 	// When the journal-backed batch engine is attached it is the single owner
@@ -655,7 +704,7 @@ func (e *Evaluator) individualIntents(ctx context.Context, profile Profile, inde
 	return e.restorationIntents(ctx, profile, index, observed, baselines, coverage, now, report)
 }
 
-func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed map[string]observedInterval, lead time.Duration, baselines map[string]time.Time, now time.Time, report *Report) error {
+func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed map[string]observedInterval, lead time.Duration, baselines map[string]time.Time, pending []Intent, now time.Time, report *Report) error {
 	ids := sortedIntervalIDs(observed)
 	for _, id := range ids {
 		observation := observed[id]
@@ -669,13 +718,34 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 			SnapshotDigest: observation.snapshot.Provenance.Digest,
 			Source:         observation.snapshot.Source,
 		}
+		trigger, basis := prewarningTrigger(observation, observed, lead)
 
-		if profile.Settings.PreWarning && now.Before(iv.Start) && !now.Before(iv.Start.Add(-lead)) && now.Before(iv.End) &&
-			!quietCatchup(profile.Settings.Quiet, iv.Start.Add(-lead), now, e.kyiv) {
+		warningKey := prewarningKey(profile, iv.ID)
+		if previous, ok := pendingIntent(pending, warningKey); ok {
+			// A schedule revision may move or remove the yellow that defines
+			// this warning's trigger. Rewrite the stored trigger provenance in
+			// place instead of letting Exists drop the revision.
+			if trigger.Before(iv.Start) && now.Before(iv.Start) && now.Before(iv.End) &&
+				!quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv) {
+				payload := base
+				payload.TriggerBasis = basis
+				payload.Primary = &item
+				payload.Text = e.renderPrewarning(profile, item, observation)
+				revised, err := newIntent(profile, KindPrewarning, warningKey, payload, trigger, iv.End, now)
+				if err != nil {
+					return failStage("build revised prewarning", err)
+				}
+				if err := e.revisePrewarning(ctx, previous, revised, now, report); err != nil {
+					return err
+				}
+			}
+		} else if profile.Settings.PreWarning && trigger.Before(iv.Start) && now.Before(iv.Start) && !now.Before(trigger) && now.Before(iv.End) &&
+			!quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv) {
 			payload := base
+			payload.TriggerBasis = basis
 			payload.Primary = &item
 			payload.Text = e.renderPrewarning(profile, item, observation)
-			if err := e.enqueue(ctx, profile, KindPrewarning, prewarningKey(profile, iv.ID), payload, iv.Start.Add(-lead), iv.End, now, report); err != nil {
+			if err := e.enqueue(ctx, profile, KindPrewarning, warningKey, payload, trigger, iv.End, now, report); err != nil {
 				return err
 			}
 		}
@@ -720,6 +790,7 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 			}
 		case profile.Settings.PreWarning:
 			payload := base
+			payload.TriggerAt = now
 			payload.Primary = &item
 			payload.Text = e.renderLateWarning(profile, item, observation)
 			if err := e.enqueue(ctx, profile, KindLateWarning, lateWarningKey(profile, iv.ID), payload, now, iv.End, now, report); err != nil {
@@ -735,6 +806,87 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 		}
 	}
 	return nil
+}
+
+// revisePrewarning refreshes a pending prewarning whose trigger provenance or
+// rendered facts changed after a revision. It never moves the due instant
+// backward into the past (a newly appearing trigger is not backdated) and never
+// replays an event with a committed accepted or uncertain decision.
+func (e *Evaluator) revisePrewarning(ctx context.Context, previous, revised Intent, now time.Time, report *Report) error {
+	if previous.SemanticSubject == "" {
+		// Work persisted without a semantic subject predates reliable quiet
+		// provenance. The approved cutover exception keeps its existing
+		// delivery rules, so a revision never rewrites its bounds.
+		return nil
+	}
+	if previous.NotBefore.Equal(revised.NotBefore) && previous.PayloadHash == revised.PayloadHash &&
+		previous.SemanticSubject == revised.SemanticSubject {
+		return nil
+	}
+	if revised.NotBefore.Before(previous.NotBefore) {
+		// A revision never backdates an already planned warning. An earlier
+		// newly appearing trigger keeps the original planned due instant; only
+		// the rendered facts and provenance are refreshed.
+		revised.NotBefore = previous.NotBefore
+	}
+	if e.rekey != nil {
+		outcome, err := e.rekey.RekeyPrewarning(ctx, previous, revised)
+		if err != nil {
+			return failStage("rekey prewarning", err)
+		}
+		if outcome == RekeySuperseded {
+			report.Cancelled++
+		}
+		return nil
+	}
+	// Without the atomic seam, cancel and re-create so the stored facts never
+	// keep a stale trigger; Insert revives the cancelled key.
+	if err := e.cancelKeys(ctx, []string{previous.DedupKey}, report); err != nil {
+		return err
+	}
+	inserted, err := e.intents.Insert(ctx, revised)
+	if err != nil {
+		return failStage("reinsert prewarning", err)
+	}
+	if inserted {
+		report.Created++
+	}
+	return nil
+}
+
+// pendingIntent returns the pending intent with key, if any.
+func pendingIntent(pending []Intent, key string) (Intent, bool) {
+	for _, intent := range pending {
+		if intent.DedupKey == key && intent.State == StatePending {
+			return intent, true
+		}
+	}
+	return Intent{}, false
+}
+
+// prewarningTrigger uses only a unique, same-scope immediately preceding
+// possible interval; otherwise the configured lead remains authoritative.
+func prewarningTrigger(observation observedInterval, observed map[string]observedInterval, lead time.Duration) (time.Time, string) {
+	iv := observation.interval
+	trigger, basis := iv.Start.Add(-lead), "configured_lead"
+	var yellow *model.Interval
+	for _, candidate := range observed {
+		prev, snapshot := candidate.interval, candidate.snapshot
+		if prev.Certainty != model.CertaintyPossible || !prev.End.Equal(iv.Start) ||
+			prev.Queue != iv.Queue || snapshot.Queue != observation.snapshot.Queue ||
+			snapshot.Source != observation.snapshot.Source || snapshot.Region != observation.snapshot.Region ||
+			snapshot.Operator != observation.snapshot.Operator {
+			continue
+		}
+		if yellow != nil {
+			return trigger, basis
+		}
+		yellow = &prev
+	}
+	if yellow != nil {
+		return yellow.Start.Add(5 * time.Minute), "yellow_plus_five"
+	}
+	return trigger, basis
 }
 
 func (e *Evaluator) changeIntents(ctx context.Context, profile Profile, index *snapshotIndex, observed map[string]observedInterval, view status.NowView, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
@@ -757,9 +909,13 @@ func (e *Evaluator) changeIntents(ctx context.Context, profile Profile, index *s
 			previous, hasPrevious = index.previous(label)
 		}
 		observedAt := current.Provenance.FirstObservedAt
+		revisionID := ""
 		if history, ok := histories[label]; ok {
 			if revision, found := currentRevision(history, current.Provenance.Digest); found {
 				observedAt = revision.ObservedAt
+				if revision.Seq > 0 {
+					revisionID = strconv.FormatInt(revision.Seq, 10)
+				}
 			}
 		}
 		suppressCatchup := quietCatchup(profile.Settings.Quiet, observedAt, now, e.kyiv)
@@ -788,6 +944,8 @@ func (e *Evaluator) changeIntents(ctx context.Context, profile Profile, index *s
 					DateLabel:      removed.DateLabel,
 					SnapshotDigest: current.Provenance.Digest,
 					Source:         current.Source,
+					RevisionID:     revisionID,
+					TriggerAt:      observedAt,
 					Change:         string(change.Kind),
 				}
 				payload.Text = e.renderCancellation(profile, item, current)
@@ -812,6 +970,8 @@ func (e *Evaluator) changeIntents(ctx context.Context, profile Profile, index *s
 				DateLabel:      next.DateLabel,
 				SnapshotDigest: current.Provenance.Digest,
 				Source:         current.Source,
+				RevisionID:     revisionID,
+				TriggerAt:      observedAt,
 				Change:         string(change.Kind),
 				CertaintyFrom:  certaintyOf(change.Previous),
 				CertaintyTo:    next.Certainty,
@@ -933,7 +1093,7 @@ func (e *Evaluator) restorationIntents(ctx context.Context, profile Profile, ind
 
 // --- tomorrow ---------------------------------------------------------------
 
-func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, index *snapshotIndex, label string, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
+func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, snapshots []model.Snapshot, index *snapshotIndex, label string, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
 	current, ok := index.latest(label)
 	if !ok || !freshData(current) {
 		return e.cancelTomorrow(ctx, pending, label, report)
@@ -945,10 +1105,16 @@ func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, index 
 	var previous model.Snapshot
 	var hasPrevious bool
 	previousPublished := false
+	observedAt := current.Provenance.FirstObservedAt
+	revisionID := ""
 	if history, ok := histories[label]; ok {
 		currentRev, found := currentRevision(history, current.Provenance.Digest)
 		if !found {
 			return nil
+		}
+		observedAt = currentRev.ObservedAt
+		if currentRev.Seq > 0 {
+			revisionID = strconv.FormatInt(currentRev.Seq, 10)
 		}
 		previous, hasPrevious = e.previousRevisionIn(profile, label, currentRev, history)
 		previousPublished = hasPrevious && isPublished(previous)
@@ -958,17 +1124,30 @@ func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, index 
 	}
 
 	if !previousPublished && profile.Settings.TomorrowPublication {
+		// The publication alert is the full /tomorrow coloured timeline,
+		// rendered from the shared presentation for tomorrow's resolved day.
+		day := e.resolver.Day(snapshots, profile.Queue, label)
 		payload := Payload{
 			DateLabel:      label,
 			SnapshotDigest: current.Provenance.Digest,
 			Source:         current.Source,
+			TriggerAt:      observedAt,
+			RevisionID:     revisionID,
 			State:          current.State,
 		}
 		payload.Intervals = e.itemsOf(current.Intervals)
-		payload.Text = e.renderTomorrowPublication(profile, label, current)
-		if err := e.enqueue(ctx, profile, KindTomorrowPublication, tomorrowPublicationKey(profile, label), payload, now, expiry, now, report); err != nil {
-			return err
+		parts, err := RenderTomorrowPublication(profile, day, e.kyiv)
+		if err != nil {
+			return failStage("render tomorrow publication", err)
 		}
+		if len(parts) == 1 {
+			payload.Text = parts[0]
+			if err := e.enqueue(ctx, profile, KindTomorrowPublication, tomorrowPublicationKey(profile, label), payload, now, expiry, now, report); err != nil {
+				return err
+			}
+			return nil
+		}
+		return e.freezePublication(ctx, profile, label, payload, parts, now, expiry, now, report)
 	}
 
 	if previousPublished && previous.Provenance.Digest != current.Provenance.Digest && profile.Settings.TomorrowRevision {
@@ -977,6 +1156,8 @@ func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, index 
 			DateLabel:      label,
 			SnapshotDigest: current.Provenance.Digest,
 			Source:         current.Source,
+			TriggerAt:      observedAt,
+			RevisionID:     revisionID,
 			State:          current.State,
 		}
 		payload.Intervals = e.itemsOf(current.Intervals)
@@ -1173,6 +1354,16 @@ func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key
 	if err != nil {
 		return failStage("build intent", err)
 	}
+	reserved, err := e.eventReserved(ctx, intent)
+	if err != nil {
+		return err
+	}
+	if reserved {
+		// A committed accepted or uncertain decision already exists for this
+		// semantic event under another deduplication key; the revision must
+		// not replay it.
+		return nil
+	}
 	inserted, err := e.intents.Insert(ctx, intent)
 	if err != nil {
 		return failStage("insert intent", err)
@@ -1181,6 +1372,20 @@ func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key
 		report.Created++
 	}
 	return nil
+}
+
+// eventReserved asks the optional semantic reservation seam whether an
+// accepted or uncertain decision already exists for the intent's event. Stores
+// without the seam keep the deduplication-key-only contract.
+func (e *Evaluator) eventReserved(ctx context.Context, intent Intent) (bool, error) {
+	if e.reserver == nil || intent.SemanticSubject == "" {
+		return false, nil
+	}
+	reserved, err := e.reserver.Reserved(ctx, intent.ProfileID, intent.Kind, intent.SemanticSubject)
+	if err != nil {
+		return false, failStage("check semantic reservation", err)
+	}
+	return reserved, nil
 }
 
 func (e *Evaluator) exists(ctx context.Context, key string) (bool, error) {

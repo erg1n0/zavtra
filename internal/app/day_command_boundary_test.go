@@ -35,19 +35,50 @@ VALUES ('miyinvertor','mykolaiv','mykolaivoblenergo',?,1,1,0,0)`, formatTime(las
 
 // seedDayBoundaryClearEmergency records a fresh verified-clear official
 // observation so Mykolaiv colors follow the schedule state in these tests
-// instead of failing closed on missing emergency evidence.
+// instead of failing closed on missing emergency evidence. The clear verdict
+// also needs both catalogue digests observed at the current clock.
 func seedDayBoundaryClearEmergency(t *testing.T, db *sql.DB, at time.Time) {
 	t.Helper()
-	if _, err := db.ExecContext(context.Background(), `
+	ctx := context.Background()
+	if _, err := db.ExecContext(ctx, `
 INSERT OR REPLACE INTO emergency_episodes(source_id,region_id,operator_id,state,episode_id,evidence_digest,version,updated_at)
 VALUES ('official','mykolaiv','mykolaivoblenergo','clear','','clear',1,?)`, formatTime(at.Add(24*time.Hour))); err != nil {
 		t.Fatalf("seed clear emergency evidence: %v", err)
 	}
-	if _, err := db.ExecContext(context.Background(), `
+	if _, err := db.ExecContext(ctx, `
 INSERT OR REPLACE INTO emergency_evidence(source_id,region_id,operator_id,state,gav_state,sgav_state,gav_digest,sgav_digest,evidence_digest,observed_at,first_observed_at,recorded_at)
 VALUES ('official','mykolaiv','mykolaivoblenergo','clear','clear','clear','clear','clear','clear',?,?,?)`,
 		formatTime(at.Add(24*time.Hour)), formatTime(at.Add(24*time.Hour)), formatTime(at.Add(24*time.Hour))); err != nil {
 		t.Fatalf("seed clear emergency observation: %v", err)
+	}
+	for _, kind := range []string{"gav", "sgav"} {
+		if _, err := db.ExecContext(ctx, `
+INSERT INTO snapshot_observations(source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at,last_observed_at)
+VALUES ('official','mykolaiv','mykolaivoblenergo',?,'primary','clear',?,?)
+ON CONFLICT(source_id,region_id,operator_id,queue_key,date_label,digest) DO UPDATE SET
+last_observed_at=excluded.last_observed_at`, kind, formatTime(at), formatTime(at)); err != nil {
+			t.Fatalf("seed clear catalogue %s observation: %v", kind, err)
+		}
+	}
+}
+
+// refreshDayBoundaryClearEmergency represents a successful official poll at
+// at: only the last fetch instants move, never the first observation, the
+// evidence, or the episode.
+func refreshDayBoundaryClearEmergency(t *testing.T, db *sql.DB, at time.Time) {
+	t.Helper()
+	for _, kind := range []string{"gav", "sgav"} {
+		result, err := db.ExecContext(context.Background(), `
+UPDATE snapshot_observations SET last_observed_at=?
+WHERE source_id='official' AND region_id='mykolaiv' AND operator_id='mykolaivoblenergo'
+AND queue_key=? AND date_label='primary' AND digest='clear'`, formatTime(at), kind)
+		if err != nil {
+			t.Fatalf("refresh clear catalogue %s observation: %v", kind, err)
+		}
+		count, err := result.RowsAffected()
+		if err != nil || count != 1 {
+			t.Fatalf("refresh clear catalogue %s rows = %d, %v", kind, count, err)
+		}
 	}
 }
 

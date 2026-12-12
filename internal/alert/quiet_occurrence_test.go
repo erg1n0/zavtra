@@ -19,10 +19,12 @@ func TestQuietMilestonesSpringGap(t *testing.T) {
 
 func TestQuietMilestonesResolvedBoundaries(t *testing.T) {
 	loc, err := time.LoadLocation("Europe/Kyiv")
-	if err != nil { t.Fatal(err) }
+	if err != nil {
+		t.Fatal(err)
+	}
 	cases := []struct {
-		name string
-		window QuietWindow
+		name       string
+		window     QuietWindow
 		start, end time.Time
 	}{
 		{"spring gap", QuietWindow{StartMinute: 210, EndMinute: 300},
@@ -39,7 +41,9 @@ func TestQuietMilestonesResolvedBoundaries(t *testing.T) {
 				t.Fatalf("pre boundary inside=%v occurrence=%+v, want %s–%s", inside, pre, tc.start, tc.end)
 			}
 			inside, _, _ = quietMilestones(tc.window, tc.start, loc, 5*time.Minute, 15*time.Minute)
-			if !inside { t.Fatal("exact start must be inside") }
+			if !inside {
+				t.Fatal("exact start must be inside")
+			}
 			inside, _, post := quietMilestones(tc.window, tc.end, loc, 5*time.Minute, 15*time.Minute)
 			if inside || post == nil || !post.start.Equal(tc.start) || !post.end.Equal(tc.end) {
 				t.Fatalf("exact end inside=%v post=%+v", inside, post)

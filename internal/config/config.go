@@ -168,6 +168,40 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	return cfg, nil
 }
 
+// Freshness carries the two deployment freshness thresholds the bot and the
+// operator preview share. It is duration-only: no token, session, or transport
+// value is read for it, so offline tools that must never load service secrets
+// can resolve the same thresholds as the deployment.
+type Freshness struct {
+	FetchRecency      time.Duration
+	MaxPublicationAge time.Duration
+}
+
+// LoadFreshness reads the deployment freshness thresholds from the process
+// environment.
+func LoadFreshness() (Freshness, error) {
+	return LoadFreshnessFrom(os.LookupEnv)
+}
+
+// LoadFreshnessFrom reads the freshness thresholds through lookup. Unset
+// variables keep the bot's defaults (15m fetch recency, 24h maximum
+// publication age); a malformed or non-positive value is a typed validation
+// error naming the variable, never a silent fallback to different defaults.
+func LoadFreshnessFrom(lookup LookupFunc) (Freshness, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	loader := &loader{lookup: lookup}
+	out := Freshness{
+		FetchRecency:      loader.duration(EnvFetchRecency, defaultFetchRecency),
+		MaxPublicationAge: loader.duration(EnvMaxPublicationAge, defaultMaxPublicationAge),
+	}
+	if len(loader.errs) > 0 {
+		return Freshness{}, errors.Join(loader.errs...)
+	}
+	return out, nil
+}
+
 type loader struct {
 	lookup LookupFunc
 	errs   []error

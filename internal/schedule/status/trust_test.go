@@ -172,6 +172,46 @@ func TestDayTrustAllowsOnlyFreshPublishedDays(t *testing.T) {
 	}
 }
 
+// TestNowTrustClearCoveredGate pins the expanded /now gate: a current power
+// gap is trusted on today's snapshot alone, the unmarked leading window and
+// published-empty days keep the previous-day gate, and emergency evidence
+// still suppresses every color.
+func TestNowTrustClearCoveredGate(t *testing.T) {
+	ref := trustSnapshotRef()
+	cases := []struct {
+		name      string
+		view      status.NowView
+		emergency status.EmergencyState
+		want      status.Trust
+	}{
+		{name: "current power gap is trusted without previous-day coverage", view: status.NowView{
+			State: model.StateScheduled, Snapshot: ref, ClearCovered: true,
+		}, emergency: status.EmergencyNotApplicable, want: status.TrustTrusted},
+		{name: "unmarked leading window stays unavailable", view: status.NowView{
+			State: model.StateScheduled, Snapshot: ref,
+		}, emergency: status.EmergencyNotApplicable, want: status.TrustUnavailable},
+		{name: "published-empty keeps its previous-day gate", view: status.NowView{
+			State: model.StateNoScheduledOutages, Snapshot: ref,
+		}, emergency: status.EmergencyNotApplicable, want: status.TrustUnavailable},
+		{name: "published-empty with previous-day coverage is trusted", view: status.NowView{
+			State: model.StateNoScheduledOutages, Snapshot: ref, PreviousDayCovered: true,
+		}, emergency: status.EmergencyNotApplicable, want: status.TrustTrusted},
+		{name: "active emergency suppresses a current power gap", view: status.NowView{
+			State: model.StateScheduled, Snapshot: ref, ClearCovered: true,
+		}, emergency: status.EmergencyActive, want: status.TrustEmergency},
+		{name: "unresolved emergency labels a retained power gap as history", view: status.NowView{
+			State: model.StateScheduled, Snapshot: ref, ClearCovered: true,
+		}, emergency: status.EmergencyUnresolved, want: status.TrustHistorical},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := status.NowTrust(tc.view, tc.emergency); got != tc.want {
+				t.Fatalf("NowTrust = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
 func TestRegionalEmergencyUsesOnlyActiveEvidence(t *testing.T) {
 	if !status.RegionalEmergency(status.EmergencyActive) {
 		t.Fatal("active evidence did not select the regional warning")

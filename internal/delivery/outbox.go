@@ -20,11 +20,14 @@ import (
 	"log/slog"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/store"
+	"energy-mk/internal/telegram"
 )
 
 // DB is the subset of database/sql used by this package. *sql.DB satisfies it.
@@ -69,6 +72,9 @@ type EnqueueRequest struct {
 	PayloadHash string
 	NotBefore   time.Time
 	ExpiresAt   time.Time
+	// PlannedFacts contains the producer's immutable evaluation snapshot.
+	// Nil retains the legacy version-0 path until that producer is migrated.
+	PlannedFacts *store.PlannedFacts
 
 	// RequiresFreshSchedule revalidates schedule-derived intents at dispatch.
 	RequiresFreshSchedule bool
@@ -172,47 +178,66 @@ func (c Config) normalized() Config {
 	return c
 }
 
+// BoundaryVerdict is the send-start revalidation outcome for a frozen quiet
+// view. Eligible means the frozen view still holds. Superseded means newer
+// schedule evidence replaced the revisions the attempt was frozen against, so
+// the attempt is obsolete and terminates as cancelled instead of being
+// suppressed as ineligible.
+type BoundaryVerdict struct {
+	Eligible   bool
+	Superseded bool
+}
+
 // BoundaryGuard revalidates a frozen quiet view in the send-start transaction.
 type BoundaryGuard interface {
-	CheckBoundary(context.Context, *sql.Tx, BoundaryRequest) (bool, error)
+	CheckBoundary(context.Context, *sql.Tx, BoundaryRequest) (BoundaryVerdict, error)
 }
 
 type BoundaryRequest struct {
-	UserID identity.UserID
-	ChatID identity.ChatID
+	UserID                       identity.UserID
+	ChatID                       identity.ChatID
 	ProfileID, SourceID, Payload string
-	Now time.Time
+	Now                          time.Time
 }
 
 // Options configures an Outbox.
 type Options struct {
-	Clock      clock.Clock
-	Sender     Sender
-	Recipients RecipientState
-	Schedule   ScheduleValidity
-	Batch      BatchHook
-	Boundary BoundaryGuard
-	Logger     *slog.Logger
-	Config     Config
-	Pacer      Pacer
-	Owner      string
-	Jitter     func() float64
+	Clock          clock.Clock
+	Sender         Sender
+	Recipients     RecipientState
+	Schedule       ScheduleValidity
+	StrictSchedule StrictScheduleValidity
+	AttemptStatus  AttemptStatusRenderer
+	Batch          BatchHook
+	Boundary       BoundaryGuard
+	Digests        DigestFreshness
+	Publications   PublicationFreshness
+	Logger         *slog.Logger
+	Config         Config
+	Pacer          Pacer
+	Owner          string
+	Jitter         func() float64
 }
 
 // Outbox is the durable delivery path.
 type Outbox struct {
-	db         DB
-	clock      clock.Clock
-	sender     Sender
-	recipients RecipientState
-	schedule   ScheduleValidity
-	batch      BatchHook
-	boundary   BoundaryGuard
-	log        *slog.Logger
-	cfg        Config
-	pacer      Pacer
-	owner      string
-	jitter     func() float64
+	db             DB
+	clock          clock.Clock
+	sender         Sender
+	recipients     RecipientState
+	schedule       ScheduleValidity
+	strictSchedule StrictScheduleValidity
+	attemptStatus  AttemptStatusRenderer
+	batch          BatchHook
+	boundary       BoundaryGuard
+	digests        DigestFreshness
+	publications   PublicationFreshness
+	log            *slog.Logger
+	cfg            Config
+	pacer          Pacer
+	owner          string
+	jitter         func() float64
+	refreshes      *scheduleRefreshCoordinator
 }
 
 // NewOutbox validates collaborators and returns an outbox.
@@ -252,18 +277,23 @@ func NewOutbox(db DB, opts Options) (*Outbox, error) {
 		jitter = randFloat
 	}
 	return &Outbox{
-		db:         db,
-		clock:      now,
-		sender:     opts.Sender,
-		recipients: opts.Recipients,
-		schedule:   opts.Schedule,
-		batch:      opts.Batch,
-		boundary:   opts.Boundary,
-		log:        logger,
-		cfg:        cfg,
-		pacer:      pacer,
-		owner:      owner,
-		jitter:     jitter,
+		db:             db,
+		clock:          now,
+		sender:         opts.Sender,
+		recipients:     opts.Recipients,
+		schedule:       opts.Schedule,
+		strictSchedule: opts.StrictSchedule,
+		attemptStatus:  opts.AttemptStatus,
+		batch:          opts.Batch,
+		boundary:       opts.Boundary,
+		digests:        opts.Digests,
+		publications:   opts.Publications,
+		log:            logger,
+		cfg:            cfg,
+		pacer:          pacer,
+		owner:          owner,
+		jitter:         jitter,
+		refreshes:      newScheduleRefreshCoordinator(),
 	}, nil
 }
 
@@ -278,6 +308,20 @@ type intentPayload struct {
 	DisableNotification   bool        `json:"disable_notification,omitempty"`
 	// BatchID binds a fixed-window digest intent to its generation.
 	BatchID int64 `json:"batch_id,omitempty"`
+	// FrozenRoot is the root intent id (for example the accepted batch:<id>
+	// digest root) a frozen continuation part belongs to. Send-start
+	// freshness checks compare against its creation.
+	FrozenRoot string `json:"frozen_root,omitempty"`
+	// Frozen identity fields, persisted by the app bridge on frozen
+	// continuation parts and decoded here for send-start freshness checks.
+	// They are diagnostic and identity inputs only; delivery never writes
+	// them back.
+	Region         string `json:"region,omitempty"`
+	Operator       string `json:"operator,omitempty"`
+	Queue          string `json:"queue,omitempty"`
+	DateLabel      string `json:"date_label,omitempty"`
+	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	Source         string `json:"source,omitempty"`
 }
 
 func (p intentPayload) encode() (string, error) {
@@ -330,9 +374,8 @@ func validateEnqueue(request EnqueueRequest) (EnqueueRequest, error) {
 	return request, nil
 }
 
-// Enqueue persists an intent and its delivery row in one transaction. A
-// duplicate key is suppressed: the existing intent is untouched and the
-// suppression is recorded once in the audit log.
+// Enqueue persists an intent and its delivery row in one transaction. Duplicate
+// keys leave the existing intent and its diagnostic facts untouched.
 func (o *Outbox) Enqueue(ctx context.Context, request EnqueueRequest) (EnqueueResult, error) {
 	request, err := validateEnqueue(request)
 	if err != nil {
@@ -363,12 +406,31 @@ func (o *Outbox) Enqueue(ctx context.Context, request EnqueueRequest) (EnqueueRe
 	}
 	result := EnqueueResult{IntentID: intentID}
 	transactionErr := store.WithTx(ctx, o.sqlDB(), func(tx *sql.Tx) error {
+		if request.PlannedFacts != nil {
+			duplicate, err := store.InsertPlannedIntentTx(ctx, tx, request.Key, store.FrozenIntent{
+				IntentID: intentID, DeliveryID: deliveryID,
+				UserID: int64(request.UserID), ChatID: int64(request.ChatID),
+				ProfileID: request.ProfileID, Kind: request.Kind, Payload: payload,
+				PayloadHash: request.PayloadHash, NotBefore: request.NotBefore.UTC().Format(time.RFC3339Nano),
+				ExpiresAt: formatTime(request.ExpiresAt), CreatedAt: formatTime(now),
+			}, *request.PlannedFacts)
+			if err != nil {
+				return err
+			}
+			result.Duplicate = duplicate
+			if duplicate {
+				if err := tx.QueryRowContext(ctx, `SELECT id FROM intents WHERE dedup_key = ?`, request.Key).Scan(&result.IntentID); err != nil {
+					return fmt.Errorf("read duplicate intent: %w", store.Translate(err))
+				}
+			}
+			return nil
+		}
 		inserted, err := tx.ExecContext(ctx, `
 INSERT INTO intents(id,dedup_key,user_id,profile_id,kind,payload,payload_hash,state,not_before,expires_at,created_at,updated_at)
 VALUES (?,?,?,?,?,?,?,'pending',?,?,?,?)
 ON CONFLICT(dedup_key) DO NOTHING`,
 			intentID, request.Key, int64(request.UserID), nullableString(request.ProfileID), request.Kind,
-			payload, request.PayloadHash, formatTime(request.NotBefore), formatTime(request.ExpiresAt),
+			payload, request.PayloadHash, request.NotBefore.UTC().Format(time.RFC3339Nano), formatTime(request.ExpiresAt),
 			formatTime(now), formatTime(now))
 		if err != nil {
 			return fmt.Errorf("insert intent: %w", store.Translate(err))
@@ -381,9 +443,6 @@ ON CONFLICT(dedup_key) DO NOTHING`,
 			result.Duplicate = true
 			if err := tx.QueryRowContext(ctx, `SELECT id FROM intents WHERE dedup_key = ?`, request.Key).Scan(&result.IntentID); err != nil {
 				return fmt.Errorf("read duplicate intent: %w", store.Translate(err))
-			}
-			if err := store.Append(ctx, tx, "system", "delivery_duplicate", "suppressed", ""); err != nil {
-				return err
 			}
 			return nil
 		}
@@ -423,18 +482,19 @@ func (o *Outbox) cancelWhere(ctx context.Context, where string, args ...any) (bo
 // so a claim that wins the pending→cancelled transition leaves both the
 // delivery and its generation untouched.
 func (o *Outbox) cancelPending(ctx context.Context, where string, args ...any) (int, error) {
-	rows, err := o.db.QueryContext(ctx, `SELECT id, dedup_key FROM intents WHERE state='pending' AND `+where, args...)
+	rows, err := o.db.QueryContext(ctx, `SELECT id, dedup_key, kind FROM intents WHERE state='pending' AND `+where, args...)
 	if err != nil {
 		return 0, fmt.Errorf("find cancellable intents: %w", store.Translate(err))
 	}
 	type candidate struct {
-		id  string
-		key string
+		id   string
+		key  string
+		kind string
 	}
 	var candidates []candidate
 	for rows.Next() {
 		var entry candidate
-		if err := rows.Scan(&entry.id, &entry.key); err != nil {
+		if err := rows.Scan(&entry.id, &entry.key, &entry.kind); err != nil {
 			rows.Close()
 			return 0, fmt.Errorf("scan cancellable intent: %w", err)
 		}
@@ -447,7 +507,7 @@ func (o *Outbox) cancelPending(ctx context.Context, where string, args ...any) (
 	rows.Close()
 	count := 0
 	for _, entry := range candidates {
-		cancelled, err := o.cancelCandidate(ctx, entry.id, entry.key)
+		cancelled, err := o.cancelCandidate(ctx, entry.id, entry.key, entry.kind, "cancelled_at_dispatch")
 		if err != nil {
 			return count, err
 		}
@@ -463,11 +523,13 @@ func (o *Outbox) cancelPending(ctx context.Context, where string, args ...any) (
 // claim that changed the intent state after the candidate scan makes the
 // guarded transition match no row, so nothing, including the generation, is
 // touched.
-func (o *Outbox) cancelCandidate(ctx context.Context, intentID, key string) (bool, error) {
+func (o *Outbox) cancelCandidate(ctx context.Context, intentID, key, kind string, reason store.ReasonCode) (bool, error) {
 	nowText := formatTime(o.now())
 	cancelled := false
+	var deliveryID string
+	var successors frozenCancellation
 	err := o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `UPDATE intents SET state='cancelled', updated_at=? WHERE id=? AND state='pending'`, nowText, intentID)
+		update, err := tx.ExecContext(ctx, `UPDATE intents SET state='cancelled', updated_at=? WHERE id=? AND state='pending' AND send_started_at IS NULL AND EXISTS (SELECT 1 FROM deliveries WHERE intent_id=intents.id AND state='pending')`, nowText, intentID)
 		if err != nil {
 			return fmt.Errorf("cancel intent: %w", store.Translate(err))
 		}
@@ -478,7 +540,8 @@ func (o *Outbox) cancelCandidate(ctx context.Context, intentID, key string) (boo
 		if affected == 0 {
 			return nil
 		}
-		if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET state='cancelled', claimed_by=NULL, claimed_until=NULL, updated_at=? WHERE intent_id=? AND state='pending'`, nowText, intentID); err != nil {
+		err = tx.QueryRowContext(ctx, `UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?, terminal_reason_code=?, terminal_description_version=1, retry_disposition='not_retryable_before_send', claimed_by=NULL, claimed_until=NULL, next_attempt_at=NULL, updated_at=? WHERE intent_id=? AND state='pending' RETURNING id`, nowText, string(reason), nowText, intentID).Scan(&deliveryID)
+		if err != nil {
 			return fmt.Errorf("cancel delivery: %w", store.Translate(err))
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET state='cancelled', updated_at=? WHERE intent_id=? AND state='pending'`, nowText, intentID); err != nil {
@@ -489,7 +552,14 @@ func (o *Outbox) cancelCandidate(ctx context.Context, intentID, key string) (boo
 		}
 		// A cancel is provably unsent, so a held duplicate waiting on this
 		// intent is released to normal gating instead of staying stuck.
-		if err := o.resolveHeldIntents(ctx, tx, intentID, "cancelled"); err != nil {
+		if _, err := o.resolveHeldIntents(ctx, tx, intentID, "cancelled"); err != nil {
+			return err
+		}
+		// An explicit cancellation of a frozen part is a predecessor
+		// terminal outcome: later parts of the same ordered group are
+		// cancelled in this same transaction.
+		successors, err = o.cancelFrozenSuccessors(ctx, tx, claimed{Key: key, Kind: kind}, "cancelled")
+		if err != nil {
 			return err
 		}
 		cancelled = true
@@ -498,6 +568,10 @@ func (o *Outbox) cancelCandidate(ctx context.Context, intentID, key string) (boo
 	if err != nil {
 		return false, err
 	}
+	if cancelled {
+		o.emitTerminalSkip(ctx, claimed{DeliveryID: deliveryID, Kind: kind}, 0, "cancelled", string(reason))
+	}
+	_ = o.drainFrozenSuccessors(ctx, successors)
 	return cancelled, nil
 }
 
@@ -592,6 +666,7 @@ type claimed struct {
 	Payload    intentPayload
 	NotBefore  time.Time
 	ExpiresAt  time.Time
+	sendErr    error
 }
 
 // Result describes one processed delivery.
@@ -600,6 +675,8 @@ type Result struct {
 	State         string
 	Attempts      int
 	Class         Class
+	Reason        string
+	Failure       ScheduleFailure
 	Retried       bool
 	DeferredUntil time.Time
 }
@@ -616,11 +693,43 @@ type Batch struct {
 }
 
 // ProcessOnce dispatches up to BatchSize due deliveries in deterministic
-// order. It is the seam used by tests and by Run's worker loop.
+// order. It is the seam used by tests and by serialized callers of the outbox.
+//
+// When called directly and the context is already cancelled before a claim,
+// ProcessOnce cancels unclaimed continuation parts of ordered frozen groups
+// before returning. Run's workers use processOnce without that cleanup so it
+// cannot race a send from another worker; Run performs it after every worker
+// has stopped.
 func (o *Outbox) ProcessOnce(ctx context.Context) (Batch, error) {
+	return o.processOnce(ctx, true)
+}
+
+// processOnce is ProcessOnce with the shutdown cleanup made optional. Run's
+// workers pass false: a worker that observes cancellation mid-pass must not
+// cancel continuations while another worker may still be sending. Run performs
+// that cleanup once every worker has stopped.
+func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, error) {
 	var batch Batch
 	for range o.cfg.BatchSize {
 		if err := ctx.Err(); err != nil {
+			if !cleanOnShutdown {
+				return batch, err
+			}
+			// A shutdown between claims leaves no in-flight attempt to
+			// release, so the unclaimed continuation parts of an ordered
+			// frozen group are cancelled here instead of resuming after
+			// restart.
+			return batch, errors.Join(err, o.CancelShutdownContinuations(ctx))
+		}
+		// Resume interrupted bounded cleanups before claiming new work so a
+		// failed later chunk is retried by the ordinary delivery loop.
+		if _, err := o.reconcileActivation(ctx); err != nil {
+			return batch, err
+		}
+		if err := o.reconcileHeldIntents(ctx); err != nil {
+			return batch, err
+		}
+		if err := o.reconcileFrozenSuccessors(ctx); err != nil {
 			return batch, err
 		}
 		item, ok, err := o.claim(ctx)
@@ -654,10 +763,17 @@ func (o *Outbox) ProcessOnce(ctx context.Context) (Batch, error) {
 }
 
 // Run recovers interrupted attempts, then dispatches until ctx ends. A clean
-// shutdown returns nil.
+// shutdown returns nil. Once every worker has stopped, and therefore no send
+// is in flight, Run cancels unclaimed continuation parts of ordered frozen
+// groups so an idle or between-pass shutdown cannot resume them after restart.
+// A cleanup failure is returned even when the shutdown context ended with
+// context.Canceled, while a deadline remains matchable through errors.Is.
 func (o *Outbox) Run(ctx context.Context) error {
 	if _, err := o.Recover(ctx); err != nil {
-		return err
+		if ctx.Err() == nil {
+			return err
+		}
+		return errors.Join(err, o.CancelShutdownContinuations(ctx))
 	}
 	var wait sync.WaitGroup
 	for range o.cfg.Workers {
@@ -668,10 +784,11 @@ func (o *Outbox) Run(ctx context.Context) error {
 		}()
 	}
 	wait.Wait()
+	cleanupErr := o.CancelShutdownContinuations(ctx)
 	if err := ctx.Err(); err != nil && !errors.Is(err, context.Canceled) {
-		return err
+		return errors.Join(err, cleanupErr)
 	}
-	return nil
+	return cleanupErr
 }
 
 func (o *Outbox) worker(ctx context.Context) {
@@ -679,7 +796,7 @@ func (o *Outbox) worker(ctx context.Context) {
 		if err := ctx.Err(); err != nil {
 			return
 		}
-		if _, err := o.ProcessOnce(ctx); err != nil {
+		if _, err := o.processOnce(ctx, false); err != nil {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
@@ -697,7 +814,8 @@ func (o *Outbox) worker(ctx context.Context) {
 // delivery for the same user or chat. Claiming is atomic, so two workers never
 // send to one chat at once.
 func (o *Outbox) claim(ctx context.Context) (claimed, bool, error) {
-	now := o.now()
+	dueNow := o.clock.Now().UTC()
+	now := dueNow.Truncate(time.Second)
 	var item claimed
 	token, err := o.newClaimToken()
 	if err != nil {
@@ -709,26 +827,39 @@ func (o *Outbox) claim(ctx context.Context) (claimed, bool, error) {
 		if tx == nil {
 			return fmt.Errorf("delivery: database does not support transactions")
 		}
+		// Persisted not_before values are UTC RFC3339 with optional fractional
+		// seconds. Normalize their fractional part to nine digits before the
+		// text comparison; RFC3339Nano's variable precision is not lexically
+		// ordered against a whole-second timestamp.
 		row := tx.QueryRowContext(ctx, `
 SELECT d.id, d.intent_id, i.dedup_key, d.user_id, d.chat_id, COALESCE(i.profile_id,''), i.kind, i.payload, i.not_before, i.expires_at, COALESCE(i.source_id,''), i.source_epoch
 FROM deliveries d
 JOIN intents i ON i.id = d.intent_id
 WHERE d.state = 'pending' AND i.state = 'pending'
   AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
-  AND i.not_before <= ?
+  AND (substr(i.not_before, 1, 19) || '.' ||
+       substr(replace(substr(i.not_before, 21), 'Z', '') || '000000000', 1, 9)) <= ?
   AND (
-	i.kind NOT IN ('quiet_prewindow','quiet_postwindow') OR i.dedup_key NOT LIKE 'frozen:%'
+	i.dedup_key NOT LIKE 'frozen:%'
 	OR NOT EXISTS (
 		SELECT 1 FROM intents earlier
 		WHERE earlier.dedup_key >= substr(i.dedup_key, 1, length(i.dedup_key) - 10)
 		  AND earlier.dedup_key < i.dedup_key
 		  AND earlier.state IN ('pending','processing','sending','held')
 	))
+  AND (i.dedup_key NOT LIKE 'frozen:6469676573742d67726f75707c%'
+       AND i.dedup_key NOT LIKE 'frozen:746f6d7075622d67726f75707c%'
+       OR NOT EXISTS (
+		SELECT 1 FROM intents earlier
+		WHERE earlier.dedup_key >= substr(i.dedup_key, 1, length(i.dedup_key) - 10)
+		  AND earlier.dedup_key < i.dedup_key
+		  AND earlier.state IN ('cancelled','failed','blocked','skipped','expired','uncertain')
+	))
   AND NOT EXISTS (
 	SELECT 1 FROM deliveries other WHERE other.state = 'in_flight'
 	AND (other.user_id = d.user_id OR other.chat_id = d.chat_id))
 ORDER BY i.created_at ASC, i.id ASC
-LIMIT 1`, formatTime(now), formatTime(now))
+LIMIT 1`, formatTime(now), dueNow.Format("2006-01-02T15:04:05.000000000"))
 		if err := row.Scan(&item.DeliveryID, &item.IntentID, &item.Key, &item.UserID, &item.ChatID,
 			&item.ProfileID, &item.Kind, &payloadRaw, &notBefore, &expiresAt, &item.SourceID, &item.SourceEpoch); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -763,9 +894,8 @@ WHERE id=? AND state='pending'`, token, formatTime(now.Add(o.cfg.ClaimTTL)), for
 	payload, err := decodePayload(payloadRaw)
 	if err != nil {
 		// A corrupt payload can never be sent; fail the delivery terminally.
-		o.log.ErrorContext(ctx, "delivery payload unreadable",
-			"intent_key", item.Key, "attempt", 0, "error_class", string(ClassPermanent))
-		if err := o.finishTerminal(ctx, item, "failed", 0, ClassPermanent, 0, ""); err != nil {
+		// The committed terminal transition owns the single diagnostic record.
+		if err := o.finishPreflight(ctx, item, "failed", 0, "malformed_payload"); err != nil {
 			return claimed{}, false, err
 		}
 		return claimed{}, false, nil
@@ -784,10 +914,36 @@ var errNoClaim = errors.New("no delivery claim")
 // uncertain). The recorded outcome stands and must not be overwritten.
 var errClaimLost = errors.New("delivery claim lost")
 
+// DiagnosticStorageError reports a failure to persist pre-transport delivery
+// evidence. The transport must not be called when this error is returned.
+type DiagnosticStorageError struct{ Err error }
+
+func (e *DiagnosticStorageError) Error() string {
+	return "delivery diagnostic storage: " + e.Err.Error()
+}
+func (e *DiagnosticStorageError) Unwrap() error           { return e.Err }
+func (*DiagnosticStorageError) DiagnosticStorageFailure() {}
+
+// SettlementError reports failure to persist an observed transport outcome.
+// The transport must not be repeated in response to this error.
+type SettlementError struct{ Err error }
+
+func (e *SettlementError) Error() string    { return "delivery settlement: " + e.Err.Error() }
+func (e *SettlementError) Unwrap() error    { return e.Err }
+func (*SettlementError) SettlementFailure() {}
+
+func settlementError(err error) error {
+	if err == nil {
+		return nil
+	}
+	return &SettlementError{Err: err}
+}
+
 // dispatch gates and performs one claimed attempt.
 func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 	now := o.now()
 	result := Result{IntentKey: item.Key}
+	defer o.refreshes.forget(item.ClaimToken)
 
 	recipient, err := o.recipients.Recipient(ctx, item.UserID, item.ProfileID)
 	if err != nil {
@@ -796,13 +952,26 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 	rules := DispatchRules{ExpiresAt: item.ExpiresAt, Quiet: item.Payload.Quiet, Emergency: item.Payload.Emergency}
 	verdict := Decide(now, rules, recipient, o.cfg.Location)
 
-	if verdict.Action == ActionSend && item.Payload.RequiresFreshSchedule && o.schedule != nil {
-		usable, err := o.schedule.ScheduleUsable(ctx, item.ProfileID)
-		if err != nil {
-			return result, fmt.Errorf("revalidate schedule for intent %s: %w", item.Key, err)
-		}
-		if !usable {
-			verdict = Verdict{Action: ActionCancel, Reason: "stale_schedule"}
+	if verdict.Action == ActionSend && item.Payload.RequiresFreshSchedule {
+		switch {
+		case o.strictSchedule != nil:
+			if err := o.refreshScheduleIfStale(ctx, item, refreshBeforePacing); err != nil {
+				if errors.Is(err, errClaimLost) {
+					return o.lostClaimResult(ctx, item)
+				}
+				failure := failureOf(err)
+				skipped, skipErr := o.skipClaim(ctx, item, 0, string(failure))
+				skipped.Failure = failure
+				return skipped, skipErr
+			}
+		case o.schedule != nil:
+			usable, err := o.schedule.ScheduleUsable(ctx, item.ProfileID)
+			if err != nil {
+				return result, fmt.Errorf("revalidate schedule for intent %s: %w", item.Key, err)
+			}
+			if !usable {
+				verdict = Verdict{Action: ActionCancel, Reason: "stale_schedule"}
+			}
 		}
 	}
 
@@ -821,7 +990,7 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 		return result, nil
 	case ActionExpire:
 		result.State = "expired"
-		return result, o.finishTerminal(ctx, item, "expired", 0, "", 0, verdict.Reason)
+		return result, o.finishPreflight(ctx, item, "expired", 0, verdict.Reason)
 	case ActionBlock:
 		if err := o.finishBlocked(ctx, item, 0, "recipient_blocked"); err != nil {
 			if errors.Is(err, errClaimLost) {
@@ -833,10 +1002,10 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 		return result, nil
 	case ActionCancel:
 		result.State = "cancelled"
-		return result, o.finishTerminal(ctx, item, "cancelled", 0, "", 0, verdict.Reason)
+		return result, o.finishPreflight(ctx, item, "cancelled", 0, verdict.Reason)
 	default:
 		result.State = "skipped"
-		return result, o.finishTerminal(ctx, item, "skipped", 0, "", 0, verdict.Reason)
+		return result, o.finishPreflight(ctx, item, "skipped", 0, verdict.Reason)
 	}
 }
 
@@ -865,7 +1034,7 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 		if errors.Is(err, errClaimLost) {
 			return o.lostClaimResult(ctx, item)
 		}
-		return result, err
+		return result, &DiagnosticStorageError{Err: err}
 	}
 
 	if err := o.pacer.Wait(ctx, item.ChatID); err != nil {
@@ -874,7 +1043,7 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 			if errors.Is(releaseErr, errClaimLost) {
 				return o.lostClaimResult(ctx, item)
 			}
-			return result, releaseErr
+			return result, errors.Join(err, releaseErr)
 		}
 		result.State = "cancelled"
 		return result, nil
@@ -892,12 +1061,27 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 		return o.skipClaim(ctx, item, attempt, verdict.Reason)
 	}
 
+	// Pacing may have consumed the strict freshness window. Allow exactly one
+	// coalesced refresh outside any transaction, then rely on the final
+	// send-start transaction to revalidate the evidence and every live fence.
+	if err := o.refreshScheduleIfStale(ctx, item, refreshAfterPacing); err != nil {
+		if errors.Is(err, errClaimLost) {
+			return o.lostClaimResult(ctx, item)
+		}
+		failure := failureOf(err)
+		skipped, skipErr := o.skipClaim(ctx, item, attempt, string(failure))
+		skipped.Failure = failure
+		return skipped, skipErr
+	}
+
 	text := item.Payload.Text
+	var prepared BatchPrepare
 	if batchID, isBatch := batchIdentity(item); isBatch {
 		if o.batch == nil {
 			return o.skipClaim(ctx, item, attempt, "batch_hook_missing")
 		}
-		prepared, err := o.prepareBatch(ctx, item, batchID)
+		var err error
+		prepared, err = o.prepareBatch(ctx, item, batchID)
 		if err != nil {
 			return result, err
 		}
@@ -910,15 +1094,27 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 	}
 
 	// Durable send-start. Content and digest preparation are complete; this
-	// guarded transition is the last step before the transport call, so an
-	// activation commit that wins the race leaves no row to start and no send.
-	started, err := o.commitSendStart(ctx, item)
+	// guarded transaction revalidates the live claim, epoch, gates and strict
+	// schedule evidence as the last step before the transport call, so an
+	// activation or eligibility change that wins the race leaves no send.
+	decision, err := o.commitSendStart(ctx, item)
 	if err != nil {
-		return result, err
+		if errors.Is(err, errClaimLost) {
+			return o.lostClaimResult(ctx, item)
+		}
+		return result, &DiagnosticStorageError{Err: err}
 	}
-	if !started {
-		result.State = "cancelled"
-		return result, o.finishTerminal(ctx, item, "cancelled", attempt, "", 0, "source_switch")
+	if !decision.Allowed {
+		if decision.Cancel || decision.Failure == ScheduleFailureSourceEpochChanged {
+			result.State = "cancelled"
+			return result, o.finishPreflight(ctx, item, "cancelled", attempt, decision.Reason)
+		}
+		skipped, skipErr := o.skipClaim(ctx, item, attempt, decision.Reason)
+		skipped.Failure = decision.Failure
+		return skipped, skipErr
+	}
+	if decision.Text != "" {
+		text = decision.Text
 	}
 
 	sendCtx, cancel := context.WithTimeout(ctx, o.cfg.SendTimeout)
@@ -931,16 +1127,17 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 	cancel()
 
 	if sendErr == nil {
-		if err := o.finishSent(ctx, item, attempt, outcome.MessageID); err != nil {
+		if err := o.finishSent(ctx, item, attempt, outcome.MessageID, prepared); err != nil {
 			if errors.Is(err, errClaimLost) {
 				return o.lostClaimResult(ctx, item)
 			}
-			return result, err
+			return result, settlementError(err)
 		}
 		result.State = "sent"
 		return result, nil
 	}
 
+	item.sendErr = sendErr
 	class, retryAfter := Classify(sendErr)
 	result.Class = class
 	if class.Retryable() && used+1 < o.cfg.MaxAttempts {
@@ -950,7 +1147,7 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 		}
 		state, err := o.finishRetry(ctx, item, attempt, class, retryAfter, delay)
 		if err != nil {
-			return result, err
+			return result, settlementError(err)
 		}
 		result.State = state
 		if state == "pending" {
@@ -973,11 +1170,11 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 			if errors.Is(err, errClaimLost) {
 				return o.lostClaimResult(ctx, item)
 			}
-			return result, err
+			return result, settlementError(err)
 		}
 		return result, nil
 	}
-	return result, o.finishTerminal(ctx, item, terminal, attempt, class, retryAfter, string(class))
+	return result, settlementError(o.finishTerminal(ctx, item, terminal, attempt, class, retryAfter, string(class)))
 }
 
 // recheckEligibility re-reads the persisted intent and delivery state and the
@@ -1024,45 +1221,7 @@ WHERE d.id = ? AND d.claimed_by = ?`,
 // token, matches no row, so no attempt, intent, ledger, digest, or held
 // duplicate is touched and the recorded outcome stands.
 func (o *Outbox) skipIneligible(ctx context.Context, item claimed, attempt int, reason string) error {
-	now := o.now()
-	err := o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='skipped', claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE id=? AND state='in_flight' AND claimed_by=?`,
-			formatTime(now), item.DeliveryID, item.ClaimToken)
-		if err != nil {
-			return fmt.Errorf("skip delivery: %w", store.Translate(err))
-		}
-		affected, err := update.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count skipped delivery: %w", err)
-		}
-		if affected == 0 {
-			return errClaimLost
-		}
-		if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, "cancelled", "", 0, now); err != nil {
-			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='skipped', updated_at=? WHERE id=? AND state='processing'`,
-			formatTime(now), item.IntentID); err != nil {
-			return fmt.Errorf("skip intent: %w", store.Translate(err))
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE announcement_recipients SET state='skipped', updated_at=? WHERE intent_id=? AND state='pending'`,
-			formatTime(now), item.IntentID); err != nil {
-			return fmt.Errorf("skip announcement ledger row: %w", store.Translate(err))
-		}
-		if err := o.closeBatch(ctx, tx, item, "skipped"); err != nil {
-			return err
-		}
-		return o.resolveHeldIntents(ctx, tx, item.IntentID, "skipped")
-	})
-	if err != nil {
-		return err
-	}
-	o.log.InfoContext(ctx, "delivery terminal skip",
-		"intent_key", item.Key, "attempt", attempt, "delivery_state", "skipped", "kind", item.Kind, "reason", reason)
-	return nil
+	return o.finishPreflight(ctx, item, "skipped", attempt, reason)
 }
 
 // skipClaim closes an ineligible claimed attempt and reports the state that
@@ -1103,11 +1262,12 @@ type interrupted struct {
 	deliveryID string
 	intentID   string
 	key        string
+	kind       string
 	claimedBy  string
 }
 
-// Recover classifies attempts interrupted by a process stop. Their outcome is
-// indeterminate, so they are settled as terminal uncertain and never replayed.
+// Recover releases durably scheduled retries and classifies other interrupted
+// attempts as terminal uncertain, without repeating an ambiguous transport call.
 // The selection is only a candidate list: each attempt is claimed again inside
 // its recovery transaction, so an attempt that a live worker settled after the
 // selection (for example a retry it proved undelivered) keeps that outcome.
@@ -1130,8 +1290,15 @@ func (o *Outbox) Recover(ctx context.Context) (int, error) {
 			continue
 		}
 		settled++
-		o.log.ErrorContext(ctx, "delivery attempt uncertain after restart",
-			"intent_key", entry.key, "attempt", attempt, "error_class", string(ClassCrashInFlight))
+		logging.EmitContext(ctx, o.log, slog.LevelError, logging.MsgDeliveryRestartUncertain,
+			logging.Component(logging.ComponentDelivery),
+			logging.Stage("classify"),
+			logging.DeliveryID(entry.deliveryID),
+			logging.Attempt(attempt),
+			logging.ErrorClass(string(ClassCrashInFlight)),
+			logging.DeliveryState("uncertain"),
+			logging.Kind(entry.kind),
+			logging.Reason("restart"))
 	}
 	return settled, nil
 }
@@ -1140,7 +1307,7 @@ func (o *Outbox) Recover(ctx context.Context) (int, error) {
 // claim each was selected under.
 func (o *Outbox) selectInterrupted(ctx context.Context) ([]interrupted, error) {
 	rows, err := o.db.QueryContext(ctx, `
-SELECT d.id, d.intent_id, i.dedup_key, COALESCE(d.claimed_by,'')
+SELECT d.id, d.intent_id, i.dedup_key, i.kind, COALESCE(d.claimed_by,'')
 FROM deliveries d JOIN intents i ON i.id = d.intent_id
 WHERE d.state = 'in_flight'`)
 	if err != nil {
@@ -1150,7 +1317,7 @@ WHERE d.state = 'in_flight'`)
 	var found []interrupted
 	for rows.Next() {
 		var entry interrupted
-		if err := rows.Scan(&entry.deliveryID, &entry.intentID, &entry.key, &entry.claimedBy); err != nil {
+		if err := rows.Scan(&entry.deliveryID, &entry.intentID, &entry.key, &entry.kind, &entry.claimedBy); err != nil {
 			return nil, fmt.Errorf("scan interrupted delivery: %w", err)
 		}
 		found = append(found, entry)
@@ -1169,12 +1336,22 @@ WHERE d.state = 'in_flight'`)
 // touched. It returns the recorded attempt number, or zero when the claim was
 // already settled.
 func (o *Outbox) recoverInterrupted(ctx context.Context, entry interrupted, now time.Time) (int, error) {
+	released, err := o.recoverRetry(ctx, entry, now)
+	if err != nil || released {
+		return 0, err
+	}
 	var attempt int
-	err := o.withTx(ctx, func(tx *sql.Tx) error {
+	var cancelled frozenCancellation
+	err = o.withTx(ctx, func(tx *sql.Tx) error {
 		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='uncertain', claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE id=? AND state='in_flight' AND COALESCE(claimed_by,'')=?`,
-			formatTime(now), entry.deliveryID, entry.claimedBy)
+UPDATE deliveries SET state='uncertain', diagnostic_version=1, terminal_at=?, terminal_reason_code='restart_unknown', terminal_description_version=1, terminal_attempt=MAX(1,COALESCE((SELECT MAX(attempt) FROM delivery_attempts WHERE delivery_id=deliveries.id),0)), retry_disposition='no_retry_possible_acceptance', claimed_by=NULL, claimed_until=NULL, updated_at=?
+WHERE id=? AND state='in_flight' AND COALESCE(claimed_by,'')=?
+ AND NOT EXISTS (
+  SELECT 1 FROM delivery_attempts a JOIN intents i ON i.id=deliveries.intent_id
+  WHERE a.delivery_id=deliveries.id AND i.state='sending'
+   AND a.attempt=(SELECT MAX(b.attempt) FROM delivery_attempts b WHERE b.delivery_id=deliveries.id)
+   AND a.outcome='undelivered' AND a.finished_at IS NOT NULL AND deliveries.next_attempt_at IS NOT NULL)`,
+			formatTime(now), formatTime(now), entry.deliveryID, entry.claimedBy)
 		if err != nil {
 			return fmt.Errorf("claim interrupted delivery: %w", store.Translate(err))
 		}
@@ -1191,14 +1368,14 @@ WHERE id=? AND state='in_flight' AND COALESCE(claimed_by,'')=?`,
 		if attempt == 0 {
 			attempt = 1
 			if _, err := tx.ExecContext(ctx, `
-INSERT INTO delivery_attempts(id,delivery_id,attempt,started_at,finished_at,outcome,error_class)
-VALUES (?,?,?,?,?,?,?)`,
+INSERT INTO delivery_attempts(id,delivery_id,attempt,started_at,finished_at,outcome,error_class,diagnostic_version,transport_stage,transport_class,transmission_knowledge,retry_disposition)
+VALUES (?,?,?,?,?,?,?,1,'recovery','unknown','restart_unknown','no_retry_possible_acceptance')`,
 				mustID(), entry.deliveryID, attempt, formatTime(now), formatTime(now), "uncertain", string(ClassCrashInFlight)); err != nil {
 				return fmt.Errorf("record interrupted attempt: %w", store.Translate(err))
 			}
 		}
 		if _, err := tx.ExecContext(ctx, `
-UPDATE delivery_attempts SET finished_at=?, outcome='uncertain', error_class=?
+UPDATE delivery_attempts SET finished_at=?, outcome='uncertain', error_class=?, diagnostic_version=1, transport_stage='recovery', transport_class='unknown', transmission_knowledge='restart_unknown', retry_disposition='no_retry_possible_acceptance'
 WHERE delivery_id=? AND finished_at IS NULL`, formatTime(now), string(ClassCrashInFlight), entry.deliveryID); err != nil {
 			return fmt.Errorf("finish interrupted attempt: %w", store.Translate(err))
 		}
@@ -1208,7 +1385,10 @@ WHERE delivery_id=? AND finished_at IS NULL`, formatTime(now), string(ClassCrash
 		if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET state='uncertain', updated_at=? WHERE intent_id=?`, formatTime(now), entry.intentID); err != nil {
 			return fmt.Errorf("update announcement ledger: %w", store.Translate(err))
 		}
-		if err := o.resolveHeldIntents(ctx, tx, entry.intentID, "uncertain"); err != nil {
+		cancelled, err = o.cancelFrozenSuccessors(ctx, tx, claimed{
+			DeliveryID: entry.deliveryID, IntentID: entry.intentID, Key: entry.key, Kind: entry.kind,
+		}, "uncertain")
+		if err != nil {
 			return err
 		}
 		return o.closeBatchKey(ctx, tx, entry.key, "uncertain")
@@ -1216,7 +1396,42 @@ WHERE delivery_id=? AND finished_at IS NULL`, formatTime(now), string(ClassCrash
 	if err != nil {
 		return 0, err
 	}
+	if attempt == 0 {
+		_, err := o.recoverRetry(ctx, entry, now)
+		return 0, err
+	}
+	if err := o.reconcileHeldIntents(ctx); err != nil {
+		return attempt, err
+	}
+	_ = o.drainFrozenSuccessors(ctx, cancelled)
 	return attempt, nil
+}
+
+// recoverRetry observes a committed non-acceptance before completing its
+// separate guarded release. The latest attempt and sending state distinguish
+// this disposition from an older retry followed by a new claim.
+func (o *Outbox) recoverRetry(ctx context.Context, entry interrupted, now time.Time) (bool, error) {
+	var attempt int
+	var class, next string
+	var retrySeconds sql.NullInt64
+	err := o.db.QueryRowContext(ctx, `
+SELECT a.attempt, COALESCE(a.error_class,''), a.retry_after_seconds, d.next_attempt_at
+FROM deliveries d JOIN intents i ON i.id=d.intent_id
+JOIN delivery_attempts a ON a.delivery_id=d.id
+WHERE d.id=? AND d.state='in_flight' AND COALESCE(d.claimed_by,'')=?
+ AND i.state='sending' AND d.next_attempt_at IS NOT NULL
+ AND a.attempt=(SELECT MAX(b.attempt) FROM delivery_attempts b WHERE b.delivery_id=d.id)
+ AND a.outcome='undelivered' AND a.finished_at IS NOT NULL`, entry.deliveryID, entry.claimedBy).
+		Scan(&attempt, &class, &retrySeconds, &next)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, fmt.Errorf("read interrupted retry disposition: %w", store.Translate(err))
+	}
+	item := claimed{DeliveryID: entry.deliveryID, IntentID: entry.intentID, Key: entry.key, Kind: entry.kind, ClaimToken: entry.claimedBy}
+	_, err = o.releaseRetry(ctx, item, attempt, Class(class), time.Duration(retrySeconds.Int64)*time.Second, parseTime(next), now)
+	return true, err
 }
 
 // startAttempt records the open attempt ledger row for a claimed attempt. The
@@ -1260,24 +1475,30 @@ FROM delivery_attempts WHERE delivery_id=?`, deliveryID).Scan(&next, &used); err
 // first write and the claim recheck, so an attempt recovery already classified
 // uncertain keeps that recorded outcome and no terminal, digest, held, or
 // ledger state is overwritten by a late success.
-func (o *Outbox) finishSent(ctx context.Context, item claimed, attempt int, messageID int64) error {
+//
+// For an oversized digest the hook's prepared tail (rows 2..N) is frozen
+// through the transaction-scoped store.InsertFrozenIntentsTx inside this same
+// terminal transaction, so a tail row exists only if part 1 was durably
+// accepted. A failed insertion rolls the whole transaction back: the delivery
+// is later recovered as uncertain and no tail is ever claimed. A group
+// already committed by a previous accepted attempt is a no-op duplicate.
+func (o *Outbox) finishSent(ctx context.Context, item claimed, attempt int, messageID int64, prepared BatchPrepare) error {
+	if len(prepared.Tail) > 0 && prepared.Group == "" {
+		return fmt.Errorf("delivery: prepared digest tail without group")
+	}
 	now := o.now()
 	err := o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='sent', telegram_message_id=?, claimed_by=NULL, claimed_until=NULL, next_attempt_at=NULL, sent_at=?, updated_at=?
-WHERE id=? AND state='in_flight' AND claimed_by=?`,
-			messageID, formatTime(now), formatTime(now), item.DeliveryID, item.ClaimToken)
+		changed, err := store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{{
+			DeliveryID: item.DeliveryID, FromState: "in_flight", ClaimToken: item.ClaimToken,
+			State: "sent", Retry: "not_applicable", At: now, MessageID: messageID,
+		}}, nil)
 		if err != nil {
-			return fmt.Errorf("mark delivery sent: %w", store.Translate(err))
+			return err
 		}
-		affected, err := update.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count sent delivery: %w", err)
-		}
-		if affected == 0 {
+		if len(changed) == 0 {
 			return errClaimLost
 		}
-		if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, "accepted", "", 0, now); err != nil {
+		if err := o.closeAttempt(ctx, tx, item, attempt, "accepted", "", 0, now); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='sent', updated_at=? WHERE id=?`, formatTime(now), item.IntentID); err != nil {
@@ -1286,15 +1507,17 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 		if err := o.closeBatch(ctx, tx, item, "sent"); err != nil {
 			return err
 		}
-		if err := o.resolveHeldIntents(ctx, tx, item.IntentID, "sent"); err != nil {
-			return err
+		if len(prepared.Tail) > 0 {
+			if _, _, err := store.InsertFrozenIntentsTx(ctx, tx, prepared.Group, prepared.Tail, nil); err != nil {
+				return fmt.Errorf("freeze digest tail: %w", err)
+			}
 		}
 		return o.updateLedger(ctx, tx, item.IntentID, "sent", now)
 	})
 	if err != nil {
 		return err
 	}
-	return nil
+	return o.reconcileHeldIntents(ctx)
 }
 
 // finishRetry returns a claimed delivery to the pending queue for a later
@@ -1316,15 +1539,51 @@ func (o *Outbox) finishRetry(ctx context.Context, item claimed, attempt int, cla
 	now := o.now()
 	next := now.Add(delay)
 	recorded := "pending"
+	settled := false
+	// Persist the known non-acceptance and retry time without releasing the
+	// claim. A commit error may mean this transaction applied, so the caller
+	// must never release the delivery on that error.
+	err := o.withTx(ctx, func(tx *sql.Tx) error {
+		update, err := tx.ExecContext(ctx, `
+UPDATE deliveries SET next_attempt_at=?, updated_at=?, diagnostic_version=1, retry_disposition='retry_scheduled'
+WHERE id=? AND state='in_flight' AND claimed_by=?`,
+			formatTime(next), formatTime(now), item.DeliveryID, item.ClaimToken)
+		if err != nil {
+			return fmt.Errorf("record retry disposition: %w", store.Translate(err))
+		}
+		affected, err := update.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count retry disposition: %w", err)
+		}
+		if affected == 0 {
+			settled = true
+			return tx.QueryRowContext(ctx, `SELECT state FROM deliveries WHERE id=?`, item.DeliveryID).Scan(&recorded)
+		}
+		return o.closeAttempt(ctx, tx, item, attempt, "undelivered", class, retryAfter, now)
+	})
+	if err != nil {
+		return "", err
+	}
+	if settled {
+		return recorded, nil
+	}
+	return o.releaseRetry(ctx, item, attempt, class, retryAfter, next, now)
+}
+
+// releaseRetry is safe only after the known non-acceptance transaction has
+// committed. Its guarded release cannot replay the preceding transport call.
+func (o *Outbox) releaseRetry(ctx context.Context, item claimed, attempt int, class Class, retryAfter time.Duration, next, now time.Time) (string, error) {
+	recorded := "pending"
 	staleSource := false
 	err := o.withTx(ctx, func(tx *sql.Tx) error {
 		update, err := tx.ExecContext(ctx, `
 UPDATE deliveries SET state='pending', claimed_by=NULL, claimed_until=NULL, next_attempt_at=?, updated_at=?
 WHERE id=? AND state='in_flight' AND claimed_by=?
+ AND EXISTS (SELECT 1 FROM delivery_attempts a WHERE a.delivery_id=deliveries.id AND a.attempt=? AND a.outcome='undelivered' AND a.finished_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM intents i WHERE i.id=?
   AND (COALESCE(i.source_id,'')=''
    OR i.source_epoch=COALESCE((SELECT a.epoch FROM source_activation a JOIN profiles p ON p.id=i.profile_id AND p.region_id=a.region_id), (SELECT a.epoch FROM source_activation a WHERE a.region_id=''), -1)))`,
-			formatTime(next), formatTime(now), item.DeliveryID, item.ClaimToken, item.IntentID)
+			formatTime(next), formatTime(now), item.DeliveryID, item.ClaimToken, attempt, item.IntentID)
 		if err != nil {
 			return fmt.Errorf("schedule retry: %w", store.Translate(err))
 		}
@@ -1346,9 +1605,6 @@ WHERE id=? AND state='in_flight' AND claimed_by=?
 			}
 			return nil
 		}
-		if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, "undelivered", class, retryAfter, now); err != nil {
-			return err
-		}
 		// The failure class proved Telegram did not accept this attempt, so the
 		// intent no longer has a committed send-start. Clearing it lets the
 		// retry re-authorise, and lets an activation committed before the retry
@@ -1363,9 +1619,19 @@ UPDATE intents SET state='pending', send_started_at=NULL, updated_at=? WHERE id=
 	if err != nil {
 		return "", err
 	}
-	if staleSource {
-		o.log.InfoContext(ctx, "delivery terminal skip",
-			"intent_key", item.Key, "attempt", attempt, "delivery_state", "cancelled", "kind", item.Kind, "reason", "source_switch")
+	switch {
+	case recorded == "pending":
+		logging.EmitContext(ctx, o.log, slog.LevelInfo, logging.MsgDeliveryRetryScheduled,
+			logging.Component(logging.ComponentDelivery),
+			logging.Stage("classify"),
+			logging.DeliveryID(item.DeliveryID),
+			logging.Attempt(attempt),
+			logging.ErrorClass(string(class)),
+			logging.DeliveryState("pending"),
+			logging.Kind(item.Kind),
+			logging.Reason("retryable"))
+	case staleSource:
+		o.emitTerminalSkip(ctx, item, attempt, "cancelled", "source_epoch_changed")
 	}
 	return recorded, nil
 }
@@ -1398,9 +1664,11 @@ FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE d.id=?`,
 // and a duplicate held behind it is released to normal gating.
 func (o *Outbox) settleStaleSourceRetry(ctx context.Context, tx *sql.Tx, item claimed, attempt int, class Class, retryAfter time.Duration, now time.Time, recorded *string, settled *bool) error {
 	update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='cancelled', claimed_by=NULL, claimed_until=NULL, next_attempt_at=NULL, updated_at=?
+UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?, terminal_reason_code='source_epoch_changed',
+ terminal_description_version=1, terminal_attempt=?, retry_disposition='no_retry_known_failure',
+ claimed_by=NULL, claimed_until=NULL, next_attempt_at=NULL, updated_at=?
 WHERE id=? AND state='in_flight' AND claimed_by=?`,
-		formatTime(now), item.DeliveryID, item.ClaimToken)
+		formatTime(now), attempt, formatTime(now), item.DeliveryID, item.ClaimToken)
 	if err != nil {
 		return fmt.Errorf("cancel stale-source delivery: %w", store.Translate(err))
 	}
@@ -1418,9 +1686,6 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 	}
 	// The attempt did reach the transport and was proved undelivered, so it
 	// keeps that ledger outcome while the intent becomes terminal.
-	if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, "undelivered", class, retryAfter, now); err != nil {
-		return err
-	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE intents SET state='cancelled', send_started_at=NULL, updated_at=? WHERE id=?`,
 		formatTime(now), item.IntentID); err != nil {
@@ -1429,7 +1694,7 @@ UPDATE intents SET state='cancelled', send_started_at=NULL, updated_at=? WHERE i
 	if err := o.closeBatch(ctx, tx, item, "cancelled"); err != nil {
 		return err
 	}
-	if err := o.resolveHeldIntents(ctx, tx, item.IntentID, "cancelled"); err != nil {
+	if _, err := o.resolveHeldIntents(ctx, tx, item.IntentID, "cancelled"); err != nil {
 		return err
 	}
 	if err := o.updateLedger(ctx, tx, item.IntentID, "cancelled", now); err != nil {
@@ -1484,25 +1749,29 @@ UPDATE intents SET state='pending', not_before=?, updated_at=? WHERE id=? AND st
 // held duplicates, or ledger.
 func (o *Outbox) releaseUnsent(ctx context.Context, item claimed, attempt int, state string) error {
 	now := o.now()
-	return o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state=?, claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE id=? AND state='in_flight' AND claimed_by=?`,
-			state, formatTime(now), item.DeliveryID, item.ClaimToken)
+	var cancelled frozenCancellation
+	var changes []store.TerminalChange
+	err := o.withTx(ctx, func(tx *sql.Tx) error {
+		var unstarted bool
+		if err := tx.QueryRowContext(ctx, `SELECT send_started_at IS NULL AND state='processing' FROM intents WHERE id=?`, item.IntentID).Scan(&unstarted); err != nil {
+			return fmt.Errorf("check shutdown send-start: %w", store.Translate(err))
+		}
+		if !unstarted {
+			return errClaimLost
+		}
+		var err error
+		changes, err = store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{{
+			DeliveryID: item.DeliveryID, FromState: "in_flight", ClaimToken: item.ClaimToken,
+			State: state, Reason: "shutdown", Retry: "not_retryable_before_send", At: now,
+			Attempt: &store.AttemptClosure{Number: attempt, Outcome: "cancelled", Facts: store.AttemptFacts{
+				Stage: "pacing", Class: "none", Transmission: "not_attempted", Retry: "not_retryable_before_send",
+			}},
+		}}, nil)
 		if err != nil {
 			return fmt.Errorf("release delivery: %w", store.Translate(err))
 		}
-		affected, err := update.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count released delivery: %w", err)
-		}
-		if affected == 0 {
+		if len(changes) == 0 {
 			return errClaimLost
-		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE delivery_attempts SET finished_at=?, outcome='cancelled', error_class='shutdown' WHERE delivery_id=? AND attempt=?`,
-			formatTime(now), item.DeliveryID, attempt); err != nil {
-			return fmt.Errorf("close unattempted delivery: %w", store.Translate(err))
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE intents SET state=?, updated_at=? WHERE id=?`, state, formatTime(now), item.IntentID); err != nil {
 			return fmt.Errorf("release intent: %w", store.Translate(err))
@@ -1510,18 +1779,116 @@ UPDATE delivery_attempts SET finished_at=?, outcome='cancelled', error_class='sh
 		if err := o.closeBatch(ctx, tx, item, state); err != nil {
 			return err
 		}
-		if err := o.resolveHeldIntents(ctx, tx, item.IntentID, state); err != nil {
+		cancelled, err = o.cancelFrozenSuccessors(ctx, tx, item, state)
+		if err != nil {
+			return err
+		}
+		if _, err := o.resolveHeldIntents(ctx, tx, item.IntentID, state); err != nil {
 			return err
 		}
 		return o.updateLedger(ctx, tx, item.IntentID, state, now)
 	})
+	if err != nil {
+		return err
+	}
+	emitCommittedDecisions(ctx, o.log, o.sqlDB(), changes, decisionRecord{kind: item.Kind, attempt: attempt})
+	_ = o.drainFrozenSuccessors(ctx, cancelled)
+	return nil
+}
+
+// preflightReason translates the existing gate vocabulary to the closed catalogue.
+func preflightReason(reason string) store.ReasonCode {
+	switch reason {
+	case "manual_pause_indefinite":
+		return "manual_pause"
+	case "unusable_schedule":
+		return "source_unusable"
+	case "batch_not_reserved":
+		return "batch_reserved"
+	case "settings_off":
+		return "batch_settings_off"
+	case "missing_authoritative_snapshot":
+		return "missing_fetch"
+	case "no_network":
+		return "batch_no_network"
+	case "noop":
+		return "digest_no_net_changes"
+	case "unknown_applicability":
+		return "applicability_unknown"
+	case "emergency":
+		return "emergency_active"
+	case "stale_fetch":
+		return "stale_schedule"
+	case "cancelled":
+		return "shutdown"
+	case "not_due":
+		return "boundary_timing_invalid"
+	default:
+		return store.ReasonCode(reason)
+	}
+}
+
+func (o *Outbox) finishPreflight(ctx context.Context, item claimed, state string, attempt int, reason string) error {
+	now := o.now()
+	deliveryState := state
+	if state == "expired" {
+		deliveryState = "skipped"
+	}
+	transition := store.TerminalTransition{
+		DeliveryID: item.DeliveryID, FromState: "in_flight", ClaimToken: item.ClaimToken,
+		State: deliveryState, Reason: preflightReason(reason), Retry: "not_retryable_before_send", At: now,
+	}
+	if attempt > 0 {
+		transition.Attempt = &store.AttemptClosure{Number: attempt, Outcome: "cancelled", Facts: store.AttemptFacts{
+			Stage: "preflight", Class: "none", Transmission: "not_attempted", Retry: "not_retryable_before_send",
+		}}
+	}
+	var cancelled frozenCancellation
+	var changes []store.TerminalChange
+	err := o.withTx(ctx, func(tx *sql.Tx) error {
+		var err error
+		changes, err = store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{transition}, func(ctx context.Context, tx *sql.Tx, _ store.TerminalChange) error {
+			if state == "expired" {
+				if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='expired' WHERE id=?`, item.IntentID); err != nil {
+					return fmt.Errorf("expire intent: %w", store.Translate(err))
+				}
+			}
+			if err := o.closeBatch(ctx, tx, item, state); err != nil {
+				return err
+			}
+			var err error
+			cancelled, err = o.cancelFrozenSuccessors(ctx, tx, item, state)
+			if err != nil {
+				return err
+			}
+			_, err = o.resolveHeldIntents(ctx, tx, item.IntentID, state)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		if len(changes) == 0 {
+			return errClaimLost
+		}
+		return nil
+	})
+	if err != nil {
+		return err
+	}
+	_ = o.drainFrozenSuccessors(ctx, cancelled)
+	emitCommittedDecisions(ctx, o.log, o.sqlDB(), changes, decisionRecord{
+		kind: item.Kind, attempt: attempt, reason: string(transition.Reason),
+	})
+	return nil
 }
 
 // finishTerminal persists a terminal state with exactly one structured log
-// entry for failures and uncertainties. Message bodies and tokens are never
+// entry for failures and uncertainties. A cancellation with a reason also gets
+// one Info entry, so the deciding cause remains diagnosable even when the
+// frozen tail has no successors to cancel. Message bodies and tokens are never
 // logged.
 func (o *Outbox) finishTerminal(ctx context.Context, item claimed, state string, attempt int, class Class, retryAfter time.Duration, reason string) error {
-	callbackErr := o.terminalTransaction(ctx, item, state, attempt, class, retryAfter, reason)
+	cancelled, changes, callbackErr := o.terminalTransaction(ctx, item, state, attempt, class, retryAfter, reason)
 	if errors.Is(callbackErr, errClaimLost) {
 		// Another owner already settled this claim, so its recorded outcome
 		// stands and this late write must not log a competing terminal result.
@@ -1530,36 +1897,54 @@ func (o *Outbox) finishTerminal(ctx context.Context, item claimed, state string,
 	if callbackErr != nil {
 		return callbackErr
 	}
-	if state == "failed" || state == "uncertain" || state == "blocked" {
-		o.logTerminal(ctx, item, state, attempt, class, reason)
+	emitCommittedDecisions(ctx, o.log, o.sqlDB(), changes, decisionRecord{
+		kind: item.Kind, attempt: attempt, class: class, reason: reason,
+	})
+	if err := o.reconcileHeldIntents(ctx); err != nil {
+		return err
 	}
+	_ = o.drainFrozenSuccessors(ctx, cancelled)
 	return nil
 }
 
-func (o *Outbox) terminalTransaction(ctx context.Context, item claimed, state string, attempt int, class Class, retryAfter time.Duration, reason string) error {
+func (o *Outbox) terminalTransaction(ctx context.Context, item claimed, state string, attempt int, class Class, retryAfter time.Duration, reason string) (frozenCancellation, []store.TerminalChange, error) {
 	now := o.now()
-	return o.withTx(ctx, func(tx *sql.Tx) error {
+	var cancelled frozenCancellation
+	var changes []store.TerminalChange
+	err := o.withTx(ctx, func(tx *sql.Tx) error {
 		intentState := state
 		deliveryState := state
 		if state == "expired" {
 			deliveryState = "skipped"
 		}
-		// Settle only a claim this worker still owns. Recovery can classify a
-		// live in-flight claim as uncertain, and activation can cancel the
-		// intent, after the claim was taken; neither outcome may be overwritten
-		// by a late terminal write.
-		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state=?, claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE id=? AND state='in_flight' AND claimed_by=?`,
-			deliveryState, formatTime(now), item.DeliveryID, item.ClaimToken)
-		if err != nil {
-			return fmt.Errorf("finish delivery %s: %w", state, store.Translate(err))
+		code := store.ReasonCode("permanent_failure")
+		retry := store.RetryDisposition("no_retry_known_failure")
+		switch {
+		case reason == "retry_budget_exhausted" || class.Retryable():
+			code = "retry_exhausted"
+		case state == "uncertain":
+			code, retry = "send_outcome_uncertain", "no_retry_possible_acceptance"
+		case class == ClassPermanent:
+			code = "delivery_rejected"
 		}
-		affected, err := update.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count finished delivery %s: %w", state, err)
+		if attempt == 0 {
+			retry = "not_retryable_before_send"
 		}
-		if affected == 0 {
+		transition := store.TerminalTransition{
+			DeliveryID: item.DeliveryID, FromState: "in_flight", ClaimToken: item.ClaimToken,
+			State: deliveryState, Reason: code, Retry: retry, At: now,
+		}
+		var err error
+		changes, err = store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{transition}, nil)
+		if err != nil {
+			return err
+		}
+		if attempt > 0 && len(changes) > 0 {
+			if _, err := tx.ExecContext(ctx, `UPDATE deliveries SET terminal_attempt=? WHERE id=?`, attempt, item.DeliveryID); err != nil {
+				return fmt.Errorf("link terminal attempt: %w", store.Translate(err))
+			}
+		}
+		if len(changes) == 0 {
 			return errClaimLost
 		}
 		if attempt > 0 {
@@ -1567,7 +1952,7 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 			if state == "failed" {
 				outcome = "rejected"
 			}
-			if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, outcome, class, retryAfter, now); err != nil {
+			if err := o.closeAttempt(ctx, tx, item, attempt, outcome, class, retryAfter, now); err != nil {
 				return err
 			}
 		}
@@ -1577,11 +1962,18 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 		if err := o.closeBatch(ctx, tx, item, intentState); err != nil {
 			return err
 		}
-		if err := o.resolveHeldIntents(ctx, tx, item.IntentID, intentState); err != nil {
+		cancelled, err = o.cancelFrozenSuccessors(ctx, tx, item, intentState)
+		if err != nil {
 			return err
+		}
+		if intentState != "uncertain" {
+			if _, err := o.resolveHeldIntents(ctx, tx, item.IntentID, intentState); err != nil {
+				return err
+			}
 		}
 		return o.updateLedger(ctx, tx, item.IntentID, deliveryState, now)
 	})
+	return cancelled, changes, err
 }
 
 // finishBlocked marks the recipient blocked, keeps the profile, and suppresses
@@ -1592,33 +1984,30 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 // recipient is not marked blocked.
 func (o *Outbox) finishBlocked(ctx context.Context, item claimed, attempt int, class Class) error {
 	now := o.now()
+	var cancelled frozenCancellation
+	var changes []store.TerminalChange
 	err := o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='blocked', claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE id=? AND state='in_flight' AND claimed_by=?`,
-			formatTime(now), item.DeliveryID, item.ClaimToken)
+		retry := store.RetryDisposition("not_retryable_before_send")
+		if attempt > 0 {
+			retry = "no_retry_known_failure"
+		}
+		var err error
+		changes, err = store.SettleNotificationsTx(ctx, tx, []store.TerminalTransition{{
+			DeliveryID: item.DeliveryID, FromState: "in_flight", ClaimToken: item.ClaimToken,
+			State: "blocked", Reason: "recipient_blocked", Retry: retry, At: now,
+		}}, nil)
 		if err != nil {
-			return fmt.Errorf("mark claimed delivery blocked: %w", store.Translate(err))
-		}
-		affected, err := update.RowsAffected()
-		if err != nil {
-			return fmt.Errorf("count blocked delivery: %w", err)
-		}
-		if affected == 0 {
-			return errClaimLost
-		}
-		if err := o.closeAttempt(ctx, tx, item.DeliveryID, attempt, "blocked", class, 0, now); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE deliveries SET state='blocked', updated_at=? WHERE user_id=? AND state='pending'`,
-			formatTime(now), int64(item.UserID)); err != nil {
-			return fmt.Errorf("mark deliveries blocked: %w", store.Translate(err))
+		if len(changes) == 0 {
+			return errClaimLost
 		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE intents SET state='blocked', updated_at=? WHERE id=? OR (user_id=? AND state='pending')`,
-			formatTime(now), item.IntentID, int64(item.UserID)); err != nil {
-			return fmt.Errorf("mark intents blocked: %w", store.Translate(err))
+		if err := o.closeAttempt(ctx, tx, item, attempt, "blocked", class, 0, now); err != nil {
+			return err
+		}
+		cancelled, err = o.cancelFrozenSuccessors(ctx, tx, item, "blocked")
+		if err != nil {
+			return err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET state='blocked', updated_at=? WHERE user_id=? AND state='pending'`,
 			formatTime(now), int64(item.UserID)); err != nil {
@@ -1627,28 +2016,79 @@ UPDATE intents SET state='blocked', updated_at=? WHERE id=? OR (user_id=? AND st
 		if err := o.closeBatch(ctx, tx, item, "blocked"); err != nil {
 			return err
 		}
-		if _, err := tx.ExecContext(ctx, `
-UPDATE intents SET state='pending', blocking_intent_id=NULL, updated_at=?
-WHERE state='held' AND blocking_intent_id IN (
- SELECT id FROM intents WHERE user_id=? AND state='blocked')`,
-			formatTime(now), int64(item.UserID)); err != nil {
-			return fmt.Errorf("release held duplicates of blocked intents: %w", store.Translate(err))
-		}
 		return o.updateLedger(ctx, tx, item.IntentID, "blocked", now)
 	})
 	if err != nil {
 		return err
 	}
+	emitCommittedDecisions(ctx, o.log, o.sqlDB(), changes, decisionRecord{
+		kind: item.Kind, attempt: attempt, class: class, reason: "recipient_blocked",
+	})
+	_ = o.drainFrozenSuccessors(ctx, cancelled)
+	// The blocked outcome is already committed, so it is reported before the
+	// independent recipient cleanup. A failed cleanup must not suppress the
+	// committed terminal record or rewrite the primary outcome.
 	if err := o.recipients.MarkBlocked(ctx, item.UserID); err != nil {
-		o.log.ErrorContext(ctx, "mark recipient blocked failed",
-			"intent_key", item.Key, "attempt", 0, "error_class", string(class))
+		logging.EmitContext(ctx, o.log, slog.LevelError, logging.MsgCleanupFailed,
+			logging.Component(logging.ComponentDelivery),
+			logging.Stage("persist"),
+			logging.DeliveryID(item.DeliveryID),
+			logging.ErrorClass("internal"),
+			logging.Reason("cleanup_failed"))
 		return fmt.Errorf("mark user %d blocked: %w", item.UserID, err)
 	}
-	o.logTerminal(ctx, item, "blocked", attempt, class, "recipient_blocked")
-	return nil
+	for {
+		var changed []store.TerminalChange
+		err := o.withTx(ctx, func(tx *sql.Tx) error {
+			rows, err := tx.QueryContext(ctx, `
+SELECT d.id FROM deliveries d JOIN intents i ON i.id=d.intent_id
+WHERE d.user_id=? AND d.state='pending' AND i.send_started_at IS NULL
+ AND i.state <> 'held'
+ORDER BY d.id LIMIT 100`, int64(item.UserID))
+			if err != nil {
+				return fmt.Errorf("select deliveries to block: %w", store.Translate(err))
+			}
+			var transitions []store.TerminalTransition
+			for rows.Next() {
+				var id string
+				if err := rows.Scan(&id); err != nil {
+					rows.Close()
+					return fmt.Errorf("scan delivery to block: %w", store.Translate(err))
+				}
+				transitions = append(transitions, store.TerminalTransition{
+					DeliveryID: id, FromState: "pending", State: "blocked",
+					Reason: "recipient_blocked", Retry: "not_retryable_before_send", At: now,
+				})
+			}
+			if err := rows.Err(); err != nil {
+				rows.Close()
+				return fmt.Errorf("read deliveries to block: %w", store.Translate(err))
+			}
+			if err := rows.Close(); err != nil {
+				return fmt.Errorf("close deliveries to block: %w", store.Translate(err))
+			}
+			changed, err = store.SettleNotificationsTx(ctx, tx, transitions, nil)
+			return err
+		})
+		if err != nil {
+			return err
+		}
+		emitCommittedDecisions(ctx, o.log, o.sqlDB(), changed, decisionRecord{
+			kind: "announcement", class: ClassRecipientBlocked, reason: "recipient_blocked",
+		})
+		if len(changed) == 0 {
+			break
+		}
+	}
+	// Held duplicates are released only after the cascade committed, so the
+	// released candidate cannot be blocked by that same cascade.
+	return o.withTx(ctx, func(tx *sql.Tx) error {
+		_, err := o.resolveHeldIntents(ctx, tx, item.IntentID, "blocked")
+		return err
+	})
 }
 
-func (o *Outbox) closeAttempt(ctx context.Context, tx *sql.Tx, deliveryID string, attempt int, outcome string, class Class, retryAfter time.Duration, now time.Time) error {
+func (o *Outbox) closeAttempt(ctx context.Context, tx *sql.Tx, item claimed, attempt int, outcome string, class Class, retryAfter time.Duration, now time.Time) error {
 	if attempt <= 0 {
 		return nil
 	}
@@ -1656,13 +2096,71 @@ func (o *Outbox) closeAttempt(ctx context.Context, tx *sql.Tx, deliveryID string
 	if retryAfter > 0 {
 		retrySeconds = int(retryAfter / time.Second)
 	}
+	facts := attemptFacts(outcome, class, item.sendErr)
 	if _, err := tx.ExecContext(ctx, `
-UPDATE delivery_attempts SET finished_at=?, outcome=?, error_class=?, retry_after_seconds=?
+UPDATE delivery_attempts SET finished_at=?, outcome=?, error_class=?, retry_after_seconds=?, diagnostic_version=1,
+ transport_stage=?, transport_class=?, transmission_knowledge=?, retry_disposition=?, http_status=?, api_status=?
 WHERE delivery_id=? AND attempt=?`,
-		formatTime(now), outcome, string(class), retrySeconds, deliveryID, attempt); err != nil {
+		formatTime(now), outcome, string(class), retrySeconds, string(facts.Stage), string(facts.Class), string(facts.Transmission), string(facts.Retry), nullableStatus(facts.HTTPStatus), nullableStatus(facts.APIStatus), item.DeliveryID, attempt); err != nil {
 		return fmt.Errorf("finish attempt: %w", store.Translate(err))
 	}
 	return nil
+}
+
+// attemptFacts records only observed transport facts, never raw response or
+// error text. A received Bot API response is the sole evidence for
+// response_received: a classification alone, including a locally decided
+// permanent rejection, never claims that a response arrived.
+func attemptFacts(outcome string, class Class, sendErr error) store.AttemptFacts {
+	f := store.AttemptFacts{Stage: "transport", Class: "unknown", Transmission: "acceptance_unknown", Retry: "no_retry_possible_acceptance"}
+	var apiErr *telegram.APIError
+	responded := errors.As(sendErr, &apiErr) && apiErr != nil && apiErr.HTTPStatus >= 100 && apiErr.HTTPStatus <= 599
+	switch {
+	case responded:
+		f.Stage, f.Transmission = "response", "response_received"
+		f.HTTPStatus = apiErr.HTTPStatus
+		if apiErr.CodeFromAPI && apiErr.Code >= 100 && apiErr.Code <= 599 {
+			f.Class, f.APIStatus = "api_rejection", apiErr.Code
+		} else {
+			f.Class = "http_response"
+		}
+		switch class {
+		case ClassRateLimited, ClassPermanent, ClassRecipientBlocked:
+			f.Retry = "no_retry_known_failure"
+		}
+	case class == ClassUnreachable:
+		f.Class, f.Transmission, f.Retry = "network_unavailable", "pre_transmission_failure", "no_retry_known_failure"
+	case class == ClassPermanent:
+		// No response was observed, so the permanent rejection was decided
+		// locally before any request bytes were written.
+		f.Class, f.Transmission, f.Retry = "none", "pre_transmission_failure", "no_retry_known_failure"
+	case class == ClassRateLimited, class == ClassRecipientBlocked:
+		// These classes assert a provider response that was not observed.
+		f.Retry = "no_retry_possible_acceptance"
+	case class == ClassCrashInFlight:
+		f.Stage, f.Transmission = "recovery", "restart_unknown"
+	case class == "":
+		f.Stage, f.Class, f.Transmission, f.Retry = "response", "none", "response_received", "not_applicable"
+	case class == ClassAmbiguous:
+		// A timeout or reset may follow a written request, so acceptance stays
+		// unknown; only the observed transport class becomes more specific.
+		if errors.Is(sendErr, context.DeadlineExceeded) {
+			f.Class = "timeout"
+		} else if errors.Is(sendErr, syscall.ECONNRESET) {
+			f.Class = "connection_reset"
+		}
+	}
+	if outcome == "undelivered" {
+		f.Retry = "retry_scheduled"
+	}
+	return f
+}
+
+func nullableStatus(status int) any {
+	if status == 0 {
+		return nil
+	}
+	return status
 }
 
 func (o *Outbox) updateLedger(ctx context.Context, tx *sql.Tx, intentID, state string, now time.Time) error {
@@ -1673,21 +2171,91 @@ func (o *Outbox) updateLedger(ctx context.Context, tx *sql.Tx, intentID, state s
 	return nil
 }
 
-func (o *Outbox) logTerminal(ctx context.Context, item claimed, state string, attempt int, class Class, reason string) {
-	attributes := []any{
-		"intent_key", item.Key,
-		"attempt", attempt,
-		"error_class", string(class),
-		"delivery_state", state,
-		"kind", item.Kind,
+// emitTerminalSkip records one committed terminal skip or cancellation that
+// did not reach the transport. It carries only the opaque delivery identifier,
+// the numeric attempt, and bounded lifecycle values. The message matches the
+// reported state: a committed cancellation is forwarded as a cancellation
+// record, never as a terminal skip.
+func (o *Outbox) emitTerminalSkip(ctx context.Context, item claimed, attempt int, state, reason string) {
+	message := logging.MsgDeliveryTerminalSkip
+	switch state {
+	case "cancelled", "canceled":
+		message = logging.MsgDeliveryCancellation
 	}
-	if item.ProfileID != "" {
-		attributes = append(attributes, "profile_id", item.ProfileID)
+	logging.EmitContext(ctx, o.log, slog.LevelInfo, message,
+		logging.Component(logging.ComponentDelivery),
+		logging.DeliveryID(item.DeliveryID),
+		logging.Attempt(attempt),
+		logging.DeliveryState(state),
+		logging.Kind(item.Kind),
+		logging.Reason(reason))
+}
+
+// decisionRecord carries the non-decision fields of the single operational
+// record written for a committed terminal delivery decision.
+type decisionRecord struct {
+	kind    string
+	attempt int
+	class   Class
+	// reason is the legacy lifecycle reason. When empty the committed
+	// catalogue code is used. Both values stay within their closed sets.
+	reason string
+}
+
+// emitCommittedDecisions writes exactly one operational record per committed
+// terminal decision, only after the enclosing transaction committed. The
+// message is the existing record for the committed state, extended with the
+// persisted decision facts: the catalogue code, its fixed description version,
+// the decision instant, and the immutable planned scope when known. The raw
+// delivery identity is addressed to the app's redacting handler.
+func emitCommittedDecisions(ctx context.Context, log *slog.Logger, q decisionScopeQuerier, changes []store.TerminalChange, rec decisionRecord) {
+	for _, change := range changes {
+		if change.Reason == "" || change.DescriptionVersion != 1 {
+			continue
+		}
+		fields := []logging.Field{
+			logging.Component(logging.ComponentDelivery),
+			logging.ForwardedDeliveryID(change.DeliveryID),
+			logging.Kind(rec.kind),
+			logging.DeliveryState(change.State),
+			logging.DecisionReason(string(change.Reason)),
+			logging.DecisionVersion(change.DescriptionVersion),
+			logging.DecidedAt(change.At),
+		}
+		level := slog.LevelInfo
+		message := logging.MsgDeliveryTerminalSkip
+		switch change.State {
+		case "failed", "uncertain", "blocked":
+			message = logging.MsgDeliveryTerminal
+			level = slog.LevelError
+			fields = append(fields, logging.ErrorClass(string(rec.class)))
+		case "cancelled", "canceled":
+			message = logging.MsgDeliveryCancellation
+		}
+		if rec.attempt > 0 {
+			fields = append(fields, logging.Attempt(rec.attempt))
+		}
+		reason := rec.reason
+		if reason == "" {
+			reason = string(change.Reason)
+		}
+		if reason != "" {
+			fields = append(fields, logging.Reason(reason))
+		}
+		if q != nil && change.IntentID != "" {
+			var source, region, operator, queue string
+			err := q.QueryRowContext(ctx, `SELECT COALESCE(schedule_source,''),COALESCE(schedule_region,''),COALESCE(schedule_operator,''),COALESCE(schedule_queue,'') FROM intents WHERE id=?`, change.IntentID).
+				Scan(&source, &region, &operator, &queue)
+			if err == nil {
+				fields = append(fields, logging.Source(source), logging.Region(region), logging.Operator(operator), logging.Queue(queue))
+			}
+		}
+		logging.EmitContext(ctx, log, level, message, fields...)
 	}
-	if reason != "" {
-		attributes = append(attributes, "reason", reason)
-	}
-	o.log.ErrorContext(ctx, "delivery terminal failure", attributes...)
+}
+
+type decisionScopeQuerier interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
 }
 
 func (o *Outbox) now() time.Time {

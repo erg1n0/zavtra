@@ -28,8 +28,8 @@ func TestSharedSettingsFanOutAndIdempotence(t *testing.T) {
 	category := allOn
 	category.TomorrowRevision = false
 	updates := []struct {
-		name string
-		apply func() (profile.Profile, error)
+		name   string
+		apply  func() (profile.Profile, error)
 		expect func()
 	}{
 		{"lead", func() (profile.Profile, error) { return s.SetLeadMinutes(ctx, 42, 37) }, func() { want.LeadMinutes = 37 }},

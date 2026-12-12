@@ -55,10 +55,44 @@ address or network.
 
 `ENERGYMK_MIYINVERTOR_BASE_URL` optionally overrides the miyinvertor
 publication host (default `https://miyinvertor.com.ua`). The repository ships
-no credentials; tests point it at a local fixture server. See
-[`internal/source/README.md`](internal/source/README.md) for the supported
-structure version, validation and date rules, suspension behavior, deferred
-no-outage support, and source-local watermarks.
+no credentials; tests point it at a local fixture server.
+
+The ДнЕМ parser supports structure version `miyinvertor-html-v3`
+(`internal/source/miyinvertor.PayloadStructureVersion`) and fails closed on any
+other shape. It accepts identity only when the complete document, the page
+`<title>`, and the heading all identify ДнЕМ; wording inside comments, scripts,
+styles, or templates never establishes identity. Hidden content is excluded
+only from ДнЕМ advisory classification: a callout block or emergency wording
+inside an element hidden by `hidden`, `aria-hidden="true"`, `display:none`,
+`visibility:hidden`, or a `hidden` class (including on an ancestor) is not
+advisory evidence. Hidden filtering does not apply to page identity or queue
+extraction.
+
+The dynamic ДнЕМ queue catalogue contains exactly the published `data-q`
+identifiers: unique, nonempty, at most 256 entries and 32 bytes each, and in
+`digits.digits` form. Identifiers are never positionally remapped. A malformed,
+duplicate, unsupported, or out-of-bounds identifier rejects the whole
+publication as incompatible; no partial catalogue is made current. A visible
+`div.note.bad` raises applicability-unknown only for a whole approved warning
+sentence, and a visible `div.note.wait` records emergency cancellation only for
+the whole decoded sentence `Аварійні відключення скасовано о HH:MM` with a
+valid 24-hour time. A hidden note block is ignored, while negated, embedded, or
+conflicting warning, suspension, or cancellation wording rejects the payload.
+Encoding is not decoded before every conflict check, so entity-encoded variants
+are not guaranteed to be recognized. See
+[`internal/source/README.md`](internal/source/README.md) for validation, date,
+suspension, deferred no-outage, and watermark details.
+
+Response sizes are bounded before parsing. Each miyinvertor page (both
+operators) is limited to 8 MiB; a larger HTTP 200 page is a non-retryable size
+failure that retains the payload-incompatibility error contract, and the body
+is neither parsed nor captured. Each official JSON endpoint has a 4 MiB cap; an
+oversized endpoint body is a non-retryable payload-incompatibility failure for
+that endpoint and is never parsed as schedule data. The other endpoints of the
+same round are still fetched: an oversized required schedule endpoint fails the
+round while independently fetched GAV/SGAV evidence is retained, and an
+oversized optional catalogue endpoint leaves that catalogue invalid. Non-200
+responses keep their status-based classification and retry behavior.
 
 ## Build, test, and run
 
@@ -98,8 +132,10 @@ shutdown cancellation is not logged as an error.
 The canonical local Podman Compose deployment is documented in the
 [local deployment guide](docs/local-deployment.md). Docker Compose support and
 verification are deferred and unverified. The deployment runs the bot as
-`10001:10001`, persists `/data` in a dedicated bind mount, and publishes only
-the TLS proxy on `127.0.0.1:8443`; the bot port is not published. Follow that
+`10001:10001`, persists `/data` in a dedicated bind mount, and in the tracked
+Compose configuration publishes only the TLS proxy on
+`192.168.122.119:8443`; the bot port is not host-published, and the loopback
+`127.0.0.1:8443` mapping is commented out. Follow that
 guide for provider prerequisites, permissions, TLS and exclusive bootstrap.
 
 ## Operator CLI
@@ -132,7 +168,9 @@ path and TOTP encryption key are configured.
   stale or incompatible sources are shown as degraded, never healthy.
 - **Source incompatibility:** the parser rejects unknown payload shapes rather
   than guessing; the source is reported degraded and no partial schedule is
-  stored. Investigate the source package README before changing the parser.
+  stored. Oversized responses are rejected before parsing as non-retryable
+  size or payload-incompatibility failures, never as successful parses.
+  Investigate the source package README before changing the parser.
 - **Source outage:** the service continues in a degraded, truthful state and
   never emits an outage, restoration, cancellation, or all-clear alert from
   unpublished, unknown, or stale data.

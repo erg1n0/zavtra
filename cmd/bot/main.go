@@ -2,10 +2,12 @@ package main
 
 import (
 	"context"
-	"fmt"
+	"io"
 	"os"
 	"os/signal"
 	"syscall"
+
+	"energy-mk/internal/config"
 )
 
 // version is overridden by the container build.
@@ -15,10 +17,21 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	if err := Run(ctx, os.LookupEnv, os.Stdout, Dependencies{}); err != nil {
-		// Configuration and startup failures are reported before any logger
-		// exists; the message never carries secret values.
-		fmt.Fprintf(os.Stderr, "bot: %v\n", err)
-		os.Exit(1)
+	os.Exit(run(ctx, os.LookupEnv, os.Stdout, os.Stderr, Dependencies{}))
+}
+
+// run executes the service and returns the process exit code. Failures are
+// reported as one fixed-schema bootstrap event; the raw error text is never
+// written. Run reports configuration and logger-construction failures itself,
+// so run only adds an event for an error Run has not already reported.
+func run(ctx context.Context, lookup config.LookupFunc, stdout, stderr io.Writer, deps Dependencies) int {
+	boot := newBootstrapEmitter(stderr)
+	deps.Bootstrap = boot
+	if err := Run(ctx, lookup, stdout, deps); err != nil {
+		if !boot.Reported() {
+			boot.Emit(bootstrapStageStartup, bootstrapClassOf(err), bootstrapFieldOf(err))
+		}
+		return 1
 	}
+	return 0
 }

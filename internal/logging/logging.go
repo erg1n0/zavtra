@@ -13,11 +13,11 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
-	"runtime/debug"
 	"sort"
 	"strings"
 	"sync"
@@ -151,14 +151,15 @@ func NewHealth() *Health {
 }
 
 // Degrade records component as degraded. The first reason and time are kept.
+// The stored reason is bounded and never contains raw error text: a recovered
+// panic stores panic:<class>, and any other error stores "degraded". The
+// signature, the sticky lifetime, and the absence of a clearing path are
+// unchanged.
 func (h *Health) Degrade(component string, err error) {
 	if h == nil || component == "" {
 		return
 	}
-	reason := "degraded"
-	if err != nil {
-		reason = err.Error()
-	}
+	reason := degradedReason(err)
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if h.degraded == nil {
@@ -168,6 +169,21 @@ func (h *Health) Degrade(component string, err error) {
 		return
 	}
 	h.degraded[component] = ComponentState{Component: component, Reason: reason, Since: time.Now().UTC()}
+}
+
+// panicError carries only the bounded panic class into the health registry.
+type panicError struct{ class string }
+
+func (e *panicError) Error() string { return "panic:" + e.class }
+
+// degradedReason returns a bounded reason for a degraded component. Raw error
+// text may carry tokens, identifiers, or user content, so it is never stored.
+func degradedReason(err error) string {
+	var panicFailure *panicError
+	if errors.As(err, &panicFailure) {
+		return "panic:" + panicFailure.class
+	}
+	return "degraded"
 }
 
 // Healthy reports whether no component is degraded.
@@ -196,8 +212,9 @@ func (h *Health) Degraded() []ComponentState {
 }
 
 // Recover is the deferred panic boundary for worker goroutines. It logs the
-// panic exactly once with its stack and marks the component degraded. Normal
-// returns are left untouched.
+// panic exactly once with a bounded panic class and frame-only caller stack,
+// and marks the component degraded. The panic value itself is never formatted.
+// Normal returns are left untouched.
 func Recover(log *slog.Logger, health *Health, component string) {
 	recovered := recover()
 	if recovered == nil {
@@ -206,14 +223,14 @@ func Recover(log *slog.Logger, health *Health, component string) {
 	if log == nil {
 		log = slog.Default()
 	}
-	err := fmt.Errorf("panic: %v", recovered)
-	log.Error("panic recovered",
-		AttrComponent, component,
-		AttrPanic, fmt.Sprint(recovered),
-		AttrStack, string(debug.Stack()),
+	class := panicClassOf(recovered)
+	Emit(log, slog.LevelError, MsgPanicRecovered,
+		Component(component),
+		PanicClass(class),
+		Stack(capturePanicFrames()),
 	)
 	if health != nil {
-		health.Degrade(component, err)
+		health.Degrade(component, &panicError{class: class})
 	}
 }
 
@@ -237,12 +254,13 @@ func Middleware(log *slog.Logger, health *Health, component string, next http.Ha
 			if recovered == nil {
 				return
 			}
-			log.Error("panic recovered",
-				AttrPanic, fmt.Sprint(recovered),
-				AttrStack, string(debug.Stack()),
+			class := panicClassOf(recovered)
+			EmitContext(r.Context(), log, slog.LevelError, MsgPanicRecovered,
+				PanicClass(class),
+				Stack(capturePanicFrames()),
 			)
 			if health != nil {
-				health.Degrade(component, fmt.Errorf("panic: %v", recovered))
+				health.Degrade(component, &panicError{class: class})
 			}
 			if !tracked.wrote {
 				tracked.WriteHeader(http.StatusInternalServerError)

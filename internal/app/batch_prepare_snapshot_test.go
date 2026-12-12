@@ -650,7 +650,7 @@ VALUES (?,?,?,'active','episode-late','digest',?)`,
 		db:        db,
 		clock:     fake,
 		config:    alert.Config{},
-		emergency: newEmergencyEvidenceSource(db, fake, 15*time.Minute, 24*time.Hour),
+		emergency: newEmergencyEvidenceSource(db, fake, 15*time.Minute),
 	}
 	var got delivery.BatchPrepare
 	if err := store.WithTx(ctx, db, func(tx *sql.Tx) error {

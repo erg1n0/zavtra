@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"time"
 
@@ -29,8 +30,30 @@ const inboxRedactedPayload = `{"redacted":true}`
 type Inbox interface {
 	Commit(ctx context.Context, updates []Update, nextOffset int64) error
 	Pending(ctx context.Context, limit int) ([]InboxEntry, error)
+	PendingEntry(ctx context.Context, updateID int64) (InboxEntry, bool, error)
 	MarkProcessed(ctx context.Context, updateID int64) error
 	Offset(ctx context.Context) (int64, error)
+}
+
+// PendingEntry reloads one unprocessed update immediately before dispatch.
+// The boolean is false when it has already been acknowledged or removed.
+func (s *SQLInbox) PendingEntry(ctx context.Context, updateID int64) (InboxEntry, bool, error) {
+	var entry InboxEntry
+	var payload, receivedAt string
+	err := s.db.QueryRowContext(ctx, `
+SELECT update_id, payload, received_at FROM inbox_updates
+WHERE update_id = ? AND processed_at IS NULL`, updateID).Scan(&entry.UpdateID, &payload, &receivedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return InboxEntry{}, false, nil
+	}
+	if err != nil {
+		return InboxEntry{}, false, fmt.Errorf("reload pending telegram update %d: %w", updateID, err)
+	}
+	entry.Payload = []byte(payload)
+	if parsed, err := time.Parse(time.RFC3339, receivedAt); err == nil {
+		entry.ReceivedAt = parsed
+	}
+	return entry, true, nil
 }
 
 // SQLInbox persists the inbox in the inbox_updates and telegram_offset tables.

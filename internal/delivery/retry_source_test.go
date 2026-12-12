@@ -1,10 +1,15 @@
 package delivery
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"log/slog"
+	"strings"
 	"testing"
 	"time"
+
+	"energy-mk/internal/logging"
 )
 
 // retrySourceFixture seeds a delivery whose durable send-start committed under
@@ -75,6 +80,14 @@ func TestRetryAfterSourceActivationSettlesStaleSource(t *testing.T) {
 	if outcome != "undelivered" || !finished.Valid {
 		t.Fatalf("attempt = %q finished=%v, want the closed undelivered attempt", outcome, finished.Valid)
 	}
+	var reason, retry string
+	var terminalAttempt, version int
+	if err := db.QueryRow(`SELECT terminal_reason_code,retry_disposition,terminal_attempt,diagnostic_version FROM deliveries WHERE id='delivery-i1'`).Scan(&reason, &retry, &terminalAttempt, &version); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "source_epoch_changed" || retry != "no_retry_known_failure" || terminalAttempt != 1 || version != 1 {
+		t.Fatalf("stale retry facts = %s/%s/%d/%d", reason, retry, terminalAttempt, version)
+	}
 	var claimedBy sql.NullString
 	var next sql.NullString
 	if err := db.QueryRow(`SELECT claimed_by, next_attempt_at FROM deliveries WHERE id='delivery-i1'`).
@@ -94,6 +107,35 @@ func TestRetryAfterSourceActivationSettlesStaleSource(t *testing.T) {
 	// A settled row is no longer dispatchable for this user.
 	if _, err := outbox.ProcessOnce(context.Background()); err != nil {
 		t.Fatalf("process after settlement: %v", err)
+	}
+}
+
+// TestStaleSourceRetryForwardsCancellationNotSkip pins the record that matches
+// the committed outcome: a stale-source retry settles the delivery cancelled,
+// so it forwards one cancellation record and never a terminal-skip record.
+func TestStaleSourceRetryForwardsCancellationNotSkip(t *testing.T) {
+	outbox, _, _ := retrySourceFixture(t, "ranok", 1)
+	var logs bytes.Buffer
+	outbox.log = slog.New(slog.NewTextHandler(&logs, nil))
+
+	item := claimed{DeliveryID: "delivery-i1", IntentID: "i1", Key: "old-1", ClaimToken: "delivery-worker"}
+	if _, err := outbox.finishRetry(context.Background(), item, 1, ClassRateLimited, 0, 30*time.Second); err != nil {
+		t.Fatalf("settle stale retry: %v", err)
+	}
+
+	logged := strings.TrimSpace(logs.String())
+	if got := strings.Count(logged, logging.MsgDeliveryCancellation); got != 1 {
+		t.Fatalf("cancellation entries = %d, want 1:\n%s", got, logged)
+	}
+	if strings.Contains(logged, logging.MsgDeliveryTerminalSkip) {
+		t.Fatalf("stale-source settlement emitted a terminal skip:\n%s", logged)
+	}
+	for _, required := range []string{
+		"attempt=1", "delivery_state=cancelled", "reason=source_epoch_changed",
+	} {
+		if !strings.Contains(logged, required) {
+			t.Fatalf("cancellation record missing %q:\n%s", required, logged)
+		}
 	}
 }
 

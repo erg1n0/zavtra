@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"log/slog"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -79,9 +80,11 @@ func (r *targetRuntime) NextScheduledEnd() time.Time { return r.next }
 
 func TestEvaluationJobExposesObservedEnd(t *testing.T) {
 	target := time.Date(2026, 11, 23, 19, 0, 0, 0, time.UTC)
-	runtime := &targetRuntime{fakeRuntime:newFakeRuntime(t, nil), next:target}
-	job := evaluationJob{runtime:runtime}
-	if got := job.NextWake(); !got.Equal(target) { t.Fatalf("wake=%s, want %s", got, target) }
+	runtime := &targetRuntime{fakeRuntime: newFakeRuntime(t, nil), next: target}
+	job := evaluationJob{runtime: runtime}
+	if got := job.NextWake(); !got.Equal(target) {
+		t.Fatalf("wake=%s, want %s", got, target)
+	}
 }
 
 func newFakeRuntime(t *testing.T, admin http.Handler) *fakeRuntime {
@@ -358,7 +361,7 @@ func TestRunDrivesSchedulerAndConsoleFromRuntime(t *testing.T) {
 func TestRunStopsAndReportsRuntimeFailure(t *testing.T) {
 	env := baseEnv(t)
 	runtime := newFakeRuntime(t, http.NotFoundHandler())
-	runtime.telegramErr = errors.New("telegram long poll failed")
+	runtime.telegramErr = errors.New("telegram long poll failed token=SECRET123")
 
 	deps := Dependencies{
 		Pipeline: runtime,
@@ -367,8 +370,9 @@ func TestRunStopsAndReportsRuntimeFailure(t *testing.T) {
 		},
 	}
 
+	var output strings.Builder
 	done := make(chan error, 1)
-	go func() { done <- Run(context.Background(), envLookup(env), io.Discard, deps) }()
+	go func() { done <- Run(context.Background(), envLookup(env), &output, deps) }()
 
 	select {
 	case err := <-done:
@@ -378,8 +382,116 @@ func TestRunStopsAndReportsRuntimeFailure(t *testing.T) {
 		if !strings.Contains(err.Error(), "telegram") || !strings.Contains(err.Error(), "telegram long poll failed") {
 			t.Fatalf("error does not identify the failed component: %v", err)
 		}
+		assertBoundedRuntimeRecord(t, output.String(), assertRuntimeRecord{level: "ERROR", component: "telegram", stage: "shutdown", operation: "shutdown", class: "internal", msg: logging.MsgServiceFailed})
 	case <-time.After(15 * time.Second):
 		t.Fatal("Run did not stop after the telegram component failed")
+	}
+}
+
+// assertRuntimeRecord pins the bounded fields of one operational runtime
+// failure record and checks that no raw error text reached the output.
+type assertRuntimeRecord struct {
+	level     string
+	component string
+	stage     string
+	operation string
+	class     string
+	msg       string
+}
+
+func assertBoundedRuntimeRecord(t *testing.T, output string, want assertRuntimeRecord) {
+	t.Helper()
+	var matches []map[string]any
+	for _, line := range strings.Split(strings.TrimSpace(output), "\n") {
+		if line == "" {
+			continue
+		}
+		var record map[string]any
+		if err := json.Unmarshal([]byte(line), &record); err != nil {
+			t.Fatalf("log line is not JSON: %v (%s)", err, line)
+		}
+		if record["level"] != want.level || record["component"] != want.component ||
+			record["stage"] != want.stage || record["msg"] != want.msg {
+			continue
+		}
+		matches = append(matches, record)
+	}
+	if len(matches) != 1 {
+		t.Fatalf("bounded runtime records = %d, want 1 (output %s)", len(matches), output)
+	}
+	record := matches[0]
+	if record["operation"] != want.operation || record["error_class"] != want.class {
+		t.Fatalf("record fields = %v, want operation=%s class=%s", record, want.operation, want.class)
+	}
+	for _, field := range []string{"msg", "stage", "operation", "error_class"} {
+		if _, ok := record[field]; !ok {
+			t.Fatalf("record is missing %q: %v", field, record)
+		}
+	}
+	if strings.Contains(output, "SECRET") || strings.Contains(output, "user:pass") {
+		t.Fatalf("raw error text leaked into the log: %s", output)
+	}
+}
+
+// failingListener fails the HTTP accept loop so Run takes its serve-failure
+// path without a real socket.
+type failingListener struct{ err error }
+
+func (l *failingListener) Accept() (net.Conn, error) { return nil, l.err }
+func (l *failingListener) Close() error              { return nil }
+func (l *failingListener) Addr() net.Addr            { return listenerAddr("127.0.0.1:0") }
+
+type listenerAddr string
+
+func (a listenerAddr) Network() string { return "tcp" }
+func (a listenerAddr) String() string  { return string(a) }
+
+func TestRunLogsHTTPServeFailureBounded(t *testing.T) {
+	env := baseEnv(t)
+	sentinel := errors.New("accept failed SECRET token=abc123 http://user:pass@example.invalid")
+	deps := Dependencies{
+		Pipeline: newFakeRuntime(t, http.NotFoundHandler()),
+		Listen: func(string, string) (net.Listener, error) {
+			return &failingListener{err: sentinel}, nil
+		},
+	}
+	var output strings.Builder
+	err := Run(context.Background(), envLookup(env), &output, deps)
+	if err == nil || !strings.Contains(err.Error(), "SECRET token=abc123") {
+		t.Fatalf("Run error = %v, want the unchanged wrapped cause", err)
+	}
+	assertBoundedRuntimeRecord(t, output.String(), assertRuntimeRecord{
+		level: "ERROR", component: "http", stage: "serve", operation: "unknown", class: "internal", msg: logging.MsgServiceFailed,
+	})
+}
+
+func TestRuntimeLifecycleHelpersLogBoundedRecords(t *testing.T) {
+	cases := []struct {
+		name string
+		log  func(*slog.Logger, error)
+		want assertRuntimeRecord
+	}{
+		{
+			name: "close application",
+			log:  logApplicationCloseFailure,
+			want: assertRuntimeRecord{level: "WARN", component: "app", stage: "cleanup", operation: "close", class: "internal", msg: logging.MsgCleanupFailed},
+		},
+		{
+			name: "http shutdown",
+			log:  logHTTPShutdownFailure,
+			want: assertRuntimeRecord{level: "WARN", component: "http", stage: "shutdown", operation: "shutdown", class: "internal", msg: logging.MsgCleanupFailed},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var output strings.Builder
+			log, err := logging.New(&output, "info")
+			if err != nil {
+				t.Fatal(err)
+			}
+			tc.log(log, errors.New("SECRET token=abc123 http://user:pass@example.invalid"))
+			assertBoundedRuntimeRecord(t, output.String(), tc.want)
+		})
 	}
 }
 
@@ -395,7 +507,8 @@ func contains(values []string, want string) bool {
 func TestRunFailsWithoutRequiredConfiguration(t *testing.T) {
 	env := baseEnv(t)
 	delete(env, config.EnvTelegramBotToken)
-	err := Run(context.Background(), envLookup(env), io.Discard, Dependencies{})
+	deps := Dependencies{Bootstrap: newBootstrapEmitter(io.Discard)}
+	err := Run(context.Background(), envLookup(env), io.Discard, deps)
 	if err == nil {
 		t.Fatal("Run accepted a configuration without the bot token")
 	}

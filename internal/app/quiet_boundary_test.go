@@ -2,6 +2,7 @@ package app
 
 import (
 	"context"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"time"
@@ -14,7 +15,10 @@ import (
 	tursogo "turso.tech/database/tursogo"
 )
 
-func TestQuietBoundaryFreezesTodayAndTomorrow(t *testing.T) {
+// The pre-window boundary is a tomorrow-only opportunity: the approved
+// contract removes the today-view materialisation, so exactly one frozen
+// tomorrow view exists and no today view is produced.
+func TestQuietBoundaryFreezesTomorrowOnly(t *testing.T) {
 	f := newPipelineFixture(t)
 	ctx := context.Background()
 	if err := f.pipe.PollRound(ctx); err != nil {
@@ -26,8 +30,70 @@ func TestQuietBoundaryFreezesTodayAndTomorrow(t *testing.T) {
 	if err := f.pipe.Evaluate(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if got := f.count(`SELECT COUNT(*) FROM intents WHERE dedup_key LIKE 'frozen:%' AND profile_id='profile-4242'`); got != 2 {
-		t.Fatalf("frozen boundary intents = %d, want today and tomorrow", got)
+	// The group key ends with the view's date label, so the encoded label is
+	// immediately followed by the dedup-key separator.
+	wantTomorrow := "%" + hex.EncodeToString([]byte("2026-11-24")) + ":%"
+	if got := f.count(`SELECT COUNT(*) FROM intents WHERE dedup_key LIKE 'frozen:%' AND profile_id='profile-4242' AND dedup_key LIKE ?`, wantTomorrow); got != 1 {
+		t.Fatalf("frozen tomorrow boundary intents = %d, want 1", got)
+	}
+	wantToday := "%" + hex.EncodeToString([]byte("2026-11-23")) + ":%"
+	if got := f.count(`SELECT COUNT(*) FROM intents WHERE dedup_key LIKE 'frozen:%' AND profile_id='profile-4242' AND dedup_key LIKE ?`, wantToday); got != 0 {
+		t.Fatalf("frozen today boundary intents = %d, want 0", got)
+	}
+}
+
+func TestQuietBoundaryRecordsUnpublishedSnapshotSuppression(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := context.Background()
+	if err := f.pipe.PollRound(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE profiles SET dnd_start='07:25', dnd_end='08:25' WHERE id='profile-4242'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE snapshots SET publication_state='unpublished' WHERE source_id='miyinvertor' AND region_id='mykolaiv'`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.pipe.Evaluate(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if got := f.count(`SELECT COUNT(*) FROM notification_suppressions WHERE profile_id='profile-4242' AND reason_code='snapshot_unpublished'`); got != 1 {
+		t.Fatalf("unpublished quiet suppression rows = %d, want 1", got)
+	}
+}
+
+func TestQuietBoundarySuppressionRechecksExpiredOpportunity(t *testing.T) {
+	f := newPipelineFixture(t)
+	ctx := context.Background()
+	if err := f.pipe.PollRound(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE profiles SET dnd_start='07:25', dnd_end='08:25' WHERE id='profile-4242'`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.db.ExecContext(ctx, `UPDATE snapshots SET publication_state='unpublished' WHERE source_id='miyinvertor' AND region_id='mykolaiv'`); err != nil {
+		t.Fatal(err)
+	}
+	profiles, err := (&alertProfiles{db: f.db}).ActiveProfiles(ctx)
+	if err != nil || len(profiles) != 1 {
+		t.Fatalf("profiles=%v err=%v", profiles, err)
+	}
+	// The captured occurrence matches the configured quiet start
+	// (07:25 Kyiv = 05:25Z), and time then advances past it.
+	start := f.now.Now().Add(5 * time.Minute)
+	view := alert.BoundaryView{
+		Profile: profiles[0], Start: start, End: start.Add(time.Hour),
+		DateLabel: "2026-11-24", Pre: true,
+	}
+	f.now.Advance(6 * time.Minute)
+	if err := recordQuietSuppression(ctx, f.pipe, view, "quiet|profile-4242|pre|boundary|2026-11-23", "miyinvertor", 1); err != nil {
+		t.Fatal(err)
+	}
+	// The opportunity expired after the view was captured, so the exact
+	// failing predicate is persisted instead of the stale capture being
+	// silently dropped.
+	if got := f.count(`SELECT COUNT(*) FROM notification_suppressions WHERE profile_id='profile-4242' AND reason_code='boundary_expired_during_pacing'`); got != 1 {
+		t.Fatalf("expired quiet opportunity suppressions = %d, want one boundary_expired_during_pacing row", got)
 	}
 }
 
@@ -76,7 +142,7 @@ func TestFrozenBoundaryRestartSkipsPacingAndRender(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 11, 23, 5, 25, 0, 0, time.UTC)
-	view := alert.BoundaryView{Profile: alert.Profile{ID: "profile-4242", Source: model.SourceID("miyinvertor")}, Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-23", Pre: true}
+	view := alert.BoundaryView{Profile: alert.Profile{ID: "profile-4242", Source: model.SourceID("miyinvertor")}, Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-24", Pre: true}
 	materializer := quietBoundaryMaterializer{pipeline: f.pipe, pacer: rejectingBoundaryPacer{}}
 	if err := materializer.Materialize(ctx, view); err != nil {
 		t.Fatal(err)
@@ -96,7 +162,7 @@ func TestFrozenBoundaryIdentitySurvivesSourceChange(t *testing.T) {
 		t.Fatal(err)
 	}
 	start := time.Date(2026, 11, 23, 5, 25, 0, 0, time.UTC)
-	view := alert.BoundaryView{Profile: alert.Profile{ID: "profile-4242", Source: model.SourceID("another-source")}, Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-23", Pre: true}
+	view := alert.BoundaryView{Profile: alert.Profile{ID: "profile-4242", Source: model.SourceID("another-source")}, Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-24", Pre: true}
 	if err := (&quietBoundaryMaterializer{pipeline: f.pipe, pacer: rejectingBoundaryPacer{}}).Materialize(ctx, view); err != nil {
 		t.Fatalf("committed occurrence was not found across source change: %v", err)
 	}

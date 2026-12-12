@@ -17,21 +17,23 @@ func (b *BatchEngine) ConsumeScope(ctx context.Context, profile Profile, scope B
 }
 
 // DigestAtPreSend re-runs the final digest check for a reserved generation and
-// renders its text from the given authoritative usable snapshot. A false
-// result means the generation must be suppressed with the returned reason
-// without sending and without fallback text.
-func DigestAtPreSend(profile Profile, generation BatchGeneration, state BatchState, snapshot model.Snapshot, now time.Time) (string, CloseReason, bool, error) {
+// renders its parts from the given authoritative usable today snapshot and the
+// same attempt's previous-day read (nil when missing or untrusted), both read
+// in the caller's pre-send transaction. A false result means the generation
+// must be suppressed with the returned reason without sending and without
+// fallback text.
+func DigestAtPreSend(profile Profile, generation BatchGeneration, state BatchState, today model.Snapshot, previous *model.Snapshot, now time.Time) ([]string, CloseReason, bool, error) {
 	immediate := immediateWindows(state.Events)
 	netEdits, digestEdits := netDigestWindows(generation.Baseline, state.Windows, immediate, now, profile.Settings.Lead)
 	if netEdits == 0 {
-		return "", CloseNoop, false, nil
+		return nil, CloseNoop, false, nil
 	}
 	if digestEdits == 0 {
-		return "", CloseUrgentOnly, false, nil
+		return nil, CloseUrgentOnly, false, nil
 	}
-	text, err := RenderDigest(profile, snapshot, now)
+	parts, err := RenderDigest(profile, today, previous, now)
 	if err != nil {
-		return "", "", false, err
+		return nil, "", false, err
 	}
-	return text, "", true, nil
+	return parts, "", true, nil
 }

@@ -60,13 +60,19 @@ func (f Freshness) SnapshotStale(snapshot model.Snapshot) bool {
 	return f.stale(snapshot.Provenance.FetchedAt, snapshot.Provenance.FirstObservedAt)
 }
 
-// CatalogueStale reports whether a catalogue observation exceeds either local
-// bound. An invalid catalogue is always unusable.
+// CatalogueStale reports whether a catalogue observation lacks a credible
+// fetch instant or exceeds its own fetch-recency bound. Catalogue content age
+// deliberately does not matter: an unchanged digest keeps its first
+// observation while a fresh fetch keeps it current. An invalid catalogue is
+// always unusable.
 func (f Freshness) CatalogueStale(catalogue Catalogue) bool {
 	if !catalogue.Valid {
 		return true
 	}
-	return f.stale(catalogue.FetchedAt, catalogue.FirstObservedAt)
+	if f.Now.IsZero() || !credibleInstant(f.Now, catalogue.FetchedAt) {
+		return true
+	}
+	return f.Now.Sub(catalogue.FetchedAt) > f.Thresholds.withDefaults().FetchRecency
 }
 
 func (f Freshness) stale(fetchedAt, firstObservedAt time.Time) bool {

@@ -9,14 +9,19 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
+	"net"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strings"
+	"syscall"
 	"time"
 	"unicode/utf16"
 	"unicode/utf8"
 
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 )
 
 // DefaultBaseURL is the public Bot API endpoint.
@@ -39,7 +44,6 @@ const (
 	maxCallbackAnswerRunes = 200
 	maxEditMessageRunes    = 4096
 )
-
 
 // maxMessageUTF16Units is Telegram's message-length limit in UTF-16 code
 // units. The guard counts the escaped HTML text literally with the same rule
@@ -253,12 +257,13 @@ type API struct {
 	// pollTimeout bounds only long-polling exchanges; every other call keeps
 	// client.Timeout. NewAPI defaults it to defaultPollHTTPTimeout.
 	pollTimeout time.Duration
+	logger      *slog.Logger
 }
 
 // NewAPI builds a client. An empty baseURL uses DefaultBaseURL; a nil HTTP
 // client uses a client with a finite overall timeout for non-polling calls.
 // The token is required and is never included in returned errors.
-func NewAPI(baseURL, token string, client *http.Client) (*API, error) {
+func NewAPI(baseURL, token string, client *http.Client, options ...APIOption) (*API, error) {
 	if strings.TrimSpace(token) == "" {
 		return nil, fmt.Errorf("telegram: empty bot token")
 	}
@@ -272,12 +277,21 @@ func NewAPI(baseURL, token string, client *http.Client) (*API, error) {
 	if client == nil {
 		client = &http.Client{Timeout: 30 * time.Second}
 	}
-	return &API{
+	api := &API{
 		baseURL:     strings.TrimSuffix(baseURL, "/"),
 		token:       token,
 		client:      client,
 		pollTimeout: defaultPollHTTPTimeout,
-	}, nil
+	}
+	for _, option := range options {
+		if option != nil {
+			option(api)
+		}
+	}
+	if api.logger == nil {
+		api.logger = slog.New(slog.DiscardHandler)
+	}
+	return api, nil
 }
 
 // GetUpdates performs one long-polling request. offset is the next update id
@@ -432,25 +446,43 @@ func (a *API) pollClient() *http.Client {
 // callWithClient performs one Bot API request with the supplied client, which
 // lets getUpdates opt into a longer budget than the shared client's timeout.
 func (a *API) callWithClient(ctx context.Context, client *http.Client, method string, payload any, result any) error {
+	started := time.Now()
+	// A per-call trace keeps connection reuse local to this attempt, so
+	// concurrent exchanges never share mutable observation state.
+	var reused *bool
+	ctx = httptrace.WithClientTrace(ctx, &httptrace.ClientTrace{
+		GotConn: func(info httptrace.GotConnInfo) {
+			value := info.Reused
+			reused = &value
+		},
+	})
 	encoded, err := json.Marshal(payload)
 	if err != nil {
+		a.recordAttemptFailure(ctx, method, started, "encode", reused, err)
 		return fmt.Errorf("telegram %s: encode request: %w", method, err)
 	}
 	endpoint := a.baseURL + "/bot" + a.token + "/" + method
 	request, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(encoded))
 	if err != nil {
+		a.recordAttemptFailure(ctx, method, started, "build", reused, err)
 		return fmt.Errorf("telegram %s: build request: %s", method, a.redact(err.Error()))
 	}
 	request.Header.Set("Content-Type", "application/json")
 
 	response, err := client.Do(request)
 	if err != nil {
+		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
+			return fmt.Errorf("telegram %s: %w", method, ctxErr)
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
+			a.recordAttemptFailure(ctx, method, started, "transport", reused, ctxErr)
 			return fmt.Errorf("telegram %s: %w", method, ctxErr)
 		}
 		// url.Error embeds the request URL, which contains the token. Keep only
 		// a fixed network category; the raw transport error never leaves here.
-		return &transportError{Method: method, Category: networkErrorClass(err)}
+		transport := &transportError{Method: method, Category: networkErrorClass(err)}
+		a.recordAttemptFailure(ctx, method, started, "transport", reused, transport)
+		return transport
 	}
 	defer func() {
 		_ = response.Body.Close()
@@ -462,16 +494,22 @@ func (a *API) callWithClient(ctx context.Context, client *http.Client, method st
 	if err := decoder.Decode(&envelope); err != nil {
 		// The body may be an HTML error page from a proxy. Keep the numeric
 		// status only; decoder text and the body are not diagnostic-safe.
-		return &responseError{Method: method, Status: response.StatusCode}
+		decodeErr := &responseError{Method: method, Status: response.StatusCode}
+		a.recordAttemptFailure(ctx, method, started, "decode", reused, decodeErr)
+		return decodeErr
 	}
 	if !envelope.OK {
-		return a.apiError(method, envelope, response.StatusCode)
+		apiErr := a.apiError(method, envelope, response.StatusCode)
+		a.recordAttemptFailure(ctx, method, started, "status", reused, apiErr)
+		return apiErr
 	}
 	if result == nil {
 		return nil
 	}
 	if err := json.Unmarshal(envelope.Result, result); err != nil {
-		return fmt.Errorf("telegram %s: decode result: %s", method, a.redact(err.Error()))
+		decodeErr := fmt.Errorf("%w: telegram %s: decode result: %s", ErrExchangeDecode, method, a.redact(err.Error()))
+		a.recordAttemptFailure(ctx, method, started, "decode", reused, decodeErr)
+		return decodeErr
 	}
 	return nil
 }
@@ -496,6 +534,80 @@ func (a *API) apiError(method string, envelope apiEnvelope, status int) error {
 		RetryAfter:  time.Duration(envelope.Parameters.RetryAfter) * time.Second,
 		CodeFromAPI: envelope.ErrorCode != nil && *envelope.ErrorCode != 0,
 	}
+}
+
+// APIOption configures a Bot API client. Zero options leave the client with a
+// discard logger, which is correct for fixtures but never for production.
+type APIOption func(*API)
+
+// WithLogger injects the process logger that owns the Bot API attempt records.
+func WithLogger(logger *slog.Logger) APIOption {
+	return func(api *API) {
+		if logger != nil {
+			api.logger = logger
+		}
+	}
+}
+
+// recordAttemptFailure writes exactly one operational record for a failed Bot
+// API attempt. The Bot API exchange owns this record, so callers must never
+// repeat it. Only bounded, pre-validated values are emitted: the method,
+// failure stage, elapsed time, observed connection reuse, numeric status, and
+// the sanitized class plus transport I/O classification. The upstream
+// description and raw error text are never read here.
+func (a *API) recordAttemptFailure(ctx context.Context, method string, started time.Time, stage string, reused *bool, err error) {
+	fields := []logging.Field{
+		logging.Component("telegram"),
+		logging.Stage(stage),
+		logging.Method(method),
+		logging.Duration(time.Since(started)),
+		logging.ErrorClass(ErrorClass(err)),
+	}
+	if reused != nil {
+		fields = append(fields, logging.ConnectionReused(*reused))
+	}
+	if status, ok := ErrorStatus(err); ok {
+		fields = append(fields, logging.Status(status))
+	} else {
+		var apiErr *APIError
+		if errors.As(err, &apiErr) && plausibleStatus(apiErr.Code) {
+			fields = append(fields, logging.Status(apiErr.Code))
+		}
+	}
+	var transportErr *transportError
+	if errors.As(err, &transportErr) {
+		operation, reason := ioFailure(err)
+		fields = append(fields, logging.IOOperation(operation), logging.IOReason(reason))
+	}
+	logging.EmitContext(ctx, a.logger, slog.LevelWarn, logging.MsgOutboundRequestFailed, fields...)
+}
+
+// ioFailure classifies a transport failure into the closed io_operation and
+// io_reason sets using typed network errors only.
+func ioFailure(err error) (operation, reason string) {
+	operation = "other"
+	var opErr *net.OpError
+	if errors.As(err, &opErr) {
+		switch opErr.Op {
+		case "read":
+			operation = "read"
+		case "write":
+			operation = "write"
+		}
+	}
+	switch {
+	case errors.Is(err, syscall.ECONNRESET):
+		reason = "reset"
+	case errors.Is(err, syscall.EPIPE):
+		reason = "pipe"
+	case errors.Is(err, io.ErrUnexpectedEOF):
+		reason = "unexpected_eof"
+	case errors.Is(err, io.EOF):
+		reason = "eof"
+	default:
+		reason = "other"
+	}
+	return operation, reason
 }
 
 // redact removes the bot token from a trust-boundary message.

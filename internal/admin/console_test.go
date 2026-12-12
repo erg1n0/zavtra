@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"strings"
 	"testing"
@@ -538,5 +539,126 @@ func TestSourcesPageInternalFailureIsGenericAndSecretFree(t *testing.T) {
 	}
 	if got := strings.Count(logged, "admin.internal_error"); got != 1 {
 		t.Fatalf("admin.internal_error occurrences = %d, want exactly 1: %q", got, logged)
+	}
+}
+
+// TestAdminInternalFaultsLogOneBoundedRecord drives each console route that
+// owns an internal fault and asserts one admin.internal_error record with the
+// fixed route action/stage, while the page stays generic and no sentinel value
+// reaches either the response or the log.
+func TestAdminInternalFaultsLogOneBoundedRecord(t *testing.T) {
+	const (
+		sentinel   = "raw-driver-sentinel-value"
+		credential = "fake-api-token-value"
+	)
+	cases := []struct {
+		name   string
+		path   string
+		form   url.Values
+		post   bool
+		inject func(*testEnv, error)
+		action string
+		stage  string
+	}{
+		{
+			name: "audit", path: "/admin/audit", post: false,
+			inject: func(env *testEnv, err error) { env.audit.err = err },
+			action: "audit.query", stage: "query",
+		},
+		{
+			name: "support access", path: "/admin/support/1", post: false,
+			inject: func(env *testEnv, err error) { env.support.auditErr = err },
+			action: "support.view", stage: "query",
+		},
+		{
+			name: "deletion", path: "/admin/deletions/7/complete", post: true,
+			form:   url.Values{"confirm": {"yes"}},
+			inject: func(env *testEnv, err error) { env.deletions.err = err },
+			action: "deletions.complete", stage: "delete",
+		},
+		{
+			name: "refresh", path: "/admin/refresh", post: true,
+			form:   url.Values{"scope": {"all"}},
+			inject: func(env *testEnv, err error) { env.refresh.err = err },
+			action: "refresh.immediate", stage: "audit",
+		},
+		{
+			name: "retention save", path: "/admin/retention", post: true,
+			form: url.Values{"delivery_days": {"30"}, "aggregate_days": {"730"}, "min_group": {"5"}},
+			inject: func(env *testEnv, err error) {
+				env.retention.err = err
+			},
+			action: "retention.save", stage: "persist",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			env := newTestEnvWithLogger(t, slog.New(slog.NewJSONHandler(&logs, nil)))
+			tc.inject(env, fmt.Errorf("%s credential=%s", sentinel, credential))
+
+			var recorder *httptest.ResponseRecorder
+			if tc.post {
+				recorder = env.post(t, tc.path, tc.form, true)
+			} else {
+				recorder = env.get(t, tc.path)
+			}
+			requireStatus(t, recorder, http.StatusInternalServerError)
+			body := recorder.Body.String()
+			requireContains(t, body, "Внутрішня помилка. Дію не виконано.")
+			requireAbsent(t, body, sentinel)
+			requireAbsent(t, body, credential)
+
+			raw := logs.String()
+			lines := strings.Split(strings.TrimSpace(raw), "\n")
+			if len(lines) != 1 {
+				t.Fatalf("log records = %d, want exactly 1: %q", len(lines), raw)
+			}
+			for _, want := range []string{
+				"admin.internal_error",
+				`"error_class":"internal"`,
+				`"action":"` + tc.action + `"`,
+				`"stage":"` + tc.stage + `"`,
+			} {
+				if !strings.Contains(raw, want) {
+					t.Fatalf("record missing %s: %q", want, raw)
+				}
+			}
+			requireAbsent(t, raw, sentinel)
+			requireAbsent(t, raw, credential)
+		})
+	}
+}
+
+// TestOrdinaryAdminOutcomesLogNothing pins the quiet paths: anonymous,
+// expired-or-revoked, CSRF-invalid, not-found, and conflict outcomes are not
+// operational errors.
+func TestOrdinaryAdminOutcomesLogNothing(t *testing.T) {
+	var logs bytes.Buffer
+	env := newTestEnvWithLogger(t, slog.New(slog.NewJSONHandler(&logs, nil)))
+
+	anonymous := serve(env, newRequest(t, http.MethodGet, "/admin/announcements", nil))
+	requireStatus(t, anonymous, http.StatusSeeOther)
+
+	unknown := newRequest(t, http.MethodGet, "/admin/", nil)
+	unknown.AddCookie(&http.Cookie{Name: "admin_session", Value: "expired-or-revoked"})
+	requireStatus(t, serve(env, unknown), http.StatusSeeOther)
+
+	csrfInvalid := env.post(t, "/admin/retention", url.Values{
+		"delivery_days": {"30"}, "aggregate_days": {"730"}, "min_group": {"5"},
+	}, false)
+	requireStatus(t, csrfInvalid, http.StatusForbidden)
+
+	notFound := env.get(t, "/admin/support/999")
+	requireStatus(t, notFound, http.StatusNotFound)
+	requireContains(t, notFound.Body.String(), "Запис не знайдено.")
+
+	env.announcements.items[0].State = "sent"
+	conflict := env.get(t, "/admin/announcements/a1/edit")
+	requireStatus(t, conflict, http.StatusConflict)
+	requireContains(t, conflict.Body.String(), "Дію відхилено через конфлікт стану.")
+
+	if logs.Len() != 0 {
+		t.Fatalf("ordinary outcomes emitted operational records: %q", logs.String())
 	}
 }

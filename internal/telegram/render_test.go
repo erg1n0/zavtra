@@ -264,31 +264,28 @@ func TestNowRendersSharedLayout(t *testing.T) {
 		want string
 	}{
 		{
-			name: "definite current with possible and next",
+			name: "definite current with possible",
 			view: func() NowView {
 				view := current()
 				view.PossibleCurrent = interval("17:00", "19:30", model.CertaintyPossible, today)
-				view.Next = interval("21:00", "23:00", model.CertaintyDefinite, today)
 				return view
 			}(),
 			want: "<b>🔴 Відключення за графіком</b>\n" +
 				"Київ · Черга <b>1.1</b>\n" +
 				"17.11.2026 · <b>до 18:00</b>\n" +
-				"🟡 можливе відключення до 19:30 · наступне: 🔴 21:00–23:00\n\n" +
+				"🟡 можливе відключення до 19:30\n\n" +
 				"Оновлено: 14:20",
 		},
 		{
-			name: "possible current with possible next",
+			name: "possible current",
 			view: func() NowView {
 				view := base(model.StateScheduled, today)
 				view.PossibleCurrent = interval("17:00", "19:30", model.CertaintyPossible, today)
-				view.NextPossible = interval("21:00", "23:00", model.CertaintyPossible, today)
 				return view
 			}(),
 			want: "<b>🟡 Можливе відключення за графіком</b>\n" +
 				"Київ · Черга <b>1.1</b>\n" +
-				"17.11.2026 · <b>можливе відключення до 19:30</b>\n" +
-				"наступне: 🟡 можливе 21:00–23:00\n\n" +
+				"17.11.2026 · <b>можливе відключення до 19:30</b>\n\n" +
 				"Оновлено: 14:20",
 		},
 		{
@@ -319,21 +316,17 @@ func TestNowRendersSharedLayout(t *testing.T) {
 				"Оновлено: 14:20",
 		},
 		{
-			name: "definite next wins over possible next",
+			name: "later interval is never displayed",
 			view: func() NowView {
 				view := base(model.StateScheduled, today)
 				view.Next = interval("21:00", "23:00", model.CertaintyDefinite, today)
 				view.NextPossible = interval("23:00", "01:00", model.CertaintyPossible, today)
 				return view
 			}(),
-			want: "<b>🟢 Відключень не заплановано</b>\n" +
-				"Київ · Черга <b>1.1</b>\n" +
-				"17.11.2026\n" +
-				"наступне: 🔴 21:00–23:00\n\n" +
-				"Оновлено: 14:20",
+			want: "Черга <b>1.1</b> Немає даних\n\nОновлено: 14:20",
 		},
 		{
-			name: "clear with a later window",
+			name: "published-empty never shows a later window",
 			view: func() NowView {
 				view := base(model.StateNoScheduledOutages, today)
 				view.Next = interval("21:00", "23:00", model.CertaintyDefinite, today)
@@ -341,8 +334,7 @@ func TestNowRendersSharedLayout(t *testing.T) {
 			}(),
 			want: "<b>🟢 Відключень не заплановано</b>\n" +
 				"Київ · Черга <b>1.1</b>\n" +
-				"17.11.2026\n" +
-				"наступне: 🔴 21:00–23:00\n\n" +
+				"17.11.2026\n\n" +
 				"Оновлено: 14:20",
 		},
 		{
@@ -378,30 +370,30 @@ func TestNowRendersSharedLayout(t *testing.T) {
 				"Оновлено: 22:05",
 		},
 		{
-			name: "mixed-day current and next omit the footer",
+			name: "mixed-day current and possible omit the footer",
 			view: func() NowView {
 				view := base(model.StateScheduled, today)
 				view.Current = interval("22:00", "00:30", model.CertaintyDefinite, previous)
-				view.Next = interval("21:00", "23:00", model.CertaintyDefinite, today)
+				view.PossibleCurrent = interval("23:00", "23:30", model.CertaintyPossible, today)
 				return view
 			}(),
 			want: "<b>🔴 Відключення за графіком</b>\n" +
 				"Київ · Черга <b>1.1</b>\n" +
 				"17.11.2026 · <b>до 00:30</b>\n" +
-				"наступне: 🔴 21:00–23:00",
+				"🟡 можливе відключення до 23:30",
 		},
 		{
 			name: "equal publication times from distinct snapshots omit the footer",
 			view: func() NowView {
 				view := base(model.StateScheduled, today)
 				view.Current = interval("16:00", "18:00", model.CertaintyDefinite, equalTimeDistinct)
-				view.Next = interval("21:00", "23:00", model.CertaintyDefinite, today)
+				view.PossibleCurrent = interval("18:30", "19:00", model.CertaintyPossible, today)
 				return view
 			}(),
 			want: "<b>🔴 Відключення за графіком</b>\n" +
 				"Київ · Черга <b>1.1</b>\n" +
 				"17.11.2026 · <b>до 18:00</b>\n" +
-				"наступне: 🔴 21:00–23:00",
+				"🟡 можливе відключення до 19:00",
 		},
 		{
 			name: "unknown publication time omits the footer",
@@ -656,7 +648,7 @@ func TestHelpDocumentsStatusKey(t *testing.T) {
 		"· 🔴 відключення",
 		"· 🟡 можливе",
 		"· 🟢 відключень за графіком не заплановано",
-		"· 🔴 наступне відключення · 🟡 наступне можливе відключення",
+		"Наступний інтервал показує лише /all: 🔴 наступне відключення · 🟡 наступне можливе відключення; /now наступний інтервал не показує.",
 		"У розкладі дня: " + dayLegend,
 		"Після відключення: ⏱️ Відключення за графіком завершилося — кінець запланованого вікна, не підтвердження живлення.",
 	}
@@ -759,6 +751,62 @@ func TestDayTimelineSplitsOversizedBulletsIntoFewestOrderedParts(t *testing.T) {
 		if units := testUTF16CodeUnits(text); units <= maxMessageUTF16Units {
 			t.Fatalf("parts %d and %d could be merged into %d units", i, i+1, units)
 		}
+	}
+}
+func TestUnknownApplicabilityDayTimelineRepeatsQualificationAcrossParts(t *testing.T) {
+	segments := dayCycleSegments(200)
+	view := DayView{
+		Queue: "1.1", Label: "2026-11-21", State: model.StateScheduled,
+		Trust: TrustApplicabilityUnknown, FetchedAt: renderFetchedAt, Segments: segments,
+	}
+	for _, render := range []struct {
+		name string
+		fn   func(DayView) []string
+	}{
+		{name: "day", fn: RenderTodayMessages},
+		{name: "tomorrow", fn: RenderTomorrowMessages},
+	} {
+		t.Run(render.name, func(t *testing.T) {
+			parts := render.fn(view)
+			if len(parts) < 2 {
+				t.Fatalf("got %d part(s), want multipart qualification", len(parts))
+			}
+			qualification := "<b>" + unknownApplicabilityLabel + "</b>"
+			advisory := unknownApplicabilityNotice
+			header := "Черга <b>1.1</b> розклад на " + map[string]string{"day": "сьогодні", "tomorrow": "завтра"}[render.name] + " (2026-11-21):"
+			var rows []string
+			for i, part := range parts {
+				if units := testUTF16CodeUnits(part); units > maxMessageUTF16Units {
+					t.Fatalf("part %d has %d UTF-16 units", i, units)
+				}
+				for _, repeated := range []string{qualification, advisory, header} {
+					if !strings.Contains(part, repeated) {
+						t.Errorf("part %d misses repeated %q:\n%s", i, repeated, part)
+					}
+				}
+				last := i == len(parts)-1
+				if strings.Contains(part, "Оновлено:") != last {
+					t.Errorf("part %d freshness placement incorrect:\n%s", i, part)
+				}
+				body := strings.TrimPrefix(part, qualification+"\n")
+				body = strings.TrimPrefix(body, advisory+"\n")
+				body = strings.TrimPrefix(body, header+"\n")
+				if last {
+					body = strings.TrimSuffix(body, "\n\nОновлено: 14:20")
+				}
+				if strings.TrimSpace(body) != "" {
+					rows = append(rows, strings.Split(body, "\n")...)
+				}
+			}
+			if len(rows) != len(segments) {
+				t.Fatalf("got %d rows, want %d", len(rows), len(segments))
+			}
+			for i, row := range rows {
+				if want := dayCycleBullets[i%len(dayCycleBullets)]; row != want {
+					t.Fatalf("row %d = %q, want %q", i, row, want)
+				}
+			}
+		})
 	}
 }
 
@@ -933,7 +981,7 @@ func TestHelpStatusKeyHasExactApprovedLayout(t *testing.T) {
 		"· 🔴 відключення\n" +
 		"· 🟡 можливе\n" +
 		"· 🟢 відключень за графіком не заплановано\n" +
-		"· 🔴 наступне відключення · 🟡 наступне можливе відключення\n" +
+		"Наступний інтервал показує лише /all: 🔴 наступне відключення · 🟡 наступне можливе відключення; /now наступний інтервал не показує.\n" +
 		"У розкладі дня: 🔴 відключення · 🟡 можливе · 🟢 живлення\n" +
 		"Після відключення: ⏱️ Відключення за графіком завершилося — кінець запланованого вікна, не підтвердження живлення.\n"
 	if !strings.Contains(help, want) {

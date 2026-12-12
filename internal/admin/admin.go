@@ -9,6 +9,7 @@ import (
 	"bytes"
 	"context"
 	"embed"
+	"energy-mk/internal/logging"
 	"errors"
 	"fmt"
 	"html/template"
@@ -264,17 +265,30 @@ func (s *Server) stylesheet(w http.ResponseWriter, r *http.Request) {
 func (s *Server) render(w http.ResponseWriter, pageName string, status int, page Page) {
 	tmpl, ok := s.templates[pageName]
 	if !ok {
+		s.renderFault()
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	var buffer bytes.Buffer
 	if err := tmpl.ExecuteTemplate(&buffer, "layout", page); err != nil {
+		s.renderFault()
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.WriteHeader(status)
 	_, _ = buffer.WriteTo(w)
+}
+
+// renderFault writes one classified rendering record. The record carries no
+// template text, page data, or error text: template failures are internal.
+func (s *Server) renderFault() {
+	logging.Emit(s.logger, slog.LevelError, logging.MsgInternalStorageFault,
+		logging.Component("render"),
+		logging.Stage("render"),
+		logging.Reason("template_fault"),
+		logging.ErrorClass("internal"),
+	)
 }
 
 // fail renders a truthful error page without exposing internal details.
@@ -294,10 +308,47 @@ func (s *Server) fail(w http.ResponseWriter, r *http.Request, err error) {
 			page.Error = message
 		} else {
 			page.Error = "Внутрішня помилка. Дію не виконано."
-			s.logger.Error("admin internal failure", "event", internalErrorEvent, "status", status)
+			action, stage := adminFaultContext(r)
+			attributes := []any{"event", internalErrorEvent, "status", status, "error_class", apperr.Class(err)}
+			if action != "" {
+				attributes = append(attributes, "action", action, "stage", stage)
+			}
+			s.logger.Error("admin internal failure", attributes...)
 		}
 	}
 	s.render(w, "error.html", status, page)
+}
+
+// adminFaultContext returns the bounded action and stage for the console route
+// that reached fail. Values are fixed per route; no request value is logged.
+func adminFaultContext(r *http.Request) (string, string) {
+	path := r.URL.Path
+	switch {
+	case strings.HasPrefix(path, "/admin/support"):
+		if strings.HasSuffix(path, "/photo") {
+			return "support.photo", "read"
+		}
+		return "support.view", "query"
+	case strings.HasPrefix(path, "/admin/deletions"):
+		if r.Method == http.MethodPost {
+			return "deletions.complete", "delete"
+		}
+		return "deletions.pending", "query"
+	case path == "/admin/retention":
+		if r.Method == http.MethodPost {
+			return "retention.save", "persist"
+		}
+		return "retention.settings", "read"
+	case path == "/admin/refresh":
+		return "refresh.immediate", "audit"
+	case path == "/admin/audit":
+		return "audit.query", "query"
+	case path == "/admin/":
+		return "dashboard.read", "query"
+	case path == "/admin/sources":
+		return "sources.read", "health"
+	}
+	return "", ""
 }
 
 func formValue(r *http.Request, name string) string {

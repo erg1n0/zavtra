@@ -119,6 +119,45 @@ func TestBatchOutboxRetryRendersFromEachAttemptSnapshot(t *testing.T) {
 	}
 }
 
+func TestBatchOutboxNoNetChangesSkipsWithExactReason(t *testing.T) {
+	now := time.Date(2026, 11, 23, 12, 0, 0, 0, time.UTC)
+	window := prepareInterval("iv-1", now.Add(4*time.Hour), now.Add(5*time.Hour))
+	db := seedBatchPrepareFixture(t, now, []model.Interval{window}, []model.Interval{window}, status.ChangeAdded, 1, 1)
+	execBatchSQL(t, db, `UPDATE intents SET state='pending',not_before=?,expires_at=? WHERE id='intent-1'`,
+		now.Format(time.RFC3339), now.Add(2*time.Hour).Format(time.RFC3339))
+	execBatchSQL(t, db, `UPDATE deliveries SET state='pending' WHERE id='delivery-1'`)
+	insertPrepareSnapshot(t, db, prepareSnapshot{
+		id: "snap", fetchedAt: now.Add(-time.Hour), windows: []model.Interval{window},
+	})
+	sender := &retryingBatchSender{}
+	fake := clock.NewFakeClock(now)
+	outbox, err := delivery.NewOutbox(db, delivery.Options{
+		Clock: fake, Sender: sender, Recipients: alwaysRecipient{},
+		Batch:  &batchHook{db: db, clock: fake, config: alert.Config{}},
+		Logger: slog.New(slog.DiscardHandler), Config: delivery.Config{Location: time.UTC},
+		Pacer: immediatePacer{}, Jitter: func() float64 { return 0 },
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := outbox.ProcessOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if sender.count() != 0 {
+		t.Fatal("netted-out digest reached transport")
+	}
+	var state, reason string
+	if err := db.QueryRow(`SELECT state,terminal_reason_code FROM deliveries WHERE id='delivery-1'`).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != "skipped" || reason != "digest_no_net_changes" {
+		t.Fatalf("terminal = %q/%q, want skipped/digest_no_net_changes", state, reason)
+	}
+	if got := countRows(t, db, `SELECT COUNT(*) FROM change_batches WHERE id=1 AND state='closed'`); got != 1 {
+		t.Fatal("skipped digest did not close its generation")
+	}
+}
+
 // TestBatchPrepareSuppressionDecisionsStayErrorFree covers the eligibility
 // suppressions that are skip decisions rather than render errors: an
 // unreserved generation, a fully netted-out edit set (CloseNoop), and an edit
@@ -154,7 +193,7 @@ func TestBatchPrepareSuppressionDecisionsStayErrorFree(t *testing.T) {
 				})
 				return db
 			},
-			reason: "noop",
+			reason: "digest_no_net_changes",
 		},
 		{
 			name: "urgent only",

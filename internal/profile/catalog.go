@@ -2,11 +2,13 @@ package profile
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/schedule/model"
+	"energy-mk/internal/store"
 )
 
 // EnabledRegions lists the regions enabled for the active source.
@@ -72,10 +74,22 @@ func (s *Service) operatorExists(ctx context.Context, region model.RegionID, ope
 	return count > 0, nil
 }
 
-// Queues returns the source-derived quick options for a region and operator.
-// Only queues with a verified mapping are offered; free-text queue identifiers
-// are never accepted in their place.
+// Queues returns current source-derived options for a region and operator.
 func (s *Service) Queues(ctx context.Context, region model.RegionID, operator model.OperatorID) ([]QueueOption, error) {
+	if region == "dnipro" && operator == "dnem" && (s.source == "miyinvertor" || s.source == "") {
+		publication, err := store.CurrentDNEMPublication(ctx, s.db)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, nil
+		}
+		if err != nil {
+			return nil, fmt.Errorf("list dnem publication queues: %w", err)
+		}
+		queues := make([]QueueOption, 0, len(publication.QueueIDs))
+		for _, id := range publication.QueueIDs {
+			queues = append(queues, QueueOption{Key: model.QueueKey(id), Name: id})
+		}
+		return queues, nil
+	}
 	query := `
 SELECT DISTINCT m.queue_key, COALESCE(q.name, '')
 FROM queue_mappings m
@@ -109,6 +123,18 @@ WHERE m.region_id = ? AND m.operator_id = ? AND m.verified_at IS NOT NULL`
 // queueMapped validates that the source publishes a verified mapping for the
 // exact region, operator, and queue selection.
 func (s *Service) queueMapped(ctx context.Context, region model.RegionID, operator model.OperatorID, queue model.QueueKey) error {
+	if region == "dnipro" && operator == "dnem" && (s.source == "miyinvertor" || s.source == "") {
+		queues, err := s.Queues(ctx, region, operator)
+		if err != nil {
+			return err
+		}
+		for _, option := range queues {
+			if option.Key == queue {
+				return nil
+			}
+		}
+		return &apperr.ValidationError{Field: "queue", Err: apperr.ErrUnmappedQueue}
+	}
 	query := `SELECT COUNT(*) FROM queue_mappings WHERE region_id = ? AND operator_id = ? AND queue_key = ? AND verified_at IS NOT NULL`
 	args := []any{string(region), string(operator), string(queue)}
 	if s.source != "" {

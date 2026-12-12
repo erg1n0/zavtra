@@ -141,12 +141,12 @@ AND send_started_at IS NULL AND semantic_subject IS NULL AND `+predicate, 1)
 	assertLegacyProvenance()
 	exec(`INSERT INTO source_activation(id,source_id,activated_at,epoch) VALUES (1,'miyinvertor','now',1)`)
 	// Even an unattributed row in the active stream cannot age either operator's snapshot.
-	exec(`INSERT INTO snapshot_observations VALUES ('miyinvertor','dnipro','unattributed','3.1','2026-11-23','shared','old')`)
-	exec(`INSERT INTO snapshot_observations VALUES
+	exec(`INSERT INTO snapshot_observations (source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at) VALUES ('miyinvertor','dnipro','unattributed','3.1','2026-11-23','shared','old')`)
+	exec(`INSERT INTO snapshot_observations (source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at) VALUES
  ('miyinvertor','dnipro','dnem','3.1','2026-11-23','shared','first-dnem'),
  ('miyinvertor','dnipro','tsek','3.1','2026-11-23','shared','first-tsek')
  ON CONFLICT(source_id,region_id,operator_id,queue_key,date_label,digest) DO NOTHING`)
-	exec(`INSERT INTO snapshot_observations VALUES ('miyinvertor','dnipro','dnem','3.1','2026-11-23','shared','refetched')
+	exec(`INSERT INTO snapshot_observations (source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at) VALUES ('miyinvertor','dnipro','dnem','3.1','2026-11-23','shared','refetched')
  ON CONFLICT(source_id,region_id,operator_id,queue_key,date_label,digest) DO NOTHING`)
 	assertCount(`SELECT count(*) FROM snapshot_observations WHERE source_id='miyinvertor' AND region_id='dnipro' AND queue_key='3.1' AND date_label='2026-11-23' AND digest='shared' AND
  ((operator_id='dnem' AND first_observed_at='first-dnem') OR (operator_id='tsek' AND first_observed_at='first-tsek'))`, 2)

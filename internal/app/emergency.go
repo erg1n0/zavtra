@@ -20,18 +20,17 @@ import (
 const mykolaivEmergencyOperator model.OperatorID = offenergy.Operator
 
 // emergencyEvidenceSource reads the effective Mykolaiv episode from the
-// emergency store and expires it by fetch recency. A missing or stale row is
-// unknown, never clear, so an interrupted poll can neither fabricate a warning
-// nor release a known emergency.
+// emergency store and expires a clear by catalogue fetch recency. A missing or
+// stale clear is unknown, never clear, so an interrupted poll can neither
+// fabricate a warning nor release a known emergency.
 type emergencyEvidenceSource struct {
-	reader            store.EmergencyEpisodeReader
-	clock             clock.Clock
-	maxAge            time.Duration
-	maxObservationAge time.Duration
+	reader       store.EmergencyEpisodeReader
+	clock        clock.Clock
+	fetchRecency time.Duration
 }
 
-func newEmergencyEvidenceSource(reader store.EmergencyEpisodeReader, c clock.Clock, maxAge, maxObservationAge time.Duration) *emergencyEvidenceSource {
-	return &emergencyEvidenceSource{reader: reader, clock: c, maxAge: maxAge, maxObservationAge: maxObservationAge}
+func newEmergencyEvidenceSource(reader store.EmergencyEpisodeReader, c clock.Clock, fetchRecency time.Duration) *emergencyEvidenceSource {
+	return &emergencyEvidenceSource{reader: reader, clock: c, fetchRecency: fetchRecency}
 }
 
 // EmergencyEvidence implements alert.EmergencySource for the evaluator.
@@ -63,7 +62,7 @@ func (s *emergencyEvidenceSource) forScopeReader(ctx context.Context, reader sto
 	if !found || episode.UpdatedAt.IsZero() {
 		return unknown, nil
 	}
-	stale := s.maxAge > 0 && s.clock.Now().UTC().After(episode.UpdatedAt.Add(s.maxAge))
+
 	switch episode.State {
 	case store.EmergencyActive:
 		if episode.EpisodeID == "" {
@@ -73,14 +72,11 @@ func (s *emergencyEvidenceSource) forScopeReader(ctx context.Context, reader sto
 		// an expired observation cannot downgrade it to unknown.
 		return alert.EmergencyEvidence{State: alert.EmergencyActive, EpisodeID: episode.EpisodeID}, nil
 	case store.EmergencyClear:
-		if stale {
-			return unknown, nil
-		}
-		expired, err := s.clearObservationExpired(ctx, reader, region, episode.EvidenceDigest)
+		current, err := s.clearCatalogueCurrent(ctx, reader, region, episode.EvidenceDigest)
 		if err != nil {
 			return alert.EmergencyEvidence{}, err
 		}
-		if expired {
+		if !current {
 			return unknown, nil
 		}
 		return alert.EmergencyEvidence{State: alert.EmergencyClear}, nil
@@ -89,17 +85,18 @@ func (s *emergencyEvidenceSource) forScopeReader(ctx context.Context, reader sto
 	}
 }
 
-// clearObservationExpired reports whether either catalogue in the clear
-// evidence has been observed longer than the publication age bound. The lookup
-// is tied to the episode's own evidence digest and each catalogue's durable
-// first observation, so a recurring older catalogue cannot borrow a newer
-// combination or health timestamp.
-func (s *emergencyEvidenceSource) clearObservationExpired(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, evidenceDigest string) (bool, error) {
-	if s.maxObservationAge <= 0 {
+// clearCatalogueCurrent reports whether both catalogues in the clear evidence
+// were fetched within the fetch-recency bound. Recency comes from the durable
+// last observation of each exact digest; a missing, never-observed, zero,
+// future, or older instant is not current and never clears. Lookups are tied
+// to the episode's own evidence digest, so an older recurring combination
+// cannot borrow a newer one.
+func (s *emergencyEvidenceSource) clearCatalogueCurrent(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, evidenceDigest string) (bool, error) {
+	if s.fetchRecency <= 0 {
 		return false, nil
 	}
 	query := `
-SELECT gav_digest, sgav_digest, first_observed_at FROM emergency_evidence
+SELECT gav_digest, sgav_digest FROM emergency_evidence
 WHERE source_id=? AND region_id=? AND operator_id=? AND state='clear'`
 	args := []any{string(offenergy.SourceID), string(region), string(mykolaivEmergencyOperator)}
 	if evidenceDigest != "" {
@@ -107,41 +104,38 @@ WHERE source_id=? AND region_id=? AND operator_id=? AND state='clear'`
 		args = append(args, evidenceDigest)
 	}
 	query += ` ORDER BY seq DESC LIMIT 1`
-	var gavDigest, sgavDigest, firstObserved string
-	err := reader.QueryRowContext(ctx, query, args...).Scan(&gavDigest, &sgavDigest, &firstObserved)
+	var gavDigest, sgavDigest string
+	err := reader.QueryRowContext(ctx, query, args...).Scan(&gavDigest, &sgavDigest)
 	if errors.Is(err, sql.ErrNoRows) {
-		return true, nil
+		return false, nil
 	}
 	if err != nil {
 		return false, fmt.Errorf("app: load clear emergency evidence: %w", err)
 	}
-	combined := parseTime(firstObserved)
+	now := s.clock.Now().UTC()
 	for _, catalogue := range []struct{ kind, digest string }{
 		{kind: offenergy.CatalogueGAV.Label(), digest: gavDigest},
 		{kind: offenergy.CatalogueSGAV.Label(), digest: sgavDigest},
 	} {
-		observed, found, err := s.catalogueFirstObserved(ctx, reader, region, catalogue.kind, catalogue.digest)
+		observed, found, err := s.catalogueLastObserved(ctx, reader, region, catalogue.kind, catalogue.digest)
 		if err != nil {
 			return false, err
 		}
-		if !found || observed.IsZero() {
-			observed = combined
-		}
-		if observed.IsZero() || s.clock.Now().UTC().After(observed.Add(s.maxObservationAge)) {
-			return true, nil
+		if !found || observed.IsZero() || observed.After(now) || now.Sub(observed) > s.fetchRecency {
+			return false, nil
 		}
 	}
-	return false, nil
+	return true, nil
 }
 
-func (s *emergencyEvidenceSource) catalogueFirstObserved(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, kind, digest string) (time.Time, bool, error) {
+func (s *emergencyEvidenceSource) catalogueLastObserved(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, kind, digest string) (time.Time, bool, error) {
 	var observed sql.NullString
 	err := reader.QueryRowContext(ctx, `
-SELECT MIN(first_observed_at) FROM snapshot_observations
+SELECT MAX(last_observed_at) FROM snapshot_observations
 WHERE source_id=? AND region_id=? AND operator_id=? AND queue_key=? AND digest=?`,
 		string(offenergy.SourceID), string(region), string(mykolaivEmergencyOperator), kind, digest).Scan(&observed)
 	if err != nil {
-		return time.Time{}, false, fmt.Errorf("app: load catalogue observation age: %w", err)
+		return time.Time{}, false, fmt.Errorf("app: load catalogue last observation: %w", err)
 	}
 	if !observed.Valid {
 		return time.Time{}, false, nil

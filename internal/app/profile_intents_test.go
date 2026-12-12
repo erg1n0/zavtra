@@ -1,11 +1,15 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"log/slog"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -227,6 +231,333 @@ func TestSilenceToggleNeverRevivesClaimedBoundary(t *testing.T) {
 	}
 	if got := f.intentState(t, "claimed-boundary"); got != "cancelled" {
 		t.Fatalf("claimed boundary after silence toggle = %q, want cancelled", got)
+	}
+}
+
+func TestProfileInvalidationPersistsTerminalReasons(t *testing.T) {
+	for _, tc := range []struct{ change, want string }{
+		{profile.ReasonScopeChange, "scope_changed"},
+		{profile.ReasonSilence, "notifications_disabled"},
+		{"quiet_change", "profile_changed"},
+		{profile.ReasonDeletion, "deletion_requested"},
+	} {
+		t.Run(tc.change, func(t *testing.T) {
+			f := newIntentFixture(t, nil)
+			f.insertIntent(t, storedIntent{id: "pending", dedupKey: "pending", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+			f.insertDelivery(t, "delivery-pending", "pending", 42, "pending")
+			if err := f.invalidator.Invalidate(context.Background(), 42, tc.change); err != nil {
+				t.Fatal(err)
+			}
+			var state, reason string
+			if err := f.db.QueryRow(`SELECT state,COALESCE(terminal_reason_code,'') FROM deliveries WHERE id='delivery-pending'`).Scan(&state, &reason); err != nil {
+				t.Fatal(err)
+			}
+			if state != "cancelled" || reason != tc.want {
+				t.Fatalf("delivery = %s/%s, want cancelled/%s", state, reason, tc.want)
+			}
+		})
+	}
+}
+
+func TestAlertCancellationRecordsSupersededAndProtectsTerminalIntent(t *testing.T) {
+	f := newIntentFixture(t, nil)
+	for _, row := range []struct{ id, state string }{{"pending-alert", "pending"}, {"sent-alert", "sent"}} {
+		f.insertIntent(t, storedIntent{id: row.id, dedupKey: row.id, profileID: f.profileID, kind: string(alert.KindStart), payload: map[string]string{}, state: row.state, notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+		f.insertDelivery(t, "delivery-"+row.id, row.id, 42, "pending")
+	}
+	a := &alertIntents{db: f.db, clock: f.clock}
+	if err := a.Cancel(context.Background(), []string{"pending-alert", "sent-alert"}); err != nil {
+		t.Fatal(err)
+	}
+	var state, reason string
+	if err := f.db.QueryRow(`SELECT state,COALESCE(terminal_reason_code,'') FROM deliveries WHERE id='delivery-pending-alert'`).Scan(&state, &reason); err != nil {
+		t.Fatal(err)
+	}
+	if state != "cancelled" || reason != "superseded" {
+		t.Fatalf("delivery = %s/%s", state, reason)
+	}
+	if got := f.deliveryState(t, "delivery-sent-alert"); got != "pending" {
+		t.Fatalf("protected delivery = %s", got)
+	}
+}
+
+func TestAlertCancellationCommitsBoundedChunks(t *testing.T) {
+	f := newIntentFixture(t, nil)
+	keys := make([]string, 101)
+	for i := range keys {
+		id := fmt.Sprintf("bulk-%03d", i)
+		keys[i] = id
+		f.insertIntent(t, storedIntent{id: id, dedupKey: id, profileID: f.profileID, kind: string(alert.KindStart), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+		f.insertDelivery(t, "delivery-"+id, id, 42, "pending")
+	}
+	if _, err := f.db.Exec(`CREATE TRIGGER reject_last BEFORE UPDATE OF state ON deliveries WHEN OLD.id='delivery-bulk-100' BEGIN SELECT RAISE(ABORT, 'rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	err := (&alertIntents{db: f.db, clock: f.clock}).Cancel(context.Background(), keys)
+	if err == nil {
+		t.Fatal("expected second chunk to fail")
+	}
+	var cancelled int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE state='cancelled'`).Scan(&cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled != 100 {
+		t.Fatalf("committed cancellations = %d, want 100", cancelled)
+	}
+}
+
+func TestProfileInvalidationCommitsBoundedChunks(t *testing.T) {
+	f := newIntentFixture(t, nil)
+	var logs bytes.Buffer
+	f.invalidator.log = slog.New(slog.NewTextHandler(&logs, nil))
+	for i := range 101 {
+		id := fmt.Sprintf("profile-bulk-%03d", i)
+		f.insertIntent(t, storedIntent{id: id, dedupKey: id, profileID: f.profileID, kind: string(alert.KindStart), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+		f.insertDelivery(t, "delivery-"+id, id, 42, "pending")
+	}
+	if _, err := f.db.Exec(`CREATE TRIGGER reject_profile_last BEFORE UPDATE OF state ON deliveries WHEN OLD.id='delivery-profile-bulk-100' BEGIN SELECT RAISE(ABORT, 'rejected'); END`); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.invalidator.Invalidate(context.Background(), 42, profile.ReasonScopeChange); err == nil {
+		t.Fatal("expected second chunk to fail")
+	}
+	var cancelled int
+	if err := f.db.QueryRow(`SELECT COUNT(*) FROM deliveries WHERE state='cancelled'`).Scan(&cancelled); err != nil {
+		t.Fatal(err)
+	}
+	if cancelled != 100 {
+		t.Fatalf("committed cancellations = %d, want 100", cancelled)
+	}
+	if got := strings.Count(logs.String(), "reason_code=scope_changed"); got != 100 {
+		t.Fatalf("committed decision records=%d, want 100", got)
+	}
+}
+
+type failingDecisionWriter struct{}
+
+func (failingDecisionWriter) Write([]byte) (int, error) { return 0, errors.New("logging unavailable") }
+
+func TestProfileCommitIgnoresLoggingFailure(t *testing.T) {
+	f := newIntentFixture(t, func(i profile.TxIntentInvalidator) profile.IntentInvalidator { return i })
+	f.invalidator.log = slog.New(slog.NewTextHandler(failingDecisionWriter{}, nil))
+	f.insertIntent(t, storedIntent{id: "log-failure", dedupKey: "log-failure", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+	f.insertDelivery(t, "delivery-log-failure", "log-failure", 42, "pending")
+	window, err := profile.ParseQuietHours("23:00", "07:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.SetQuietHours(context.Background(), 42, &window); err != nil {
+		t.Fatalf("committed change returned logging error: %v", err)
+	}
+	if got := f.deliveryState(t, "delivery-log-failure"); got != "cancelled" {
+		t.Fatalf("delivery state = %s", got)
+	}
+}
+
+func TestProfileCancellationReachesSafeProductionLog(t *testing.T) {
+	for _, tc := range []struct{ change, reason string }{
+		{"quiet_change", "profile_changed"},
+		{profile.ReasonSilence, "notifications_disabled"},
+		{profile.ReasonScopeChange, "scope_changed"},
+		{profile.ReasonDeletion, "deletion_requested"},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			f := newIntentFixture(t, nil)
+			logger, logs := captureDeliveryForwarding(t)
+			f.invalidator.log = logger
+			const id = "delivery-private-id"
+			f.insertIntent(t, storedIntent{id: "private-intent", dedupKey: "private-intent", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+			f.insertDelivery(t, id, "private-intent", 42, "pending")
+			if err := f.invalidator.Invalidate(context.Background(), 42, tc.change); err != nil {
+				t.Fatal(err)
+			}
+			records := decodeDiagnosticRecords(t, logs)
+			if len(records) != 1 {
+				t.Fatalf("records = %v, want exactly one committed cancellation", records)
+			}
+			record := records[0]
+			if record["msg"] != "delivery terminal cancellation" || record["reason"] != tc.reason || record["reason_code"] != tc.reason || record["delivery_state"] != "cancelled" || record["delivery_id"] != store.NotificationDeliveryCorrelation(id) {
+				t.Fatalf("unexpected cancellation record: %v", record)
+			}
+			if strings.Contains(logs.String(), id) || strings.Contains(logs.String(), "private-intent") {
+				t.Fatalf("private identity leaked: %s", logs.String())
+			}
+		})
+	}
+}
+
+func TestCatalogueReasonsReachSafeProductionLog(t *testing.T) {
+	f := newIntentFixture(t, nil)
+	rows, err := f.db.Query(`SELECT code FROM notification_reason_catalogue WHERE description_version=1 ORDER BY code`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	logger, logs := captureDeliveryForwarding(t)
+	var reasons []string
+	for rows.Next() {
+		var reason string
+		if err := rows.Scan(&reason); err != nil {
+			t.Fatal(err)
+		}
+		reasons = append(reasons, reason)
+		delivery.EmitCommittedDecisions(context.Background(), logger, nil, []store.TerminalChange{{
+			DeliveryID: "safe-delivery-id", State: "cancelled", Reason: store.ReasonCode(reason),
+			DescriptionVersion: 1, At: intentTestNow,
+		}}, string(alert.KindStart), 0, "", "")
+	}
+	if err := rows.Err(); err != nil {
+		t.Fatal(err)
+	}
+	records := decodeDiagnosticRecords(t, logs)
+	if len(records) != len(reasons) || len(reasons) == 0 {
+		t.Fatalf("forwarded %d records for %d catalogue reasons", len(records), len(reasons))
+	}
+	for i, reason := range reasons {
+		if records[i]["reason"] != reason || records[i]["reason_code"] != reason || records[i]["msg"] != "delivery terminal cancellation" {
+			t.Fatalf("reason %q: unexpected record %v", reason, records[i])
+		}
+	}
+}
+
+func TestProfilePolicyCommitEmitsCancellationRecords(t *testing.T) {
+	f := newIntentFixture(t, func(i profile.TxIntentInvalidator) profile.IntentInvalidator { return i })
+	var logs bytes.Buffer
+	f.invalidator.log = slog.New(slog.NewTextHandler(&logs, nil))
+	for i := range 101 {
+		id := fmt.Sprintf("policy-%03d", i)
+		f.insertIntent(t, storedIntent{id: id, dedupKey: id, profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+		f.insertDelivery(t, "delivery-"+id, id, 42, "pending")
+	}
+	window, err := profile.ParseQuietHours("23:00", "07:00")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.service.SetQuietHours(context.Background(), 42, &window); err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Count(logs.String(), "reason_code=profile_changed"); got != 101 {
+		t.Fatalf("committed decision records=%d, want 101", got)
+	}
+}
+
+func TestProfileOuterTransactionCommitRollbackAndDispatch(t *testing.T) {
+	for _, commit := range []bool{false, true} {
+		t.Run(fmt.Sprint(commit), func(t *testing.T) {
+			f := newIntentFixture(t, func(i profile.TxIntentInvalidator) profile.IntentInvalidator { return i })
+			var logs bytes.Buffer
+			f.invalidator.log = newDeliveryDiagnostics(slog.New(slog.NewTextHandler(&logs, nil)))
+			for i := range 101 {
+				id := fmt.Sprintf("outer-%03d", i)
+				kind := string(alert.KindPrewarning)
+				if i%2 == 1 {
+					kind = string(alert.KindStart)
+				}
+				f.insertIntent(t, storedIntent{id: id, dedupKey: id, profileID: f.profileID, kind: kind, payload: prewarningPayload(f.profileID, intentTestNow.Add(time.Hour), intentTestNow.Add(2*time.Hour)), state: "pending", notBefore: intentTestNow.Add(-time.Minute), expiresAt: intentTestNow.Add(2 * time.Hour)})
+				f.insertDelivery(t, "delivery-"+id, id, 42, "pending")
+			}
+			ctx := context.Background()
+			tx, err := f.db.BeginTx(ctx, nil)
+			if err != nil {
+				t.Fatal(err)
+			}
+			bound := f.service.WithTx(tx)
+			if _, err := bound.ApplyInteractive(ctx, 42, profile.InteractiveChange{Kind: profile.InteractiveQueue, Queue: "1.2"}); err != nil {
+				t.Fatal(err)
+			}
+			if logs.Len() != 0 {
+				t.Fatal("logged before transaction completed")
+			}
+			if commit {
+				if err := tx.Commit(); err != nil {
+					t.Fatal(err)
+				}
+				bound.EmitCommitted(ctx)
+				bound.EmitCommitted(ctx)
+				if got := strings.Count(logs.String(), "reason_code=scope_changed"); got != 101 {
+					t.Fatalf("records=%d, want 101", got)
+				}
+				if got := strings.Count(logs.String(), "kind=prewarning"); got != 51 {
+					t.Fatalf("prewarning records=%d, want 51", got)
+				}
+				if got := strings.Count(logs.String(), "kind=start"); got != 50 {
+					t.Fatalf("start records=%d, want 50", got)
+				}
+				for i := range 101 {
+					id := fmt.Sprintf("delivery-outer-%03d", i)
+					kind := "prewarning"
+					if i%2 == 1 {
+						kind = "start"
+					}
+					matches := 0
+					for _, line := range strings.Split(logs.String(), "\n") {
+						if strings.Contains(line, "delivery_id="+store.NotificationDeliveryCorrelation(id)) {
+							matches++
+							if !strings.Contains(line, "kind="+kind) || !strings.Contains(line, "reason_code=scope_changed") {
+								t.Errorf("incorrect decision for %s: %s", id, line)
+							}
+						}
+					}
+					if matches != 1 {
+						t.Errorf("records for %s = %d, want 1", id, matches)
+					}
+				}
+				sender := &countingSender{}
+				outbox, err := delivery.NewOutbox(f.db, delivery.Options{Clock: f.clock, Sender: sender, Recipients: alwaysRecipient{}})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := outbox.ProcessOnce(ctx); err != nil {
+					t.Fatal(err)
+				}
+				if sender.count() != 0 {
+					t.Fatalf("cancelled work dispatched: %d", sender.count())
+				}
+			} else {
+				if err := tx.Rollback(); err != nil {
+					t.Fatal(err)
+				}
+				if logs.Len() != 0 {
+					t.Fatal("rollback emitted records")
+				}
+				if got := f.count(t, `SELECT COUNT(*) FROM deliveries WHERE state='pending'`); got != 101 {
+					t.Fatalf("pending after rollback=%d", got)
+				}
+			}
+		})
+	}
+}
+
+func TestProfileStandaloneClaimedAndExpiredDecisions(t *testing.T) {
+	f := newIntentFixture(t, nil)
+	var logs bytes.Buffer
+	f.invalidator.log = newDeliveryDiagnostics(slog.New(slog.NewTextHandler(&logs, nil)))
+	f.insertIntent(t, storedIntent{id: "quiet", dedupKey: "quiet", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "processing", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+	f.insertDelivery(t, "delivery-quiet", "quiet", 42, "in_flight")
+	if err := f.invalidator.Invalidate(context.Background(), 42, profile.ReasonScopeChange); err != nil {
+		t.Fatal(err)
+	}
+	f.insertIntent(t, storedIntent{id: "expired", dedupKey: "expired", profileID: f.profileID, kind: string(alert.KindPrewarning), payload: prewarningPayload(f.profileID, intentTestNow.Add(-time.Minute), intentTestNow.Add(time.Hour)), state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
+	f.insertDelivery(t, "delivery-expired", "expired", 42, "pending")
+	if err := f.invalidator.RescheduleLead(context.Background(), 42, 10, "lead_change"); err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []struct{ id, kind, reason string }{
+		{"delivery-quiet", "quiet_prewindow", "scope_changed"},
+		{"delivery-expired", "prewarning", "expired"},
+	} {
+		matches := 0
+		for _, line := range strings.Split(logs.String(), "\n") {
+			if strings.Contains(line, "delivery_id="+store.NotificationDeliveryCorrelation(want.id)) {
+				matches++
+				if !strings.Contains(line, "kind="+want.kind) || !strings.Contains(line, "reason_code="+want.reason) {
+					t.Errorf("incorrect decision for %s: %s", want.id, line)
+				}
+			}
+		}
+		if matches != 1 {
+			t.Errorf("records for %s = %d, want 1; logs: %s", want.id, matches, logs.String())
+		}
 	}
 }
 
@@ -1056,6 +1387,10 @@ type alwaysRecipient struct{}
 
 func (alwaysRecipient) Recipient(_ context.Context, userID identity.UserID, _ string) (delivery.Recipient, error) {
 	return delivery.Recipient{UserID: userID, ChatID: identity.ChatID(userID), Found: true, NotificationsEnabled: true}, nil
+}
+
+func (alwaysRecipient) RecipientTx(_ context.Context, _ *sql.Tx, userID identity.UserID, _ string) (delivery.Recipient, error) {
+	return alwaysRecipient{}.Recipient(context.Background(), userID, "")
 }
 
 func (alwaysRecipient) MarkBlocked(context.Context, identity.UserID) error { return nil }

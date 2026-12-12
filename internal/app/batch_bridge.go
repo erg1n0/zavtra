@@ -2,7 +2,10 @@ package app
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -465,7 +468,15 @@ func insertBridgedIntent(ctx context.Context, tx *sql.Tx, now clock.Clock, inten
 			blockingIntentID = blocker
 		}
 	}
-	created, err := storeAlertIntent(ctx, tx, now.Now().UTC(), intent, payload, state, blockingIntentID, epoch)
+	facts, hasFacts, err := plannedIntentFacts(intent.PlannedFacts)
+	if err != nil {
+		return false, fmt.Errorf("app: batch intent %s: %w", intent.DedupKey, err)
+	}
+	var planned *store.PlannedFacts
+	if hasFacts {
+		planned = &facts
+	}
+	created, err := storeAlertIntent(ctx, tx, now.Now().UTC(), intent, payload, state, blockingIntentID, epoch, planned)
 	if err != nil {
 		return false, err
 	}
@@ -544,12 +555,13 @@ func kyivLocation() *time.Location {
 // the batch's own scope and source, extends the reservation, and consumes held
 // events. No fallback text is ever produced.
 type batchHook struct {
-	db         *sql.DB
-	clock      clock.Clock
-	config     alert.Config
-	thresholds ranok.Thresholds
-	log        *slog.Logger
-	emergency  *emergencyEvidenceSource
+	db          *sql.DB
+	clock       clock.Clock
+	config      alert.Config
+	thresholds  ranok.Thresholds
+	log         *slog.Logger
+	emergency   *emergencyEvidenceSource
+	diagnostics *sourceDiagnostics
 }
 
 func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.BatchRequest) (delivery.BatchPrepare, error) {
@@ -607,7 +619,7 @@ func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.Ba
 	if generation == nil || generation.State != "reserved" {
 		return delivery.BatchPrepare{Suppress: true, Reason: "batch_closed"}, nil
 	}
-	freshness, err := batchFreshnessTx(ctx, tx, generation.Scope, request.Now, h.thresholds)
+	freshness, incompatible, err := batchFreshnessTx(ctx, tx, generation.Scope, request.Now, h.thresholds)
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}
@@ -615,21 +627,83 @@ func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.Ba
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}
+	h.emitFreshness(generation.Scope, snapshot, ok, freshness, incompatible, request.Now)
 	if !ok {
 		return delivery.BatchPrepare{Suppress: true, Reason: "unusable_schedule"}, nil
 	}
 	alertState.Generation = nil
-	text, reason, send, err := alert.DigestAtPreSend(profile, mapAlertGeneration(*generation), alertState, snapshot, request.Now)
+	previous, err := PreviousDayDigestSnapshot(ctx, tx, generation.Scope, snapshot)
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}
+	parts, reason, send, err := alert.DigestAtPreSend(profile, mapAlertGeneration(*generation), alertState, snapshot, previous, request.Now)
+	if err != nil {
+		// ErrDigestUnusable and ErrDigestTooLong propagate unchanged: no digest
+		// text, no frozen part, no successful attempt.
+		return delivery.BatchPrepare{}, err
+	}
 	if !send {
+		if reason == alert.CloseNoop {
+			return delivery.BatchPrepare{Suppress: true, Reason: "digest_no_net_changes"}, nil
+		}
 		return delivery.BatchPrepare{Suppress: true, Reason: string(reason)}, nil
 	}
 	if err := store.ExtendReservation(ctx, tx, generation.ID, state.Seq, state.Windows); err != nil {
 		return delivery.BatchPrepare{}, err
 	}
-	return delivery.BatchPrepare{Text: text}, nil
+	return h.digestPrepare(ctx, tx, request, generation.Scope, snapshot, parts)
+}
+
+// emitFreshness reports the gate's own verdict through the shared observer.
+// The suppression decision is already made; this only records the transition
+// and never fabricates a snapshot state for a scope without a row.
+func (h *batchHook) emitFreshness(scope store.BatchScope, snapshot model.Snapshot, usable bool, verdict ranok.Freshness, incompatible int, now time.Time) {
+	if !h.diagnostics.enabled() {
+		return
+	}
+	limits := h.thresholds
+	if limits.FetchRecency <= 0 {
+		limits.FetchRecency = ranok.DefaultFetchRecency
+	}
+	if limits.MaxPublicationAge <= 0 {
+		limits.MaxPublicationAge = ranok.DefaultMaxPublicationAge
+	}
+	verdict.Now = now
+	verdict.Thresholds = h.thresholds
+	observation := freshnessObservation{
+		Source:         scope.Source,
+		Region:         scope.Region,
+		Operator:       scope.Operator,
+		Queue:          scope.Queue,
+		DateLabel:      scope.DateLabel,
+		Usable:         usable,
+		EvaluatedAt:    now,
+		LastSuccessAt:  verdict.LastSuccessAt,
+		HasLastSuccess: verdict.HasLastSuccess && !verdict.LastSuccessAt.IsZero(),
+		FetchRecency:   limits.FetchRecency,
+		MaxAge:         limits.MaxPublicationAge,
+	}
+	if usable {
+		if age, basis := verdict.PublicationAge(snapshot); basis != ranok.AgeBasisUnavailable {
+			observation.Age = age
+			observation.HasAge = true
+		}
+	} else {
+		switch {
+		case incompatible > 0:
+			observation.Reason = "incompatible"
+		case !verdict.HasLastSuccess || verdict.LastSuccessAt.IsZero():
+			observation.Reason = "no_success"
+		case now.Before(verdict.LastSuccessAt) || now.Sub(verdict.LastSuccessAt) > limits.FetchRecency:
+			observation.Reason = "fetch_recency"
+		case snapshot.ID != "":
+			observation.Reason = "observation_age"
+		default:
+			observation.Reason = "unavailable_timestamp"
+		}
+	}
+	h.diagnostics.FreshnessSweep(now)
+	h.diagnostics.Freshness(observation)
 }
 
 func (h *batchHook) Terminal(ctx context.Context, tx *sql.Tx, batchID int64, outcome string) error {
@@ -821,23 +895,25 @@ WHERE p.id=? AND p.active=1`, profileID).
 	return profile, true, nil
 }
 
-// batchFreshnessTx builds the current freshness verdict for the batch's own
-// source and region inside the pre-send transaction. It reuses the ingestion
-// policy unchanged: the last successful region fetch bounds fetch recency, and
-// the snapshot's source publication time, or its first observation, bounds
-// publication age. A source with no recorded success is never current.
-func batchFreshnessTx(ctx context.Context, tx *sql.Tx, scope store.BatchScope, now time.Time, thresholds ranok.Thresholds) (ranok.Freshness, error) {
+// batchFreshnessTx builds the current freshness verdict for one source and
+// region on the caller's reader — the pre-send transaction or the preview's
+// dedicated read-only connection. It reuses the ingestion policy unchanged:
+// the last successful region fetch bounds fetch recency, and the snapshot's
+// source publication time, or its first observation, bounds publication age.
+// A source with no recorded success is never current. The incompatible count
+// is diagnostic only and never authorizes a snapshot.
+func batchFreshnessTx(ctx context.Context, reader appSQLReader, scope store.BatchScope, now time.Time, thresholds ranok.Thresholds) (ranok.Freshness, int, error) {
 	var lastSuccess sql.NullString
 	var incompatible int
-	err := tx.QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT last_success_at, incompatible FROM source_health WHERE source_id=? AND region_id=? AND operator_id=?`,
 		string(scope.Source), string(scope.Region), string(scope.Operator)).Scan(&lastSuccess, &incompatible)
 	freshness := ranok.Freshness{Now: now, Thresholds: thresholds}
 	if errors.Is(err, sql.ErrNoRows) {
-		return freshness, nil
+		return freshness, 0, nil
 	}
 	if err != nil {
-		return freshness, fmt.Errorf("app: read batch source health %s/%s/%s: %w", scope.Source, scope.Region, scope.Operator, store.Translate(err))
+		return freshness, 0, fmt.Errorf("app: read batch source health %s/%s/%s: %w", scope.Source, scope.Region, scope.Operator, store.Translate(err))
 	}
 	// A rejected payload keeps its last success timestamp for diagnostics but
 	// must never authorize a batch: only a new compatible payload may.
@@ -845,39 +921,41 @@ SELECT last_success_at, incompatible FROM source_health WHERE source_id=? AND re
 		freshness.LastSuccessAt = parseTime(lastSuccess.String)
 		freshness.HasLastSuccess = !freshness.LastSuccessAt.IsZero()
 	}
-	return freshness, nil
+	return freshness, incompatible, nil
 }
 
 // latestAuthoritativeSnapshot reads the latest current authoritative usable
-// snapshot of the batch's own full scope and source. Another source, region,
-// operator, or date is never used.
-func latestAuthoritativeSnapshot(ctx context.Context, tx *sql.Tx, scope store.BatchScope, freshness ranok.Freshness) (model.Snapshot, bool, error) {
+// snapshot of the caller's full scope and source on the caller's reader —
+// the pre-send transaction or the preview's dedicated read-only connection.
+// Another source, region, operator, or date is never used; an unusable newest
+// row has no fallback.
+func latestAuthoritativeSnapshot(ctx context.Context, reader appSQLReader, scope store.BatchScope, freshness ranok.Freshness) (model.Snapshot, bool, error) {
 	var (
 		snapshot                                      model.Snapshot
 		source, region, operator, queue, label, state string
-		fetchedAt                                     string
+		fetchedAt, unavailableReason                  string
 		publishedAt                                   sql.NullString
 		firstObservedAt                               string
 		payloadVersion, digest                        string
 		hasPublishedAt, offsetMismatch, stale         int
 	)
-	err := tx.QueryRowContext(ctx, `
+	err := reader.QueryRowContext(ctx, `
 SELECT id, source_id, region_id, operator_id, queue_key, date_label, publication_state,
  fetched_at, published_at, has_published_at, first_observed_at, payload_version,
- canonical_digest, offset_mismatch, stale
+ canonical_digest, offset_mismatch, stale, unavailable_reason
 FROM snapshots
 WHERE source_id=? AND region_id=? AND operator_id=? AND queue_key=? AND date_label=?
 ORDER BY rtrim(fetched_at,'Z') DESC, id DESC LIMIT 1`,
 		string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
 		Scan(&snapshot.ID, &source, &region, &operator, &queue, &label, &state, &fetchedAt, &publishedAt,
-			&hasPublishedAt, &firstObservedAt, &payloadVersion, &digest, &offsetMismatch, &stale)
+			&hasPublishedAt, &firstObservedAt, &payloadVersion, &digest, &offsetMismatch, &stale, &unavailableReason)
 	if errors.Is(err, sql.ErrNoRows) {
 		return snapshot, false, nil
 	}
 	if err != nil {
 		return snapshot, false, fmt.Errorf("app: read batch snapshot %s: %w", scope, store.Translate(err))
 	}
-	if stale == 1 {
+	if stale == 1 || unavailableReason != "" {
 		return snapshot, false, nil
 	}
 	if model.PublicationState(state) != model.StateScheduled && model.PublicationState(state) != model.StateNoScheduledOutages {
@@ -905,7 +983,7 @@ ORDER BY rtrim(fetched_at,'Z') DESC, id DESC LIMIT 1`,
 	if snapshot.Stale {
 		return snapshot, false, nil
 	}
-	rows, err := tx.QueryContext(ctx, `
+	rows, err := reader.QueryContext(ctx, `
 SELECT interval_id, queue_key, date_label, start_utc, end_utc, certainty
 FROM intervals WHERE snapshot_id=? ORDER BY start_utc`, snapshot.ID)
 	if err != nil {
@@ -933,4 +1011,287 @@ FROM intervals WHERE snapshot_id=? ORDER BY start_utc`, snapshot.ID)
 		return snapshot, false, fmt.Errorf("app: read batch intervals: %w", err)
 	}
 	return snapshot, true, nil
+}
+
+// digestFreshness implements delivery.DigestFreshness over the app's own
+// intents table. It counts only root digest intents — dedup_key LIKE
+// 'batch:%' — so the group's own frozen continuation parts never supersede
+// each other, and only roots whose send has begun or completed
+// (sending/sent/uncertain) and that were created after the frozen group's
+// root. The carried snapshot digest is diagnostic and never the cancellation
+// key: a merely newer snapshot does not drop remaining rows. A failed read is
+// returned as an error so the attempt sends nothing.
+type digestFreshness struct{}
+
+func (digestFreshness) SupersededByNewerDigest(ctx context.Context, tx *sql.Tx, identity delivery.DigestIdentity, rootIntentID string) (bool, error) {
+	if identity.ProfileID == "" || identity.RegionID == "" || identity.OperatorID == "" ||
+		identity.QueueKey == "" || identity.DateLabel == "" || identity.SourceID == "" || rootIntentID == "" {
+		return false, fmt.Errorf("app: digest freshness missing identity fields")
+	}
+	var count int
+	err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM intents
+WHERE profile_id=? AND kind='digest' AND dedup_key LIKE 'batch:%' AND id<>?
+ AND state IN ('sending','sent','uncertain')
+ AND COALESCE(json_extract(payload,'$.region'),'')=?
+ AND COALESCE(json_extract(payload,'$.operator'),'')=?
+ AND COALESCE(json_extract(payload,'$.queue'),'')=?
+ AND COALESCE(json_extract(payload,'$.date_label'),'')=?
+ AND COALESCE(json_extract(payload,'$.source'),'')=?
+ AND created_at > (SELECT created_at FROM intents WHERE id=?)`,
+		identity.ProfileID, rootIntentID,
+		identity.RegionID, identity.OperatorID, identity.QueueKey, identity.DateLabel, identity.SourceID,
+		rootIntentID).Scan(&count)
+	if err != nil {
+		return false, fmt.Errorf("app: read newer digest roots: %w", store.Translate(err))
+	}
+	return count > 0, nil
+}
+
+// publicationFreshness implements delivery.PublicationFreshness with the same
+// authoritative-snapshot read and freshness thresholds the publication itself
+// was evaluated under. A missing or unusable authoritative snapshot arrives as
+// an error wrapping delivery.ErrPublicationUnavailable, so the outbox cancels
+// the part as publication_unavailable instead of sending a stale revision;
+// any other failure propagates so the attempt sends nothing.
+type publicationFreshness struct {
+	thresholds ranok.Thresholds
+	now        func() time.Time
+}
+
+func (f publicationFreshness) Superseded(ctx context.Context, tx *sql.Tx, identity delivery.PublicationIdentity) (bool, error) {
+	if identity.ProfileID == "" || identity.RegionID == "" || identity.OperatorID == "" ||
+		identity.QueueKey == "" || identity.DateLabel == "" || identity.SnapshotDigest == "" ||
+		identity.SourceID == "" {
+		return false, fmt.Errorf("app: publication freshness missing identity fields")
+	}
+	scope := store.BatchScope{
+		Source:    model.SourceID(identity.SourceID),
+		Region:    model.RegionID(identity.RegionID),
+		Operator:  model.OperatorID(identity.OperatorID),
+		Queue:     model.QueueKey(identity.QueueKey),
+		DateLabel: identity.DateLabel,
+	}
+	freshness, _, err := batchFreshnessTx(ctx, tx, scope, f.now(), f.thresholds)
+	if err != nil {
+		return false, err
+	}
+	snapshot, ok, err := latestAuthoritativeSnapshot(ctx, tx, scope, freshness)
+	if err != nil {
+		return false, err
+	}
+	if !ok {
+		return false, fmt.Errorf("%w: no usable authoritative snapshot for %s", delivery.ErrPublicationUnavailable, scope)
+	}
+	return snapshot.Provenance.Digest != identity.SnapshotDigest, nil
+}
+
+// bridgedTailPayload is the frozen continuation payload of an oversized
+// digest: the same bridged payload the outbox decodes, plus the frozen root
+// the send-start supersession check compares against. It deliberately has no
+// batch_id — a tail is never itself a nested pre-send digest — and the intent
+// row carries no semantic_subject, because the root already passed the
+// cross-source gate and the tails are its ordered continuation.
+type bridgedTailPayload struct {
+	bridgedPayload
+	FrozenRoot string `json:"frozen_root"`
+}
+
+// previousKyivDateLabel shifts a literal YYYY-MM-DD label one Kyiv calendar
+// day back. An unparseable label shifts nothing and reports false, so a
+// non-calendar label never reads a wrong previous day.
+func previousKyivDateLabel(label string) (string, bool) {
+	if label == "" {
+		return "", false
+	}
+	day, err := time.ParseInLocation("2006-01-02", label, kyivLocation())
+	if err != nil {
+		return "", false
+	}
+	return time.Date(day.Year(), day.Month(), day.Day()-1, 0, 0, 0, 0, kyivLocation()).Format("2006-01-02"), true
+}
+
+// PreviousDayDigestSnapshot reads, through the caller's reader — the pre-send
+// transaction or the preview's dedicated read-only connection — the latest
+// snapshot of the digest's previous Kyiv date for the explicit source of the
+// today snapshot — never the activation projection, and never the
+// today-authoritative filter. Ordering follows the day resolver's latestFor
+// semantics: fetched_at, then published_at, then row identity. A missing,
+// stale, unpublished, unknown, or otherwise unusable previous day returns nil,
+// so the digest renders no invented crossing row and no leading green gap;
+// the day resolver applies its own trust gate on top. A read failure is
+// returned, never replaced.
+func PreviousDayDigestSnapshot(ctx context.Context, reader appSQLReader, scope store.BatchScope, today model.Snapshot) (*model.Snapshot, error) {
+	label, ok := previousKyivDateLabel(today.DateLabel)
+	if !ok {
+		return nil, nil
+	}
+	var (
+		snapshot                 model.Snapshot
+		source, region, operator string
+		queue, labelOut, state   string
+		fetchedAt                string
+		publishedAt              sql.NullString
+		hasPublishedAt           int
+		firstObservedAt          string
+		payloadVersion, digest   string
+		offsetMismatch, stale    int
+		unavailableReason        string
+	)
+	err := reader.QueryRowContext(ctx, `
+SELECT id, source_id, region_id, operator_id, queue_key, date_label, publication_state,
+ fetched_at, published_at, has_published_at, first_observed_at, payload_version,
+ canonical_digest, offset_mismatch, stale, unavailable_reason
+FROM snapshots
+WHERE source_id=? AND region_id=? AND operator_id=? AND queue_key=? AND date_label=?
+ORDER BY rtrim(fetched_at,'Z') DESC, COALESCE(rtrim(published_at,'Z'),'') DESC, id DESC
+LIMIT 1`,
+		string(scope.Source), string(scope.Region), string(scope.Operator),
+		string(scope.Queue), label).
+		Scan(&snapshot.ID, &source, &region, &operator, &queue, &labelOut, &state,
+			&fetchedAt, &publishedAt, &hasPublishedAt, &firstObservedAt, &payloadVersion,
+			&digest, &offsetMismatch, &stale, &unavailableReason)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("app: read digest previous-day snapshot %s: %w", scope, store.Translate(err))
+	}
+	if stale == 1 || unavailableReason != "" ||
+		(model.PublicationState(state) != model.StateScheduled && model.PublicationState(state) != model.StateNoScheduledOutages) {
+		// Missing, stale, unpublished, or unknown previous day: the digest
+		// contributes no crossing interval and no previous-day coverage.
+		return nil, nil
+	}
+	snapshot.Source = model.SourceID(source)
+	snapshot.Region = model.RegionID(region)
+	snapshot.Operator = model.OperatorID(operator)
+	snapshot.Queue = model.QueueKey(queue)
+	snapshot.DateLabel = labelOut
+	snapshot.State = model.PublicationState(state)
+	snapshot.Stale = false
+	snapshot.Provenance = model.Provenance{
+		Source:          source,
+		PayloadVersion:  payloadVersion,
+		Digest:          digest,
+		FetchedAt:       parseTime(fetchedAt),
+		FirstObservedAt: parseTime(firstObservedAt),
+		OffsetMismatch:  offsetMismatch == 1,
+		HasPublishedAt:  hasPublishedAt == 1,
+	}
+	if publishedAt.Valid {
+		snapshot.Provenance.PublishedAt = parseTime(publishedAt.String)
+	}
+	rows, err := reader.QueryContext(ctx, `
+SELECT interval_id, queue_key, date_label, start_utc, end_utc, certainty
+FROM intervals WHERE snapshot_id=? ORDER BY start_utc`, snapshot.ID)
+	if err != nil {
+		return nil, fmt.Errorf("app: read digest previous-day intervals: %w", store.Translate(err))
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var (
+			interval         model.Interval
+			queueKey, date   string
+			startUTC, endUTC string
+			certainty        string
+		)
+		if err := rows.Scan(&interval.ID, &queueKey, &date, &startUTC, &endUTC, &certainty); err != nil {
+			return nil, fmt.Errorf("app: scan digest previous-day interval: %w", err)
+		}
+		interval.Queue = model.QueueKey(queueKey)
+		interval.DateLabel = date
+		interval.Start = parseTime(startUTC)
+		interval.End = parseTime(endUTC)
+		interval.Certainty = model.Certainty(certainty)
+		snapshot.Intervals = append(snapshot.Intervals, interval)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("app: read digest previous-day intervals: %w", err)
+	}
+	return &snapshot, nil
+}
+
+// digestPrepare maps the rendered digest parts onto the BatchPrepare
+// contract. A one-part digest keeps today's path: its text is returned and
+// nothing is persisted. For more parts, part 1 stays this attempt's Text and
+// parts 2..N become the ordered frozen continuation rows of
+// digest-group|<generationID>; Outbox.finishSent inserts them through
+// store.InsertFrozenIntentsTx inside the terminal transaction, so a tail row
+// exists only if part 1 was durably accepted. Every tail row stores the same
+// DateLabel, a non-empty SnapshotDigest, Source, State and Intervals, and its
+// own final Text — text is never rewritten after insertion — with the root
+// intent's expiry and no batch_id and no semantic_subject.
+func (h *batchHook) digestPrepare(ctx context.Context, tx *sql.Tx, request delivery.BatchRequest, scope store.BatchScope, today model.Snapshot, parts []string) (delivery.BatchPrepare, error) {
+	if len(parts) == 0 {
+		return delivery.BatchPrepare{}, errors.New("app: digest render produced no parts")
+	}
+	if len(parts) == 1 {
+		return delivery.BatchPrepare{Text: parts[0]}, nil
+	}
+	rootKey := request.IntentKey
+	if rootKey == "" {
+		rootKey = fmt.Sprintf("batch:%d", request.BatchID)
+	}
+	var rootID, rootPayloadRaw, rootExpiresAt string
+	err := tx.QueryRowContext(ctx, `SELECT id, payload, expires_at FROM intents WHERE dedup_key=?`, rootKey).
+		Scan(&rootID, &rootPayloadRaw, &rootExpiresAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return delivery.BatchPrepare{}, fmt.Errorf("app: digest root intent %s missing", rootKey)
+	}
+	if err != nil {
+		return delivery.BatchPrepare{}, fmt.Errorf("app: read digest root intent %s: %w", rootKey, store.Translate(err))
+	}
+	var root bridgedBatchPayload
+	if err := json.Unmarshal([]byte(rootPayloadRaw), &root); err != nil {
+		return delivery.BatchPrepare{}, fmt.Errorf("app: decode digest root payload %s: %w", rootKey, err)
+	}
+	if today.Provenance.Digest == "" {
+		return delivery.BatchPrepare{}, fmt.Errorf("app: digest tail without snapshot digest for %s", scope)
+	}
+	expiresAt := request.ExpiresAt
+	if expiresAt.IsZero() {
+		expiresAt = parseTime(rootExpiresAt)
+	}
+	epoch, err := activationEpoch(ctx, tx, request.ProfileID)
+	if err != nil {
+		return delivery.BatchPrepare{}, err
+	}
+	now := request.Now.UTC()
+	group := fmt.Sprintf("digest-group|%d", request.BatchID)
+	tail := make([]store.FrozenIntent, 0, len(parts)-1)
+	for _, text := range parts[1:] {
+		payload := root.Payload
+		payload.Text = text
+		payload.SnapshotDigest = today.Provenance.Digest
+		encoded, err := json.Marshal(bridgedTailPayload{
+			bridgedPayload: bridgedPayload{
+				Payload:               payload,
+				RequiresFreshSchedule: true,
+				Quiet:                 string(delivery.QuietSuppress),
+			},
+			FrozenRoot: rootID,
+		})
+		if err != nil {
+			return delivery.BatchPrepare{}, fmt.Errorf("app: encode digest tail payload: %w", err)
+		}
+		hash := sha256.Sum256(encoded)
+		tail = append(tail, store.FrozenIntent{
+			IntentID:         rand.Text(),
+			DeliveryID:       rand.Text(),
+			UserID:           int64(request.UserID),
+			ChatID:           int64(request.ChatID),
+			SourceID:         string(scope.Source),
+			SourceEpoch:      epoch,
+			ProfileID:        request.ProfileID,
+			Kind:             string(alert.KindDigest),
+			Payload:          string(encoded),
+			PayloadHash:      hex.EncodeToString(hash[:]),
+			NotBefore:        formatTime(now),
+			ExpiresAt:        formatTime(expiresAt),
+			CreatedAt:        formatTime(now),
+			ProvenanceOrigin: "payload",
+		})
+	}
+	return delivery.BatchPrepare{Text: parts[0], Tail: tail, Group: group}, nil
 }

@@ -32,6 +32,22 @@ VALUES ('attempt-1','delivery-i1',1,?,'in_flight')`, stamp); err != nil {
 	}
 	return outbox, db, now, found[0]
 }
+func TestRecoveryRecordsRestartUnknownFacts(t *testing.T) {
+	outbox, db, now, entry := interruptedFixture(t)
+	attempt, err := outbox.recoverInterrupted(context.Background(), entry, now)
+	if err != nil || attempt != 1 {
+		t.Fatalf("recovery = %d, %v", attempt, err)
+	}
+	var version, descriptionVersion, terminalAttempt int
+	var reason, retry string
+	if err := db.QueryRow(`SELECT diagnostic_version, terminal_reason_code, terminal_description_version, terminal_attempt, retry_disposition FROM deliveries WHERE id=?`, entry.deliveryID).
+		Scan(&version, &reason, &descriptionVersion, &terminalAttempt, &retry); err != nil {
+		t.Fatalf("read recovery facts: %v", err)
+	}
+	if version != 1 || reason != "restart_unknown" || descriptionVersion != 1 || terminalAttempt != 1 || retry != "no_retry_possible_acceptance" {
+		t.Fatalf("recovery facts = %d/%s/%d/%d/%s", version, reason, descriptionVersion, terminalAttempt, retry)
+	}
+}
 
 // insertHeldDuplicate seeds a new-source intent held behind a blocking intent.
 func insertHeldDuplicate(t *testing.T, db *sql.DB, now time.Time, blockingID string) {
@@ -262,4 +278,39 @@ func recoveryAttemptAt(t *testing.T, db *sql.DB, deliveryID string, attempt int)
 		t.Fatalf("read attempt %d of delivery %s: %v", attempt, deliveryID, err)
 	}
 	return outcome, finished
+}
+
+func TestShutdownDoesNotCancelProtectedSendStart(t *testing.T) {
+	outbox, db, now, entry := interruptedFixture(t)
+	if _, err := db.Exec(`UPDATE intents SET state='sending',send_started_at=? WHERE id=?`, now.Format(time.RFC3339), entry.intentID); err != nil {
+		t.Fatal(err)
+	}
+	item := claimed{DeliveryID: entry.deliveryID, IntentID: entry.intentID, Key: entry.key, ClaimToken: entry.claimedBy}
+	if err := outbox.releaseUnsent(context.Background(), item, 1, "cancelled"); err == nil {
+		t.Fatal("shutdown settled a protected send-start")
+	}
+	if state, started := intentStateOf(t, db, entry.intentID); state != "sending" || !started.Valid {
+		t.Fatalf("intent = %s started=%v", state, started.Valid)
+	}
+	if state, _ := recoveryDelivery(t, db, entry.deliveryID); state != "in_flight" {
+		t.Fatalf("delivery = %s, want in_flight", state)
+	}
+}
+
+func TestRecoveryRecordsUnknownAttemptAndNoRetry(t *testing.T) {
+	outbox, db, now, entry := interruptedFixture(t)
+	if n, err := outbox.recoverInterrupted(context.Background(), entry, now); err != nil || n != 1 {
+		t.Fatalf("recover = %d, %v", n, err)
+	}
+	var reason, retry, transmission string
+	var attempt int
+	if err := db.QueryRow(`SELECT terminal_reason_code,retry_disposition,terminal_attempt FROM deliveries WHERE id=?`, entry.deliveryID).Scan(&reason, &retry, &attempt); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.QueryRow(`SELECT transmission_knowledge FROM delivery_attempts WHERE delivery_id=? AND attempt=1`, entry.deliveryID).Scan(&transmission); err != nil {
+		t.Fatal(err)
+	}
+	if reason != "restart_unknown" || retry != "no_retry_possible_acceptance" || attempt != 1 || transmission != "restart_unknown" {
+		t.Fatalf("recovery facts = %s/%s/%d/%s", reason, retry, attempt, transmission)
+	}
 }

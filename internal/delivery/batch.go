@@ -28,8 +28,16 @@ type BatchRequest struct {
 // BatchPrepare is the final pre-send decision for one digest attempt. Text is
 // used only for this attempt and is never persisted back onto the intent.
 // Suppress cancels the attempt without sending and closes the generation.
+//
+// For an oversized digest the hook also returns the frozen continuation parts
+// (rows 2..N in order) and their Group. finishSent persists them through
+// store.InsertFrozenIntentsTx inside the same terminal transaction that marks
+// the root intent sent, so a tail row exists only if part 1 was durably
+// accepted. Tail is nil for a one-part digest, and Group is then empty.
 type BatchPrepare struct {
 	Text     string
+	Tail     []store.FrozenIntent
+	Group    string
 	Suppress bool
 	Reason   string
 }

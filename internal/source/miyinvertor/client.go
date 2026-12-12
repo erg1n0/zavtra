@@ -4,13 +4,16 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/source"
 )
@@ -18,9 +21,13 @@ import (
 const (
 	defaultTimeout    = 30 * time.Second
 	defaultRetryDelay = 500 * time.Millisecond
+	maxBodyBytes      = 8 * 1024 * 1024
 	userAgent         = "energy-mk-miyinvertor-source/1"
 )
 
+// ErrPageTooLarge identifies a response rejected before parsing while retaining
+// the established payload-incompatibility error contract.
+var ErrPageTooLarge = fmt.Errorf("%w: miyinvertor page too large", apperr.ErrPayloadIncompatible)
 
 // PagePayload is one successfully fetched operator page.
 type PagePayload struct {
@@ -74,6 +81,14 @@ func WithNow(now func() time.Time) Option {
 	}
 }
 
+// WithLogger injects the operational logger. A nil logger is safe: records are
+// discarded and request behavior is unchanged.
+func WithLogger(log *slog.Logger) Option {
+	return func(c *Client) {
+		c.logger = log
+	}
+}
+
 // Client fetches public operator pages with a per-request timeout, at most one
 // transient retry, no retry for 4xx responses, and observed cache-directive
 // reporting.
@@ -83,6 +98,7 @@ type Client struct {
 	timeout    time.Duration
 	retryDelay time.Duration
 	now        func() time.Time
+	logger     *slog.Logger
 }
 
 // NewClient returns a client for the supplied base URL, for example
@@ -190,30 +206,77 @@ func (c *Client) fetchPage(ctx context.Context, scope OperatorScope) (PagePayloa
 }
 
 func (c *Client) attempt(ctx context.Context, endpoint string, scope OperatorScope) (PagePayload, error, bool) {
+	observation := source.NewAttemptObservation()
 	requestCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
-	request, err := http.NewRequestWithContext(requestCtx, http.MethodGet, endpoint, nil)
+	request, err := http.NewRequestWithContext(
+		httptrace.WithClientTrace(requestCtx, observation.Trace()),
+		http.MethodGet, endpoint, nil,
+	)
 	if err != nil {
-		return PagePayload{}, fmt.Errorf("build miyinvertor request: %w", err), false
+		wrapped := fmt.Errorf("build miyinvertor request: %w", err)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "build", 0, wrapped, c.attemptFields(scope)...)
+		return PagePayload{}, wrapped, false
 	}
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "text/html")
+	region, _ := RegionForPage(scope.Page)
+	recorder, attemptID := source.BeginHistoryAttempt(ctx, string(SourceID), string(region), string(scope.Page))
+	facts := source.AttemptFacts{}
+	if recorder != nil {
+		defer func() {
+			facts.Elapsed = observation.Elapsed()
+			facts.Reused = observation.Reused()
+			_ = recorder.Finish(ctx, attemptID, facts)
+		}()
+	}
 
 	response, err := c.httpClient.Do(request)
+	if response != nil {
+		facts.Status = response.StatusCode
+	}
 	if err != nil {
+		facts.Class = "transport"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
 		retry := ctx.Err() == nil
-		return PagePayload{}, fmt.Errorf("fetch miyinvertor page %s: %w: %w", scope.Page, apperr.ErrSourceUnavailable, err), retry
+		wrapped := fmt.Errorf("fetch miyinvertor page %s: %w: %w", scope.Page, apperr.ErrSourceUnavailable, err)
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "transport", 0, err, c.attemptFields(scope)...)
+		}
+		return PagePayload{}, wrapped, retry
 	}
 	defer func() { _ = response.Body.Close() }()
-	body, readErr := io.ReadAll(response.Body)
+	body, readErr := io.ReadAll(io.LimitReader(response.Body, maxBodyBytes+1))
+	facts.Bytes = int64(len(body))
 	if readErr != nil {
-		return PagePayload{}, fmt.Errorf("read miyinvertor page %s: %w: %w", scope.Page, apperr.ErrSourceUnavailable, readErr), ctx.Err() == nil
+		facts.Class = "read"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
+		retry := ctx.Err() == nil
+		wrapped := fmt.Errorf("read miyinvertor page %s: %w: %w", scope.Page, apperr.ErrSourceUnavailable, readErr)
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "read", response.StatusCode, readErr, c.attemptFields(scope)...)
+		}
+		return PagePayload{}, wrapped, retry
 	}
 	if response.StatusCode != http.StatusOK {
+		facts.Class = "status"
 		err := fmt.Errorf("%w: miyinvertor page %s returned status %d", apperr.ErrSourceUnavailable, scope.Page, response.StatusCode)
 		retry := response.StatusCode >= 500
+		source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "status", response.StatusCode, err, c.attemptFields(scope)...)
 		return PagePayload{}, err, retry
 	}
+	if len(body) > maxBodyBytes {
+		facts.Class = "size"
+		err := fmt.Errorf("%w: page %s exceeds %d bytes", ErrPageTooLarge, scope.Page, maxBodyBytes)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "body", response.StatusCode, err, c.attemptFields(scope)...)
+		return PagePayload{}, err, false
+	}
+	facts.Succeeded = true
+	source.CaptureHistoryBody(ctx, recorder, attemptID, body, response.Request != nil && response.Request != request)
 
 	payload := PagePayload{
 		Page:         scope.Page,
@@ -228,6 +291,19 @@ func (c *Client) attempt(ctx context.Context, endpoint string, scope OperatorSco
 		payload.HasCacheMaxAge = true
 	}
 	return payload, nil, false
+}
+
+// attemptFields returns the bounded source identity of one attempt. Values are
+// rebuilt per call, so concurrent attempts never share attribute state.
+func (c *Client) attemptFields(scope OperatorScope) []logging.Field {
+	fields := []logging.Field{
+		logging.Source(string(SourceID)),
+		logging.Operator(string(scope.Operator)),
+	}
+	if region, err := RegionForPage(scope.Page); err == nil {
+		fields = append(fields, logging.Region(string(region)))
+	}
+	return fields
 }
 
 func parseCacheMaxAge(header string) (time.Duration, bool) {

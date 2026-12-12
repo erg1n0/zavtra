@@ -51,6 +51,28 @@ environment.
 owned by a mapped subuid, `lsof` run in the deployment user namespace sees open
 database files, while `fuser` can miss them and falsely report exclusive access.
 
+## Source history and evidence access
+
+The database, WAL and journal sidecars are restricted to the mapped bot identity
+and authorized deployment operators under the private data-directory policy in
+[`docs/local-deployment.md`](../../docs/local-deployment.md#data-identity-retention-and-access).
+Verify ownership and mode/ACL metadata only; never print evidence bodies. Retained
+public-source response bytes are untrusted data: they are never executed,
+rendered, logged, or served through bot/admin interfaces.
+
+Live source-history metadata expires after 30 days; retained bodies expire no
+later than seven days after initial retention and can be evicted earlier under
+fixed capacity bounds. Seven-day expiry applies to the live store only; stopped
+backups retain their separately managed lifetime under the existing backup
+policy. This does not impose a database or WAL file-size ceiling, guarantee
+compaction, or add a backup deletion feature.
+
+Recorder, storage, or capacity failures leave a local history gap but must not
+prevent fetching or alter authoritative schedule processing, source health, or
+fallback. Missing or pending attempt history and unconfirmed commits can have
+unknown outcomes; do not infer failed, successful, or unchanged processing from
+the gap.
+
 ## What it does
 
 1. Validates the username, env file mode and keys, data access through

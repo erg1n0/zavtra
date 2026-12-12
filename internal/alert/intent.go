@@ -122,6 +122,12 @@ type Payload struct {
 	// DateLabel is the literal source date label the intent derives from.
 	DateLabel      string `json:"date_label,omitempty"`
 	SnapshotDigest string `json:"snapshot_digest,omitempty"`
+	// TriggerBasis and TriggerAt are evaluation facts, not rendered content.
+	TriggerBasis string    `json:"-"`
+	TriggerAt    time.Time `json:"-"`
+	RevisionID   string    `json:"-"`
+	PartIndex    int       `json:"-"`
+	PartCount    int       `json:"-"`
 
 	// Primary is the interval an individual alert describes.
 	Primary *Item `json:"primary,omitempty"`
@@ -186,20 +192,31 @@ type ChangeNote struct {
 	Certainty  model.Certainty `json:"certainty,omitempty"`
 }
 
+// PlannedFacts records the immutable evaluator view behind an intent.
+type PlannedFacts struct {
+	PlannedAt                             time.Time
+	Source, Region, Operator, Queue, Date string
+	Trigger, Basis                        string
+	TriggerAt, EventStartAt, EventEndAt   time.Time
+	RevisionID                            string
+	PartIndex, PartCount                  int
+}
+
 // Intent is one persisted notification request.
 type Intent struct {
-	ID          string
-	DedupKey    string
-	UserID      identity.UserID
-	ProfileID   string
-	Kind        Kind
-	Payload     []byte
-	PayloadHash string
-	State       State
-	NotBefore   time.Time
-	ExpiresAt   time.Time
-	CreatedAt   time.Time
-	UpdatedAt   time.Time
+	ID           string
+	DedupKey     string
+	UserID       identity.UserID
+	ProfileID    string
+	Kind         Kind
+	Payload      []byte
+	PayloadHash  string
+	State        State
+	NotBefore    time.Time
+	ExpiresAt    time.Time
+	CreatedAt    time.Time
+	UpdatedAt    time.Time
+	PlannedFacts PlannedFacts
 
 	// Source is the publication source that produced the intent. It is empty
 	// for legacy and non-schedule intents.
@@ -314,6 +331,48 @@ func newIntent(profile Profile, kind Kind, key string, payload Payload, notBefor
 	if payload.Source == "" {
 		payload.Source = profile.Source
 	}
+	basis := payload.TriggerBasis
+	triggerAt := payload.TriggerAt
+	if basis == "" {
+		switch kind {
+		case KindPrewarning:
+			basis = "configured_lead"
+		case KindLateWarning, KindStart:
+			basis = "interval_start"
+		case KindRestoration:
+			basis = "interval_end"
+		case KindChange, KindCancellation, KindTomorrowPublication, KindTomorrowRevision:
+			basis = "publication_observed"
+		case KindDigest:
+			basis = "batch_deadline"
+		case KindQuietPrewindow, KindQuietPostwindow:
+			basis = "quiet_boundary"
+		case KindResumeSummary:
+			basis = "resume_observed"
+		case KindEmergencyWarning:
+			basis = "emergency_observed"
+		default:
+			return Intent{}, fmt.Errorf("alert: unknown intent kind")
+		}
+	}
+	if triggerAt.IsZero() {
+		triggerAt = notBefore
+		if payload.Primary != nil {
+			switch basis {
+			case "interval_start":
+				triggerAt = payload.Primary.Start
+			case "interval_end":
+				triggerAt = payload.Primary.End
+			}
+		}
+	}
+	facts := PlannedFacts{PlannedAt: now, Source: string(payload.Source), Region: string(payload.Region),
+		Operator: string(payload.Operator), Queue: string(payload.Queue), Date: payload.DateLabel,
+		Trigger: string(kind), Basis: basis, TriggerAt: triggerAt, RevisionID: payload.RevisionID,
+		PartIndex: payload.PartIndex, PartCount: payload.PartCount}
+	if payload.Primary != nil {
+		facts.EventStartAt, facts.EventEndAt = payload.Primary.Start, payload.Primary.End
+	}
 	encoded, err := json.Marshal(payload)
 	if err != nil {
 		return Intent{}, fmt.Errorf("alert: encode intent payload: %w", err)
@@ -337,6 +396,7 @@ func newIntent(profile Profile, kind Kind, key string, payload Payload, notBefor
 		CreatedAt:       now,
 		UpdatedAt:       now,
 		Source:          payload.Source,
+		PlannedFacts:    facts,
 		SemanticSubject: subject,
 	}
 	if err := intent.Validate(); err != nil {

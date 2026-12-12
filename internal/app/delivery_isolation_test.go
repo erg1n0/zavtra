@@ -14,6 +14,7 @@ import (
 	"energy-mk/internal/clock"
 	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 )
 
 const isolationStamp = "2026-11-26T10:00:00Z"
@@ -64,7 +65,7 @@ func newDeliveryIsolationFixture(t *testing.T) *deliveryIsolationFixture {
 		Sender:     sender,
 		Recipients: &deliveryRecipients{db: db, clock: now},
 		Pacer:      immediatePacer{},
-		Logger:     slog.New(slog.NewJSONHandler(logs, nil)),
+		Logger:     newDeliveryDiagnostics(slog.New(slog.NewJSONHandler(logs, nil))),
 	})
 	if err != nil {
 		t.Fatalf("new outbox: %v", err)
@@ -347,9 +348,10 @@ VALUES ('ann-1','text','{"kind":"all"}','admin-1',?,?)`, isolationStamp, isolati
 
 // TestProfileDeliveryFailureLeavesSiblingDeliveredAndLogsOnce proves a
 // transport rejection of one profile's intent settles only that delivery. The
-// sibling profile still sends in the same pass, and the failure is recorded in
-// exactly one bounded log entry carrying the owning profile and no message
-// content.
+// sibling profile still sends in the same pass, and the failure is forwarded
+// once with only the opaque delivery identifier, attempt, class, state, kind,
+// and decision reason. No profile, member, chat, group, or message value is
+// forwarded.
 func TestProfileDeliveryFailureLeavesSiblingDeliveredAndLogsOnce(t *testing.T) {
 	f := newDeliveryIsolationFixture(t)
 	f.member(1, 101)
@@ -373,14 +375,30 @@ func TestProfileDeliveryFailureLeavesSiblingDeliveredAndLogsOnce(t *testing.T) {
 		t.Fatalf("work delivery = %q, want sent", state)
 	}
 
+	records := decodeDiagnosticRecords(t, f.logs)
+	if len(records) != 1 {
+		t.Fatalf("forwarded records = %d, want exactly the terminal failure: %v", len(records), records)
+	}
+	record := records[0]
+	if record["msg"] != logging.MsgDeliveryTerminal {
+		t.Fatalf("message = %v, want %q", record["msg"], logging.MsgDeliveryTerminal)
+	}
+	if record["level"] != "ERROR" || record["delivery_state"] != "failed" ||
+		record["error_class"] != "permanent" || record["kind"] != "start" ||
+		record["attempt"] != float64(1) {
+		t.Fatalf("terminal record fields = %v", record)
+	}
+	deliveryID, ok := record["delivery_id"].(string)
+	if !ok || !deliveryIDPattern.MatchString(deliveryID) {
+		t.Fatalf("delivery_id = %v, want opaque 32-hex identifier", record["delivery_id"])
+	}
 	logged := f.logs.String()
-	if got := strings.Count(logged, "delivery terminal failure"); got != 1 {
-		t.Fatalf("terminal failure log entries = %d in %q, want exactly 1", got, logged)
-	}
-	if !strings.Contains(logged, `"profile_id":"p-home"`) {
-		t.Fatalf("failure log %q does not carry the owning profile", logged)
-	}
-	if strings.Contains(logged, "home message") {
-		t.Fatalf("failure log %q leaks message content", logged)
+	for _, forbidden := range []string{
+		"p-home", "p-work", "home message", "work message", "profile_id",
+		"intent_key", "user_id", "chat_id", "group", "bot api rejected",
+	} {
+		if strings.Contains(logged, forbidden) {
+			t.Fatalf("terminal log leaks %q: %q", forbidden, logged)
+		}
 	}
 }

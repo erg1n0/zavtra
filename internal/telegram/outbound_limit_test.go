@@ -175,11 +175,8 @@ func TestRouterReplyLogsAndReturnsAFailedFallback(t *testing.T) {
 	if len(sender.texts) != 2 {
 		t.Fatalf("sent %d messages, want one rejected attempt and one fallback", len(sender.texts))
 	}
-	if got := strings.Count(logs.String(), "telegram reply send failed"); got != 1 {
-		t.Fatalf("logged %d fallback failures, want 1:\n%s", got, logs.String())
-	}
-	if !strings.Contains(logs.String(), "result=fallback_failed") {
-		t.Fatalf("fallback failure log is missing the fallback result:\n%s", logs.String())
+	if got := strings.Count(logs.String(), "telegram reply send failed"); got != 0 {
+		t.Fatalf("router repeated %d exchange failures, want none: the Bot API owns the attempt:\n%s", got, logs.String())
 	}
 }
 
@@ -200,8 +197,8 @@ func TestRouterReplyNeverFallsBackForOtherSendErrors(t *testing.T) {
 	if strings.Contains(logs.String(), messageTooLongFallback) {
 		t.Fatal("a non-sentinel failure sent or logged the fallback")
 	}
-	if got := strings.Count(logs.String(), "telegram reply send failed"); got != 1 {
-		t.Fatalf("logged %d send failures, want 1:\n%s", got, logs.String())
+	if got := strings.Count(logs.String(), "telegram reply send failed"); got != 0 {
+		t.Fatalf("router repeated %d exchange failures, want none: the Bot API owns the attempt:\n%s", got, logs.String())
 	}
 }
 

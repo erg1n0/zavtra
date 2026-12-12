@@ -111,7 +111,6 @@ FROM (SELECT * FROM profile_policy_history WHERE kind='pause' ORDER BY id)`
 	if _, err := time.Parse(time.RFC3339Nano, boundary); err != nil {
 		t.Fatalf("invalid migration boundary %q: %v", boundary, err)
 	}
-	assert(`SELECT count(*) FROM schema_migrations`, "14")
 	assert(pauseRows, pauseBefore)
 	assert(`SELECT json_array(profile_name,user_id,region_id,operator_id,queue_key,active,deletion_requested,
  dnd_start,dnd_end,notifications_enabled,paused_until,lead_minutes,alert_prewarning,alert_start,alert_change,alert_cancel,

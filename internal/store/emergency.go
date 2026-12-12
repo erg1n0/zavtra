@@ -153,6 +153,54 @@ func (e EmergencyEvidence) validate() error {
 	return nil
 }
 
+// CatalogueObservation identifies a successful fetch of one catalogue digest.
+type CatalogueObservation struct {
+	Source     model.SourceID
+	Role       string
+	Region     model.RegionID
+	Operator   model.OperatorID
+	Kind       string
+	Digest     string
+	ObservedAt time.Time
+}
+
+// RecordCatalogueEvidence atomically refreshes catalogue observations and their
+// emergency transition, including the caller's context lease fence at commit.
+func RecordCatalogueEvidence(ctx context.Context, db *sql.DB, observations []CatalogueObservation, evidence EmergencyEvidence) (EmergencyEpisode, error) {
+	if err := evidence.validate(); err != nil {
+		return EmergencyEpisode{}, err
+	}
+	for _, observation := range observations {
+		if observation.Source == "" || observation.Role == "" || observation.Region == "" || observation.Operator == "" || observation.Kind == "" || observation.Digest == "" || observation.ObservedAt.IsZero() {
+			return EmergencyEpisode{}, fmt.Errorf("catalogue observation: identity and observation time required")
+		}
+	}
+	var result EmergencyEpisode
+	err := WithTx(ctx, db, func(tx *sql.Tx) error {
+		for _, observation := range observations {
+			at := formatEmergencyTime(observation.ObservedAt)
+			if _, err := tx.ExecContext(ctx, `
+INSERT INTO snapshot_observations(source_id,region_id,operator_id,queue_key,date_label,digest,first_observed_at,last_observed_at)
+VALUES (?,?,?,?,?,?,?,?)
+ON CONFLICT(source_id,region_id,operator_id,queue_key,date_label,digest) DO UPDATE SET
+last_observed_at = CASE WHEN snapshot_observations.last_observed_at IS NULL
+OR julianday(excluded.last_observed_at) > julianday(snapshot_observations.last_observed_at)
+THEN excluded.last_observed_at ELSE snapshot_observations.last_observed_at END`,
+				string(observation.Source), string(observation.Region), string(observation.Operator),
+				observation.Kind, observation.Role, observation.Digest, at, at); err != nil {
+				return fmt.Errorf("record catalogue observation: %w", Translate(err))
+			}
+		}
+		var err error
+		result, err = recordEmergencyEvidenceTx(ctx, tx, evidence)
+		return err
+	})
+	if err != nil {
+		return EmergencyEpisode{}, err
+	}
+	return result, nil
+}
+
 // RecordEmergencyEvidence appends one evidence version and applies the
 // transitions that retain a known active episode until both catalogues are
 // fresh, valid, and exactly clear. The caller supplies an already validated
@@ -162,13 +210,26 @@ func RecordEmergencyEvidence(ctx context.Context, db *sql.DB, evidence Emergency
 	if err := evidence.validate(); err != nil {
 		return EmergencyEpisode{}, err
 	}
+	var result EmergencyEpisode
+	err := WithTx(ctx, db, func(tx *sql.Tx) error {
+		var err error
+		result, err = recordEmergencyEvidenceTx(ctx, tx, evidence)
+		return err
+	})
+	if err != nil {
+		return EmergencyEpisode{}, err
+	}
+	return result, nil
+}
+
+func recordEmergencyEvidenceTx(ctx context.Context, tx *sql.Tx, evidence EmergencyEvidence) (EmergencyEpisode, error) {
 	derived := deriveEmergencyState(evidence.GAV, evidence.SGAV)
 	digest := evidence.evidenceDigest()
 	observedAt := evidence.ObservedAt.UTC()
 	recordedAt := time.Now().UTC()
 
 	var result EmergencyEpisode
-	err := WithTx(ctx, db, func(tx *sql.Tx) error {
+	err := func() error {
 		if _, err := tx.ExecContext(ctx, `
 INSERT INTO emergency_evidence(source_id,region_id,operator_id,state,gav_state,sgav_state,gav_digest,sgav_digest,evidence_digest,observed_at,first_observed_at,recorded_at)
 VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
@@ -266,7 +327,7 @@ ON CONFLICT(source_id,region_id,operator_id) DO UPDATE SET
 		}
 		result = next
 		return nil
-	})
+	}()
 	if err != nil {
 		return EmergencyEpisode{}, err
 	}

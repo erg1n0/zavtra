@@ -10,14 +10,18 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"net/http/httptrace"
 	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
+	"energy-mk/internal/source"
 )
 
 // SourceID is the stable identity recorded in provenance for this source.
@@ -93,6 +97,14 @@ func WithPayloadValidator(validate ValidateFunc) Option {
 	}
 }
 
+// WithLogger injects the operational logger. A nil logger is safe: records are
+// discarded and request behavior is unchanged.
+func WithLogger(log *slog.Logger) Option {
+	return func(c *Client) {
+		c.logger = log
+	}
+}
+
 // Client fetches Ranok regional pages with a per-request timeout, at most one
 // transient retry, no retry for 4xx or incompatible payloads, and observed
 // cache-directive reporting.
@@ -104,6 +116,7 @@ type Client struct {
 	maxBody    int64
 	now        func() time.Time
 	validate   ValidateFunc
+	logger     *slog.Logger
 }
 
 // NewClient returns a client for the supplied base URL, for example
@@ -164,11 +177,16 @@ func (c *Client) Fetch(ctx context.Context, region model.RegionID) (Payload, err
 }
 
 func (c *Client) attempt(ctx context.Context, endpoint string, region model.RegionID) (Payload, error, bool) {
+	observation := source.NewAttemptObservation()
 	attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
 
-	request, err := http.NewRequestWithContext(attemptCtx, http.MethodGet, endpoint, nil)
+	request, err := http.NewRequestWithContext(
+		httptrace.WithClientTrace(attemptCtx, observation.Trace()),
+		http.MethodGet, endpoint, nil,
+	)
 	if err != nil {
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "build", 0, err, c.attemptFields(region)...)
 		return Payload{}, err, false
 	}
 	request.Header.Set("Accept", "text/html,application/xhtml+xml")
@@ -176,9 +194,32 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 	request.Header.Set("User-Agent", userAgent)
 	// No cache-busting and no aggressive polling headers: the observed
 	// Cache-Control s-maxage=300 matches the shared 5-minute cadence.
+	recorder, attemptID := source.BeginHistoryAttempt(ctx, string(SourceID), string(region), "page")
+	facts := source.AttemptFacts{}
+	if recorder != nil {
+		defer func() {
+			facts.Elapsed = observation.Elapsed()
+			facts.Reused = observation.Reused()
+			_ = recorder.Finish(ctx, attemptID, facts)
+		}()
+	}
 
 	response, err := c.httpClient.Do(request)
 	if err != nil {
+		facts.Class = "transport"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
+		// Classify the transport cause before the %v wrap below discards it.
+		cause := err
+		retryable := true
+		if ctxErr := ctx.Err(); ctxErr != nil {
+			cause = ctxErr
+			retryable = false
+		}
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, retryable, observation, http.MethodGet, "transport", 0, cause, c.attemptFields(region)...)
+		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Payload{}, ctxErr, false
 		}
@@ -188,32 +229,56 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 		return Payload{}, fmt.Errorf("%w: %v", apperr.ErrSourceUnavailable, err), true
 	}
 	defer response.Body.Close()
+	facts.Status = response.StatusCode
 
 	if response.StatusCode >= 500 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxBody))
-		return Payload{}, fmt.Errorf("%w: http status %d", apperr.ErrSourceUnavailable, response.StatusCode), true
+		facts.Class = "status"
+		facts.Bytes, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxBody))
+		statusErr := fmt.Errorf("%w: http status %d", apperr.ErrSourceUnavailable, response.StatusCode)
+		source.EmitOutboundFailure(c.logger, true, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields(region)...)
+		return Payload{}, statusErr, true
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
-		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxBody))
-		return Payload{}, fmt.Errorf("%w: http status %d", apperr.ErrSourceUnavailable, response.StatusCode), false
+		facts.Class = "status"
+		facts.Bytes, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxBody))
+		statusErr := fmt.Errorf("%w: http status %d", apperr.ErrSourceUnavailable, response.StatusCode)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields(region)...)
+		return Payload{}, statusErr, false
 	}
 
 	body, err := io.ReadAll(io.LimitReader(response.Body, c.maxBody+1))
+	facts.Bytes = int64(len(body))
 	if err != nil {
+		facts.Class = "read"
+		if ctx.Err() != nil {
+			facts.Class = "cancelled"
+		}
+		if !source.CallerCanceled(ctx) {
+			source.EmitOutboundFailure(c.logger, true, observation, http.MethodGet, "read", response.StatusCode, err, c.attemptFields(region)...)
+		}
 		return Payload{}, err, true
 	}
 	if int64(len(body)) > c.maxBody {
-		return Payload{}, fmt.Errorf("%w: payload exceeds maximum size", apperr.ErrPayloadIncompatible), false
+		facts.Class = "unknown"
+		oversized := fmt.Errorf("%w: payload exceeds maximum size", apperr.ErrPayloadIncompatible)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "body", response.StatusCode, oversized, c.attemptFields(region)...)
+		return Payload{}, oversized, false
 	}
+	facts.Succeeded = true
+	source.CaptureHistoryBody(ctx, recorder, attemptID, body, response.Request != nil && response.Request != request)
 	if len(bytes.TrimSpace(body)) == 0 {
-		return Payload{}, fmt.Errorf("%w: empty payload body", apperr.ErrPayloadIncompatible), false
+		empty := fmt.Errorf("%w: empty payload body", apperr.ErrPayloadIncompatible)
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "decode", response.StatusCode, empty, c.attemptFields(region)...)
+		return Payload{}, empty, false
 	}
 	if c.validate != nil {
 		if err := c.validate(body); err != nil {
-			if errors.Is(err, apperr.ErrPayloadIncompatible) {
-				return Payload{}, err, false
+			validationErr := err
+			if !errors.Is(err, apperr.ErrPayloadIncompatible) {
+				validationErr = fmt.Errorf("%w: %v", apperr.ErrPayloadIncompatible, err)
 			}
-			return Payload{}, fmt.Errorf("%w: %v", apperr.ErrPayloadIncompatible, err), false
+			source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "decode", response.StatusCode, validationErr, c.attemptFields(region)...)
+			return Payload{}, validationErr, false
 		}
 	}
 
@@ -227,6 +292,15 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 		CacheMaxAge:    cacheMaxAge,
 		HasCacheMaxAge: hasCacheMaxAge,
 	}, nil, false
+}
+
+// attemptFields returns the bounded source identity of one attempt. Values are
+// rebuilt per call, so concurrent attempts never share attribute state.
+func (c *Client) attemptFields(region model.RegionID) []logging.Field {
+	return []logging.Field{
+		logging.Source(string(SourceID)),
+		logging.Region(string(region)),
+	}
 }
 
 func validateFlightPayload(body []byte) error {

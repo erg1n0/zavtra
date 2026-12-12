@@ -11,9 +11,8 @@ import (
 	"energy-mk/internal/apperr"
 )
 
-// endpointBundle is the JSON envelope the client stores as the raw payload and
-// the parser consumes. Each field carries one endpoint body verbatim so the
-// provenances of a fetch are kept together.
+// endpointBundle contains the decoded endpoint bodies, not the transport
+// envelope itself. Legacy envelopes contain JSON values directly.
 type endpointBundle struct {
 	GPV        json.RawMessage   `json:"gpv,omitempty"`
 	GAV        json.RawMessage   `json:"gav,omitempty"`
@@ -21,6 +20,55 @@ type endpointBundle struct {
 	TimeSeries json.RawMessage   `json:"time_series,omitempty"`
 	Active     json.RawMessage   `json:"active,omitempty"`
 	Errors     map[string]string `json:"errors,omitempty"`
+}
+
+// losslessEndpointBundle is an internal transport envelope: byte slices are
+// base64-encoded by encoding/json so endpoint whitespace survives round trips.
+type losslessEndpointBundle struct {
+	Format     string            `json:"_endpoint_format"`
+	GPV        []byte            `json:"gpv,omitempty"`
+	GAV        []byte            `json:"gav,omitempty"`
+	SGAV       []byte            `json:"sgav,omitempty"`
+	TimeSeries []byte            `json:"time_series,omitempty"`
+	Active     []byte            `json:"active,omitempty"`
+	Errors     map[string]string `json:"errors,omitempty"`
+}
+
+const losslessEndpointFormat = "base64-v1"
+
+func (e *endpointBundle) UnmarshalJSON(body []byte) error {
+	var marker struct {
+		Format json.RawMessage `json:"_endpoint_format"`
+	}
+	if err := json.Unmarshal(body, &marker); err != nil {
+		return err
+	}
+	if string(marker.Format) == `"`+losslessEndpointFormat+`"` {
+		var wire losslessEndpointBundle
+		if err := json.Unmarshal(body, &wire); err != nil {
+			return err
+		}
+		*e = endpointBundle{
+			GPV: wire.GPV, GAV: wire.GAV, SGAV: wire.SGAV,
+			TimeSeries: wire.TimeSeries, Active: wire.Active, Errors: wire.Errors,
+		}
+		return nil
+	}
+	type legacyBundle endpointBundle
+	return json.Unmarshal(body, (*legacyBundle)(e))
+}
+
+func (e endpointBundle) marshalLossless() ([]byte, error) {
+	for _, raw := range []json.RawMessage{e.GPV, e.GAV, e.SGAV, e.TimeSeries, e.Active} {
+		if len(raw) != 0 && !json.Valid(raw) {
+			return nil, fmt.Errorf("invalid endpoint JSON")
+		}
+	}
+	return json.Marshal(losslessEndpointBundle{
+		Format: losslessEndpointFormat,
+		GPV:    e.GPV, GAV: e.GAV, SGAV: e.SGAV,
+		TimeSeries: e.TimeSeries, Active: e.Active, Errors: e.Errors,
+	})
 }
 
 type wireQueue struct {
@@ -67,7 +115,7 @@ func ParseBundle(body []byte, fetchedAt time.Time) (Bundle, error) {
 		pathTimeSeriesID: envelope.TimeSeries,
 		pathActiveID:     envelope.Active,
 	} {
-		if len(raw) == 0 || string(raw) == "null" {
+		if len(raw) == 0 || string(bytes.TrimSpace(raw)) == "null" {
 			return Bundle{}, fmt.Errorf("%w: endpoint %s unavailable", apperr.ErrSourceUnavailable, endpointPath(name))
 		}
 	}

@@ -6,6 +6,8 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 	"time"
@@ -19,7 +21,15 @@ type recordingInbox struct {
 }
 
 func (r *recordingInbox) Commit(context.Context, []Update, int64) error { return nil }
-func (r *recordingInbox) Pending(context.Context, int) ([]InboxEntry, error) {
+func (r *recordingInbox) PendingEntry(_ context.Context, updateID int64) (InboxEntry, bool, error) {
+	for _, entry := range r.entries {
+		if entry.UpdateID == updateID {
+			return entry, true, nil
+		}
+	}
+	return InboxEntry{}, false, nil
+}
+func (r *recordingInbox) Pending(_ context.Context, _ int) ([]InboxEntry, error) {
 	return r.entries, nil
 }
 func (r *recordingInbox) MarkProcessed(_ context.Context, updateID int64) error {
@@ -391,5 +401,99 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 				t.Fatalf("diagnostic event %q exposes raw error text", event.text)
 			}
 		})
+	}
+}
+
+// TestPollerGetUpdatesFailureOwnedOnce proves a failed getUpdates exchange
+// produces exactly one Bot API attempt record and no duplicate poll-loop
+// record.
+func TestPollerGetUpdatesFailureOwnedOnce(t *testing.T) {
+	inbox, _ := newTestInbox(t)
+	server := newUpdatesServer(t)
+	server.failStatus = 502
+	capture := &recordHandler{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capture.onRecord = func(capturedRecord) { cancel() }
+	api, err := NewAPI(server.server.URL, "test-token", server.server.Client(), WithLogger(slog.New(capture)))
+	if err != nil {
+		t.Fatalf("new api: %v", err)
+	}
+	poller, err := NewPoller(PollerOptions{
+		API:         api,
+		Inbox:       inbox,
+		Handler:     HandlerFunc(func(context.Context, Update) error { return nil }),
+		Logger:      slog.New(capture),
+		BaseBackoff: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new poller: %v", err)
+	}
+	if err := poller.Run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	event, count := findRecord(capture.records, "outbound request failed")
+	if count != 1 {
+		t.Fatalf("attempt records = %d, want exactly one: %v", count, capture.records)
+	}
+	if event.attrs["method"] != "getUpdates" {
+		t.Fatalf("attempt method = %v", event.attrs["method"])
+	}
+	switch status := event.attrs["status"].(type) {
+	case int:
+		if status != 502 {
+			t.Fatalf("attempt status = %v", status)
+		}
+	case int64:
+		if status != 502 {
+			t.Fatalf("attempt status = %v", status)
+		}
+	default:
+		t.Fatalf("attempt status = %v (%T)", status, status)
+	}
+	if _, count := findRecord(capture.records, "telegram poll failed"); count != 0 {
+		t.Fatalf("poll loop repeated the exchange failure %d times", count)
+	}
+}
+
+// TestPollerResultDecodeFailureOwnedOnce proves an undecodable getUpdates
+// result produces exactly one Bot API attempt record and no duplicate
+// poll-loop record.
+func TestPollerResultDecodeFailureOwnedOnce(t *testing.T) {
+	inbox, _ := newTestInbox(t)
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"ok":true,"result":{"unexpected":true}}`))
+	}))
+	t.Cleanup(server.Close)
+	capture := &recordHandler{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	capture.onRecord = func(capturedRecord) { cancel() }
+	api, err := NewAPI(server.URL, "test-token", server.Client(), WithLogger(slog.New(capture)))
+	if err != nil {
+		t.Fatalf("new api: %v", err)
+	}
+	poller, err := NewPoller(PollerOptions{
+		API:         api,
+		Inbox:       inbox,
+		Handler:     HandlerFunc(func(context.Context, Update) error { return nil }),
+		Logger:      slog.New(capture),
+		BaseBackoff: time.Hour,
+	})
+	if err != nil {
+		t.Fatalf("new poller: %v", err)
+	}
+	if err := poller.Run(ctx); err != nil {
+		t.Fatalf("run: %v", err)
+	}
+	event, count := findRecord(capture.records, "outbound request failed")
+	if count != 1 {
+		t.Fatalf("attempt records = %d, want exactly one: %v", count, capture.records)
+	}
+	if event.attrs["method"] != "getUpdates" || event.attrs["stage"] != "decode" || event.attrs["error_class"] != "invalid_response" {
+		t.Fatalf("attempt record = %v", event.attrs)
+	}
+	if _, count := findRecord(capture.records, "telegram poll failed"); count != 0 {
+		t.Fatalf("poll loop repeated the exchange failure %d times", count)
 	}
 }

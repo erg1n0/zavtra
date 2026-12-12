@@ -185,6 +185,9 @@ const (
 	TrustHistorical StatusTrust = "historical"
 	// TrustSuppressed permits no current schedule color.
 	TrustSuppressed StatusTrust = "suppressed"
+	// TrustApplicabilityUnknown preserves the published schedule as qualified
+	// information while withholding a current applicability claim.
+	TrustApplicabilityUnknown StatusTrust = "applicability_unknown"
 )
 
 // NowView is the resolved current and next schedule state for one queue.
@@ -204,12 +207,15 @@ type NowView struct {
 	State              model.PublicationState
 	Stale              bool
 	PreviousDayCovered bool
-	Snapshot           model.SnapshotRef
-	Trust              StatusTrust
-	Current            *IntervalView
-	PossibleCurrent    *IntervalView
-	Next               *IntervalView
-	NextPossible       *IntervalView
+	// ClearCovered reports that the shared day resolution marks a current
+	// power gap: published schedule coverage of now, never measured supply.
+	ClearCovered    bool
+	Snapshot        model.SnapshotRef
+	Trust           StatusTrust
+	Current         *IntervalView
+	PossibleCurrent *IntervalView
+	Next            *IntervalView
+	NextPossible    *IntervalView
 }
 
 // DaySegmentKind identifies whether a day-view entry is a scheduled outage or

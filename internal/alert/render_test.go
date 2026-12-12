@@ -5,6 +5,7 @@ import (
 	"testing"
 	"time"
 
+	"energy-mk/internal/identity"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/schedule/status"
 )
@@ -21,7 +22,9 @@ func renderTestEvaluator(t *testing.T) *Evaluator {
 func renderTestProfile() Profile {
 	return Profile{
 		ID:          "profile-1",
+		UserID:      identity.UserID(1001),
 		Region:      model.RegionID("mykolaiv"),
+		Operator:    model.OperatorID("dnipro"),
 		RegionLabel: "Миколаївщина",
 		Queue:       model.QueueKey("1.1"),
 	}
@@ -192,18 +195,6 @@ func TestEveryAlertUsesApprovedCompactShape(t *testing.T) {
 			want:     []string{"можливе → підтверджено"},
 		},
 		{
-			name:     "tomorrow publication",
-			text:     e.renderTomorrowPublication(profile, tomorrow, model.Snapshot{State: model.StateScheduled, Intervals: []model.Interval{tomorrowDefinite}}),
-			headline: headlineTomorrow,
-			when:     tomorrowWhen,
-		},
-		{
-			name:     "tomorrow publication without outages",
-			text:     e.renderTomorrowPublication(profile, tomorrow, model.Snapshot{State: model.StateNoScheduledOutages}),
-			headline: headlineTomorrow,
-			when:     "18.11.2026 · <b>відключень не заплановано</b>",
-		},
-		{
 			name:     "tomorrow revision",
 			text:     e.renderTomorrowRevision(profile, tomorrow, model.Snapshot{State: model.StateScheduled}, []status.Change{{Kind: status.ChangeAdded, Interval: &tomorrowDefinite}}),
 			headline: headlineTomorrowRevision,
@@ -290,10 +281,13 @@ func TestTomorrowAlertsDistinguishPublicationRevisionAndRemoval(t *testing.T) {
 	added := renderTestInterval(t, e.kyiv, tomorrow, "14:00", "15:00", model.CertaintyDefinite)
 	removed := renderTestInterval(t, e.kyiv, tomorrow, "16:00", "17:00", model.CertaintyDefinite)
 
-	publication := e.renderTomorrowPublication(profile, tomorrow, model.Snapshot{
-		State:     model.StateScheduled,
-		Intervals: []model.Interval{added},
-	})
+	publication := renderTestPublication(t, profile, e, tomorrow, []status.DaySegment{{
+		Kind:       status.DaySegmentOutage,
+		StartLocal: "14:00",
+		EndLocal:   "15:00",
+		Certainty:  model.CertaintyDefinite,
+		Position:   status.PositionUpcoming,
+	}})
 	revision := e.renderTomorrowRevision(profile, tomorrow, model.Snapshot{State: model.StateScheduled}, []status.Change{
 		{Kind: status.ChangeAdded, Interval: &added},
 	})
@@ -332,14 +326,9 @@ func TestPossibleIntervalsKeepPossibleWording(t *testing.T) {
 	profile := renderTestProfile()
 	possible := renderTestItem(model.CertaintyPossible)
 	tomorrow := "2026-11-18"
-	tomorrowPossible := renderTestInterval(t, e.kyiv, tomorrow, "16:00", "17:00", model.CertaintyPossible)
 
 	texts := map[string]string{
 		"pre-warning": e.renderPrewarning(profile, possible, observedInterval{}),
-		"publication": e.renderTomorrowPublication(profile, tomorrow, model.Snapshot{
-			State:     model.StateScheduled,
-			Intervals: []model.Interval{tomorrowPossible},
-		}),
 		"quiet pre-window": e.renderQuietPrewindow(profile, Payload{
 			QuietWindowStart: timeAt(t, "2026-11-17", "22:00"),
 			QuietWindowEnd:   timeAt(t, "2026-11-18", "06:00"),
@@ -362,6 +351,22 @@ func TestPossibleIntervalsKeepPossibleWording(t *testing.T) {
 			t.Errorf("%s renders a possible interval as definite:\n%s", name, text)
 		}
 	}
+
+	// The timeline-shaped publication marks a possible interval with the
+	// yellow certainty circle instead of the compact textual label.
+	publication := renderTestPublication(t, profile, e, tomorrow, []status.DaySegment{{
+		Kind:       status.DaySegmentOutage,
+		StartLocal: "16:00",
+		EndLocal:   "17:00",
+		Certainty:  model.CertaintyPossible,
+		Position:   status.PositionUpcoming,
+	}})
+	if !strings.Contains(publication, "🟡") {
+		t.Errorf("publication lacks the yellow possible circle:\n%s", publication)
+	}
+	if strings.Contains(publication, "— відключення") || strings.Contains(publication, "🔴") {
+		t.Errorf("publication renders a possible interval as definite:\n%s", publication)
+	}
 }
 
 // TestPossibleWindowsCarryCompactVisibleLabel covers change task 3.4 for the
@@ -372,8 +377,6 @@ func TestPossibleWindowsCarryCompactVisibleLabel(t *testing.T) {
 	e := renderTestEvaluator(t)
 	profile := renderTestProfile()
 	possible := renderTestItem(model.CertaintyPossible)
-	tomorrow := "2026-11-18"
-	tomorrowPossible := renderTestInterval(t, e.kyiv, tomorrow, "16:00", "17:00", model.CertaintyPossible)
 
 	cases := []struct {
 		name string
@@ -384,14 +387,6 @@ func TestPossibleWindowsCarryCompactVisibleLabel(t *testing.T) {
 			name: "pre-warning",
 			text: e.renderPrewarning(profile, possible, observedInterval{}),
 			want: "17.11.2026 · <b>можливе відключення 14:00–15:00</b>",
-		},
-		{
-			name: "tomorrow publication",
-			text: e.renderTomorrowPublication(profile, tomorrow, model.Snapshot{
-				State:     model.StateScheduled,
-				Intervals: []model.Interval{tomorrowPossible},
-			}),
-			want: "18.11.2026 · <b>можливе відключення 16:00–17:00</b>",
 		},
 	}
 	for _, testCase := range cases {

@@ -12,8 +12,10 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/http"
 	"os"
 	"strings"
+	"time"
 
 	"energy-mk/internal/auth"
 	"energy-mk/internal/config"
@@ -35,6 +37,12 @@ type ResetPasswordFunc func(ctx context.Context, db *sql.DB, username string, in
 type Dependencies struct {
 	Bootstrap     BootstrapFunc
 	ResetPassword ResetPasswordFunc
+	// APIBaseURL overrides the Telegram Bot API base URL for the preview send
+	// path; empty keeps the production default. HTTPClient bounds its
+	// requests, and Now fixes the rendering clock in tests.
+	APIBaseURL string
+	HTTPClient *http.Client
+	Now        func() time.Time
 }
 
 // version is overridden by the container build.
@@ -55,6 +63,8 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return runBootstrap(ctx, args[1:], getenv, stderr, deps)
 	case "password":
 		return runPassword(ctx, args[1:], getenv, stdin, stdout, stderr, deps)
+	case "preview":
+		return runPreview(ctx, args[1:], getenv, stdout, stderr, deps)
 	case "help", "-h", "--help":
 		usage(stdout)
 		return 0
@@ -157,6 +167,10 @@ Commands:
   password -username <name>   reset an existing administrator's password
                               offline; reads the new password from a prompt
                               or protected stdin, never argv or environment
+  preview -config <file> [-send]
+                              render one scope's schedule message from the
+                              database read-only; -send delivers the parts as
+                              labelled test messages (docs/preview.md)
   help                        show this help
 
 The database path comes from ENERGYMK_DB_PATH (default energy.db). Other

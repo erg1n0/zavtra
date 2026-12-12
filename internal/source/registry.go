@@ -3,10 +3,12 @@ package source
 import (
 	"context"
 	"fmt"
+	"log/slog"
 	"sort"
 	"time"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/schedule/model"
 )
 
@@ -112,12 +114,13 @@ const (
 )
 
 // OperatorSelection is the registry's decision for one capability of an
-// active-pipeline source, including the slot it occupies. A selection never
-// falls over to another source by itself.
+// active-pipeline source, including the slot it occupies. Logger receives the
+// operational request and operator failure records; a nil logger is safe.
 type OperatorSelection struct {
 	Source     OperatorSource
 	Capability Capability
 	Role       OperatorRole
+	Logger     *slog.Logger
 }
 
 // Fetch calls the selected source, stamps provenance from the selection on
@@ -128,13 +131,16 @@ func (s OperatorSelection) Fetch(ctx context.Context) ([]OperatorFetch, error) {
 	}
 	fetches, err := s.Source.Fetch(ctx, FetchRequest{Region: s.Capability.Region, Kind: s.Capability.Kind})
 	if err != nil {
-		return nil, apperr.WrapSource(string(s.Source.ID()), string(s.Capability.Region), "fetch", err)
+		wrapped := apperr.WrapSource(string(s.Source.ID()), string(s.Capability.Region), "fetch", err)
+		s.emitRequestFailure(wrapped)
+		return nil, wrapped
 	}
 	id := s.Source.ID()
 	for index := range fetches {
 		outcome := &fetches[index]
 		if outcome.Err != nil {
 			outcome.Err = apperr.WrapSource(string(id), string(s.Capability.Region), "fetch", outcome.Err)
+			s.emitOperatorFailure(outcome.Operator, outcome.Err)
 			continue
 		}
 		outcome.Payload.Source = id
@@ -142,6 +148,70 @@ func (s OperatorSelection) Fetch(ctx context.Context) ([]OperatorFetch, error) {
 		outcome.Payload.Kind = s.Capability.Kind
 	}
 	return fetches, nil
+}
+
+// emitRequestFailure writes one request-scoped record for a shared source
+// request failure. It never fans out per operator.
+func (s OperatorSelection) emitRequestFailure(err error) {
+	if s.Source == nil {
+		return
+	}
+	class := apperrClass(err)
+	level := slog.LevelError
+	switch class {
+	case "source_unavailable", "canceled", "deadline_exceeded":
+		level = slog.LevelWarn
+	}
+	logging.Emit(s.Logger, level, logging.MsgOutboundRequestFailed,
+		logging.Component(componentSource),
+		logging.Stage(requestFailureStage(class)),
+		logging.Source(string(s.Source.ID())),
+		logging.Region(string(s.Capability.Region)),
+		logging.Role(string(s.Role)),
+		logging.ErrorClass(class),
+	)
+}
+
+// emitOperatorFailure writes one operator-scoped record for a parse,
+// validation, or provenance failure after a successful shared request. A
+// request failure already owned by the outbound attempt is not repeated.
+func (s OperatorSelection) emitOperatorFailure(operator model.OperatorID, err error) {
+	class := apperrClass(err)
+	stage := operatorFailureStage(class)
+	if stage == "" {
+		return
+	}
+	logging.Emit(s.Logger, slog.LevelWarn, logging.MsgSourceOperatorFailed,
+		logging.Component(componentSource),
+		logging.Stage(stage),
+		logging.Source(string(s.Source.ID())),
+		logging.Region(string(s.Capability.Region)),
+		logging.Operator(string(operator)),
+		logging.Role(string(s.Role)),
+		logging.ErrorClass(class),
+	)
+}
+
+func requestFailureStage(class string) string {
+	switch class {
+	case "region_unsupported", "lookup_unsupported", "validation":
+		return "validate"
+	case "payload_incompatible":
+		return "parse"
+	default:
+		return ""
+	}
+}
+
+func operatorFailureStage(class string) string {
+	switch class {
+	case "payload_incompatible":
+		return "parse"
+	case "validation", "unknown_schedule", "unmapped_queue", "not_published", "region_unsupported":
+		return "validate"
+	default:
+		return ""
+	}
 }
 
 // OperatorRouteSelection is the explicit policy for one region and
@@ -182,6 +252,19 @@ type OperatorPolicy struct {
 // per region and capability.
 type OperatorRegistry struct {
 	selections map[selectionKey]OperatorRouteSelection
+	logger     *slog.Logger
+}
+
+// WithLogger returns a copy of the registry that stamps log onto every
+// selection it returns. A nil logger is safe: operational records are
+// discarded.
+func (r *OperatorRegistry) WithLogger(log *slog.Logger) *OperatorRegistry {
+	if r == nil {
+		return nil
+	}
+	clone := *r
+	clone.logger = log
+	return &clone
 }
 
 // NewOperatorRegistry validates active-pipeline sources and builds a primary
@@ -382,8 +465,10 @@ func (r *OperatorRegistry) Route(region model.RegionID, kind CapabilityKind) (Op
 		return OperatorRouteSelection{}, false
 	}
 	selection.Primary = cloneOperatorSelection(selection.Primary)
+	selection.Primary.Logger = r.logger
 	if selection.Fallback != nil {
 		fallback := cloneOperatorSelection(*selection.Fallback)
+		fallback.Logger = r.logger
 		selection.Fallback = &fallback
 	}
 	return selection, true
