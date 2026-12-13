@@ -133,10 +133,11 @@ func parsePreviewConfig(configPath string, send bool) (previewConfig, error) {
 // ambiguous part without sending later parts.
 func runPreview(ctx context.Context, args []string, getenv func(string) string, stdout, stderr io.Writer, deps Dependencies) int {
 	flags := flag.NewFlagSet("preview", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
 	configPath := flags.String("config", "", "operator preview JSON config file")
 	send := flags.Bool("send", false, "send the rendered parts as labelled test messages")
 	if err := flags.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "adminctl: invalid preview arguments")
 		return 2
 	}
 	if *configPath == "" {
@@ -149,7 +150,7 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	cfg, err := parsePreviewConfig(*configPath, *send)
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: invalid preview configuration")
 		return 2
 	}
 	var token string
@@ -165,22 +166,22 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 		return value, value != ""
 	})
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: invalid freshness configuration")
 		return 2
 	}
 
 	ro, err := store.OpenReadOnly(ctx, cfg.DBPath)
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: cannot open read-only database")
 		return 1
 	}
 	defer func() {
 		if closeErr := ro.Close(); closeErr != nil {
-			fmt.Fprintf(stderr, "adminctl: close read-only database: %v\n", closeErr)
+			fmt.Fprintln(stderr, "adminctl: cannot close read-only database")
 		}
 	}()
 	if err := ro.Check(ctx); err != nil {
-		fmt.Fprintf(stderr, "adminctl: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: read-only database check failed")
 		return 1
 	}
 	req := app.PreviewRequest{
@@ -193,11 +194,11 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	data, err := app.LoadPreviewData(ctx, ro.Conn, req)
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: load preview data: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: load preview data failed")
 		return 1
 	}
 	if err := ro.Check(ctx); err != nil {
-		fmt.Fprintf(stderr, "adminctl: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: read-only database check failed")
 		return 1
 	}
 	label := ""
@@ -210,7 +211,7 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 	// sends nothing.
 	parts, err := renderPreview(data, cfg.Message, label)
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: render preview: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: render preview failed")
 		return 1
 	}
 
@@ -228,24 +229,28 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 	logger := slog.New(slog.NewJSONHandler(stderr, nil))
 	api, err := telegram.NewAPI(baseURL(deps, getenv), token, deps.HTTPClient, telegram.WithLogger(logger))
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: telegram api: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: invalid telegram api configuration")
 		return 1
 	}
 	chatID := identity.ChatID(cfg.ChatID)
 	for index, part := range parts {
 		if _, err := api.SendMessageResult(ctx, chatID, part); err != nil {
-			outcome := "uncertain outcome (the API may or may not have received it)"
-			var apiErr *telegram.APIError
-			if errors.As(err, &apiErr) {
-				outcome = "rejected by the Bot API"
-			}
-			fmt.Fprintf(stderr, "adminctl: send stopped at part %d/%d: %s: %v\n", index+1, len(parts), outcome, err)
+			fmt.Fprintf(stderr, "adminctl: send stopped at part %d/%d: %s\n", index+1, len(parts), previewSendFailure(err))
 			fmt.Fprintf(stderr, "adminctl: sent prefix: %d part(s); unsent tail: %d part(s)\n", index, len(parts)-index-1)
 			return 1
 		}
 	}
 	fmt.Fprintf(stderr, "adminctl: sent %d labelled test part(s)\n", len(parts))
 	return 0
+}
+
+// previewSendFailure never exposes error text supplied by a transport or API.
+func previewSendFailure(err error) string {
+	var apiErr *telegram.APIError
+	if errors.As(err, &apiErr) {
+		return "rejected by the Bot API"
+	}
+	return "uncertain outcome (the API may or may not have received it)"
 }
 
 // baseURL resolves the Bot API base URL: the injected seam first, then the

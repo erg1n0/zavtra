@@ -729,6 +729,9 @@ func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, 
 		if err := o.reconcileHeldIntents(ctx); err != nil {
 			return batch, err
 		}
+		if err := o.reconcileBlockedRecipients(ctx); err != nil {
+			return batch, err
+		}
 		if err := o.reconcileFrozenSuccessors(ctx); err != nil {
 			return batch, err
 		}
@@ -837,6 +840,7 @@ FROM deliveries d
 JOIN intents i ON i.id = d.intent_id
 WHERE d.state = 'pending' AND i.state = 'pending'
   AND (d.next_attempt_at IS NULL OR d.next_attempt_at <= ?)
+  AND NOT EXISTS (SELECT 1 FROM users blocked_user WHERE blocked_user.id=d.user_id AND blocked_user.blocked=1)
   AND (substr(i.not_before, 1, 19) || '.' ||
        substr(replace(substr(i.not_before, 21), 'Z', '') || '000000000', 1, 9)) <= ?
   AND (
@@ -2005,13 +2009,13 @@ func (o *Outbox) finishBlocked(ctx context.Context, item claimed, attempt int, c
 		if err := o.closeAttempt(ctx, tx, item, attempt, "blocked", class, 0, now); err != nil {
 			return err
 		}
+		if _, err := tx.ExecContext(ctx, `UPDATE users SET blocked=1, updated_at=? WHERE id=?`,
+			formatTime(now), int64(item.UserID)); err != nil {
+			return fmt.Errorf("persist recipient block: %w", store.Translate(err))
+		}
 		cancelled, err = o.cancelFrozenSuccessors(ctx, tx, item, "blocked")
 		if err != nil {
 			return err
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET state='blocked', updated_at=? WHERE user_id=? AND state='pending'`,
-			formatTime(now), int64(item.UserID)); err != nil {
-			return fmt.Errorf("update announcement ledger: %w", store.Translate(err))
 		}
 		if err := o.closeBatch(ctx, tx, item, "blocked"); err != nil {
 			return err
@@ -2025,26 +2029,99 @@ func (o *Outbox) finishBlocked(ctx context.Context, item claimed, attempt int, c
 		kind: item.Kind, attempt: attempt, class: class, reason: "recipient_blocked",
 	})
 	_ = o.drainFrozenSuccessors(ctx, cancelled)
-	// The blocked outcome is already committed, so it is reported before the
-	// independent recipient cleanup. A failed cleanup must not suppress the
-	// committed terminal record or rewrite the primary outcome.
-	if err := o.recipients.MarkBlocked(ctx, item.UserID); err != nil {
-		logging.EmitContext(ctx, o.log, slog.LevelError, logging.MsgCleanupFailed,
-			logging.Component(logging.ComponentDelivery),
-			logging.Stage("persist"),
-			logging.DeliveryID(item.DeliveryID),
-			logging.ErrorClass("internal"),
-			logging.Reason("cleanup_failed"))
-		return fmt.Errorf("mark user %d blocked: %w", item.UserID, err)
+	// The block was committed with the outcome. A later write could re-block
+	// a recipient after /start re-engages them.
+	return o.cleanupBlockedRecipient(ctx, item.UserID, now)
+}
+
+// ReengageRecipient resolves all unsent blocked work before enabling new
+// deliveries. The final guarded update serializes with concurrent enqueue and
+// block transactions; a failed cleanup leaves the recipient blocked.
+func (o *Outbox) ReengageRecipient(ctx context.Context, userID identity.UserID) error {
+	for {
+		if err := o.cleanupBlockedRecipient(ctx, userID, o.now()); err != nil {
+			return err
+		}
+		done := false
+		err := o.withTx(ctx, func(tx *sql.Tx) error {
+			result, err := tx.ExecContext(ctx, `UPDATE users SET blocked=0, updated_at=?
+WHERE id=? AND blocked=1 AND NOT EXISTS (
+ SELECT 1 FROM deliveries d JOIN intents i ON i.id=d.intent_id
+ WHERE d.user_id=users.id AND d.state='pending' AND i.send_started_at IS NULL
+)`, formatTime(o.now()), int64(userID))
+			if err != nil {
+				return fmt.Errorf("clear recipient block: %w", store.Translate(err))
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return fmt.Errorf("count cleared recipient blocks: %w", err)
+			}
+			if n != 0 {
+				done = true
+				return nil
+			}
+			var blocked int
+			if err := tx.QueryRowContext(ctx, `SELECT blocked FROM users WHERE id=?`, int64(userID)).Scan(&blocked); err != nil {
+				return fmt.Errorf("read recipient block: %w", store.Translate(err))
+			}
+			done = blocked == 0
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		if done {
+			return nil
+		}
 	}
+}
+
+// reconcileBlockedRecipients resumes bounded suppression from the durable user
+// flag before claiming any work. The flag is committed with the original
+// blocked outcome, so a failed propagation or cleanup cannot open a send path.
+func (o *Outbox) reconcileBlockedRecipients(ctx context.Context) error {
+	rows, err := o.db.QueryContext(ctx, `SELECT u.id FROM users u WHERE u.blocked=1 AND EXISTS (
+ SELECT 1 FROM deliveries d JOIN intents i ON i.id=d.intent_id
+ WHERE d.user_id=u.id AND d.state='pending' AND i.send_started_at IS NULL
+) ORDER BY u.id`)
+	if err != nil {
+		return fmt.Errorf("find blocked recipients: %w", store.Translate(err))
+	}
+	var users []identity.UserID
+	for rows.Next() {
+		var userID int64
+		if err := rows.Scan(&userID); err != nil {
+			rows.Close()
+			return fmt.Errorf("scan blocked recipient: %w", store.Translate(err))
+		}
+		users = append(users, identity.UserID(userID))
+	}
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return fmt.Errorf("read blocked recipients: %w", store.Translate(err))
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close blocked recipients: %w", store.Translate(err))
+	}
+	for _, userID := range users {
+		if err := o.cleanupBlockedRecipient(ctx, userID, o.now()); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanupBlockedRecipient terminally settles pending and held work in
+// bounded, idempotent chunks. It never calls the transport.
+func (o *Outbox) cleanupBlockedRecipient(ctx context.Context, userID identity.UserID, now time.Time) error {
 	for {
 		var changed []store.TerminalChange
 		err := o.withTx(ctx, func(tx *sql.Tx) error {
 			rows, err := tx.QueryContext(ctx, `
 SELECT d.id FROM deliveries d JOIN intents i ON i.id=d.intent_id
 WHERE d.user_id=? AND d.state='pending' AND i.send_started_at IS NULL
- AND i.state <> 'held'
-ORDER BY d.id LIMIT 100`, int64(item.UserID))
+ AND EXISTS (SELECT 1 FROM users u WHERE u.id=d.user_id AND u.blocked=1)
+ORDER BY d.id LIMIT 100`, int64(userID))
 			if err != nil {
 				return fmt.Errorf("select deliveries to block: %w", store.Translate(err))
 			}
@@ -2080,12 +2157,7 @@ ORDER BY d.id LIMIT 100`, int64(item.UserID))
 			break
 		}
 	}
-	// Held duplicates are released only after the cascade committed, so the
-	// released candidate cannot be blocked by that same cascade.
-	return o.withTx(ctx, func(tx *sql.Tx) error {
-		_, err := o.resolveHeldIntents(ctx, tx, item.IntentID, "blocked")
-		return err
-	})
+	return nil
 }
 
 func (o *Outbox) closeAttempt(ctx context.Context, tx *sql.Tx, item claimed, attempt int, outcome string, class Class, retryAfter time.Duration, now time.Time) error {

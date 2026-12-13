@@ -318,6 +318,13 @@ func (p *miyinvertorPoller) pollOperator(ctx context.Context, region source.Regi
 			switch {
 			case errors.Is(fetched.Err, miyinvertor.ErrPageTooLarge):
 				history.stage, history.class = "fetch", "capacity"
+			default:
+				var capacity interface{ CapacityFailure() bool }
+				if errors.As(fetched.Err, &capacity) && capacity.CapacityFailure() {
+					history.stage, history.class = "fetch", "capacity"
+				}
+			}
+			switch {
 			case errors.Is(fetched.Err, apperr.ErrPayloadIncompatible):
 				history.parse, history.stage, history.class = "rejected", "validation", "validation"
 			}

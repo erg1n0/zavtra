@@ -6,9 +6,11 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
@@ -137,6 +139,38 @@ func TestAPITransportFailureRecordedOnce(t *testing.T) {
 	}
 	if _, ok := record["io_reason"]; !ok {
 		t.Fatalf("transport failure omits io_reason: %v", record)
+	}
+}
+
+type diagnosticRoundTripper func(*http.Request) (*http.Response, error)
+
+func (f diagnosticRoundTripper) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
+}
+
+func TestAPITransportDiagnosticsRetainBoundedIOFacts(t *testing.T) {
+	var logs bytes.Buffer
+	client := &http.Client{Transport: diagnosticRoundTripper(func(*http.Request) (*http.Response, error) {
+		return nil, &net.OpError{Op: "read", Net: "tcp", Err: syscall.ECONNRESET}
+	})}
+	api, err := NewAPI("http://example.invalid", "secret-token", client, WithLogger(slog.New(slog.NewJSONHandler(&logs, nil))))
+	if err != nil {
+		t.Fatal(err)
+	}
+	err = api.SendMessage(context.Background(), identity.ChatID(1), "hello")
+	if err == nil {
+		t.Fatal("expected transport failure")
+	}
+	records := decodeOperationalRecords(t, &logs)
+	if len(records) != 1 {
+		t.Fatalf("got %d records", len(records))
+	}
+	record := records[0]
+	if record["error_class"] != "read_write" || record["io_operation"] != "read" || record["io_reason"] != "reset" {
+		t.Fatalf("unexpected bounded transport facts: %v", record)
+	}
+	if strings.Contains(logs.String(), "secret-token") || strings.Contains(err.Error(), "example.invalid") {
+		t.Fatal("transport diagnostics exposed request details")
 	}
 }
 

@@ -174,6 +174,15 @@ func LoadPreviewData(ctx context.Context, conn *sql.Conn, req PreviewRequest) (P
 		if err != nil {
 			return PreviewData{}, err
 		}
+		if digestPrevious != nil {
+			freshness, _, err := batchFreshnessTx(ctx, conn, batchScope, req.Now, req.Thresholds)
+			if err != nil {
+				return PreviewData{}, err
+			}
+			if freshness.Stale(*digestPrevious) {
+				digestPrevious = nil
+			}
+		}
 	}
 	return PreviewData{
 		Snapshots:      snapshots,

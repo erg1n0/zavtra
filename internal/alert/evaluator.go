@@ -666,7 +666,8 @@ func (e *Evaluator) cancelObsolete(ctx context.Context, profile Profile, index *
 					lead = e.cfg.Lead
 				}
 				trigger, _ := prewarningTrigger(current, observed, lead)
-				if !trigger.Before(current.interval.Start) {
+				if !trigger.Before(current.interval.Start) ||
+					(intent.SemanticSubject != "" && quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv)) {
 					keys = append(keys, intent.DedupKey)
 				}
 			}
@@ -779,7 +780,7 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 			return err
 		}
 		switch {
-		case warned || (profile.Settings.Start && quietCatchup(profile.Settings.Quiet, iv.Start.Add(-lead), now, e.kyiv)):
+		case warned || (profile.Settings.Start && quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv)):
 			if profile.Settings.Start {
 				payload := base
 				payload.Primary = &item
@@ -1354,9 +1355,15 @@ func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key
 	if err != nil {
 		return failStage("build intent", err)
 	}
-	reserved, err := e.eventReserved(ctx, intent)
-	if err != nil {
-		return err
+	// Tomorrow revisions are individually keyed by publication digest. A
+	// reservation for an earlier revision of the same date must not suppress a
+	// later publication; the deduplication key still suppresses this revision.
+	reserved := false
+	if kind != KindTomorrowRevision {
+		reserved, err = e.eventReserved(ctx, intent)
+		if err != nil {
+			return err
+		}
 	}
 	if reserved {
 		// A committed accepted or uncertain decision already exists for this

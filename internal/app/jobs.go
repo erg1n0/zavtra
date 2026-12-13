@@ -111,6 +111,11 @@ func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
 				return err
 			}
 			nextRetention = p.clock.Now().UTC().Add(retentionInterval)
+			if p.retentionBacklog {
+				// Continue capped cleanup on the normal scheduler cadence while
+				// work remains, rather than leaving the backlog for a full day.
+				nextRetention = p.clock.Now().UTC().Add(scheduledJobTick)
+			}
 		}
 		select {
 		case <-ctx.Done():
@@ -187,6 +192,7 @@ func (p *Pipeline) purgeRetention(ctx context.Context) error {
 		)
 		return fmt.Errorf("app: retention purge: %w", err)
 	}
+	p.retentionBacklog = report.Mutations+auxiliary >= 256
 	if p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) {
 		count := int64(report.Mutations + auxiliary)
 		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgRetentionSummary,

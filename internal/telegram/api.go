@@ -474,13 +474,14 @@ func (a *API) callWithClient(ctx context.Context, client *http.Client, method st
 		if ctxErr := ctx.Err(); errors.Is(ctxErr, context.Canceled) {
 			return fmt.Errorf("telegram %s: %w", method, ctxErr)
 		}
-		if ctxErr := ctx.Err(); ctxErr != nil {
-			a.recordAttemptFailure(ctx, method, started, "transport", reused, ctxErr)
-			return fmt.Errorf("telegram %s: %w", method, ctxErr)
-		}
 		// url.Error embeds the request URL, which contains the token. Keep only
-		// a fixed network category; the raw transport error never leaves here.
-		transport := &transportError{Method: method, Category: networkErrorClass(err)}
+		// fixed classifications; the raw transport error never leaves here.
+		operation, reason := ioFailure(err)
+		transport := &transportError{
+			Method: method, Category: networkErrorClass(err),
+			Operation: operation, Reason: reason,
+			Deadline: errors.Is(ctx.Err(), context.DeadlineExceeded),
+		}
 		a.recordAttemptFailure(ctx, method, started, "transport", reused, transport)
 		return transport
 	}
@@ -576,8 +577,7 @@ func (a *API) recordAttemptFailure(ctx context.Context, method string, started t
 	}
 	var transportErr *transportError
 	if errors.As(err, &transportErr) {
-		operation, reason := ioFailure(err)
-		fields = append(fields, logging.IOOperation(operation), logging.IOReason(reason))
+		fields = append(fields, logging.IOOperation(transportErr.Operation), logging.IOReason(transportErr.Reason))
 	}
 	logging.EmitContext(ctx, a.logger, slog.LevelWarn, logging.MsgOutboundRequestFailed, fields...)
 }

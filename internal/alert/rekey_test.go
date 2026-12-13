@@ -57,6 +57,28 @@ func TestPendingPrewarningRekeyedWhenTriggerMoves(t *testing.T) {
 	}
 }
 
+func TestRevisedPrewarningDuringQuietIsCancelled(t *testing.T) {
+	label := "2026-11-17"
+	now := at(t, label, "21:45")
+	profile := defaultProfile()
+	profile.Settings.Quiet = &alert.QuietWindow{StartMinute: 22 * 60, EndMinute: 8 * 60}
+	profile.Settings.Lead = 10*time.Hour + 30*time.Minute
+	next := "2026-11-18"
+	red := interval("red", next, "08:15", "09:00", model.CertaintyDefinite)
+	h := newHarness(t, now, profile, scheduledSnapshot(next, now, red))
+	h.run(t)
+	if got := h.store.byKind(alert.KindPrewarning); len(got) != 1 {
+		t.Fatalf("initial prewarnings = %d, want 1", len(got))
+	}
+	h.clock.Set(at(t, next, "08:05"))
+	yellow := interval("yellow", next, "07:50", "08:15", model.CertaintyPossible)
+	h.schedules.snapshots[testQueue] = []model.Snapshot{scheduledSnapshot(next, h.clock.Now(), yellow, red)}
+	h.run(t)
+	if got := h.store.byKind(alert.KindPrewarning); len(got) != 0 {
+		t.Fatalf("stale prewarnings after quiet revision = %d, want 0", len(got))
+	}
+}
+
 // TestRekeyedPrewarningNeverReplaysAcceptedEvent proves a revision that would
 // re-key a warning onto an event with a committed accepted decision cancels the
 // stale pending row, and a later re-keyed dedup key for the same event is never

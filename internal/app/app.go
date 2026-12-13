@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"sync"
 	"time"
 
 	"energy-mk/internal/clock"
@@ -35,8 +36,10 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 
 	now := clock.SystemClock{}
 	httpClient := &http.Client{Timeout: 30 * time.Second}
+	dispatchLock := &sync.Mutex{}
 
 	pipeline, err := NewPipeline(ctx, PipelineDeps{
+		DispatchLock: dispatchLock,
 		Config:     cfg,
 		DB:         db,
 		Clock:      now,
@@ -48,6 +51,7 @@ func New(ctx context.Context, cfg config.Config, logger *slog.Logger) (*App, err
 	}
 
 	admin, err := NewConsole(ctx, ConsoleDeps{
+		DispatchLock: dispatchLock,
 		Config:       cfg,
 		DB:           db,
 		Clock:        now,

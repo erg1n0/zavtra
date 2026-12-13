@@ -1193,8 +1193,9 @@ func TestBlockedRecipientMarksBlockedAndStopsFurtherSends(t *testing.T) {
 	f.enqueue(t, "blocked-1", 7, nil)
 	f.enqueue(t, "blocked-2", 7, nil)
 	mustProcess(t, f.outbox)
-	if f.recipients.blockedCount() != 1 {
-		t.Fatalf("MarkBlocked calls = %d, want 1", f.recipients.blockedCount())
+	var blocked int
+	if err := f.db.QueryRow(`SELECT blocked FROM users WHERE id=7`).Scan(&blocked); err != nil || blocked != 1 {
+		t.Fatalf("durable recipient block=%d err=%v", blocked, err)
 	}
 	for _, key := range []string{"blocked-1", "blocked-2"} {
 		if intent, delivery := deliveryState(t, f.db, key); intent != "blocked" || delivery != "blocked" {
@@ -1217,50 +1218,6 @@ func TestBlockedRecipientMarksBlockedAndStopsFurtherSends(t *testing.T) {
 	}
 	if got := strings.Count(logged, "cleanup failed"); got != 0 {
 		t.Fatalf("cleanup entries = %d, want none after a successful cleanup:\n%s", got, logged)
-	}
-}
-
-// TestBlockedRecipientCleanupFailureKeepsCommittedOutcome pins the independence
-// of the committed blocked outcome from the recipient-store cleanup: the
-// terminal blocked record is written from the committed transition even when
-// MarkBlocked fails, and the cleanup failure gets its own record without
-// changing the returned error.
-func TestBlockedRecipientCleanupFailureKeepsCommittedOutcome(t *testing.T) {
-	errMarkBlocked := errors.New("recipient store unavailable")
-	f := newFixture(t, fixtureOptions{
-		users: []identity.UserID{7},
-		behaviour: []func() (delivery.SendResult, error){
-			func() (delivery.SendResult, error) {
-				return delivery.SendResult{}, delivery.FromStatus(403, "Forbidden: bot was blocked by the user", 0, errors.New("403"))
-			},
-		},
-	})
-	f.recipients.blockErr = errMarkBlocked
-	f.enqueue(t, "blocked-cleanup", 7, nil)
-
-	if _, err := f.outbox.ProcessOnce(context.Background()); !errors.Is(err, errMarkBlocked) {
-		t.Fatalf("process error = %v, want the MarkBlocked failure", err)
-	}
-	if intent, delivery := deliveryState(t, f.db, "blocked-cleanup"); intent != "blocked" || delivery != "blocked" {
-		t.Fatalf("states = %s/%s, want the committed blocked outcome", intent, delivery)
-	}
-
-	logged := captureLogs(f)
-	if got := strings.Count(logged, "delivery terminal failure"); got != 1 {
-		t.Fatalf("terminal entries = %d, want 1:\n%s", got, logged)
-	}
-	if got := strings.Count(logged, "cleanup failed"); got != 1 {
-		t.Fatalf("cleanup entries = %d, want 1:\n%s", got, logged)
-	}
-	for _, required := range []string{"delivery_state=blocked", "reason=recipient_blocked"} {
-		if !strings.Contains(logged, required) {
-			t.Fatalf("terminal record missing %q:\n%s", required, logged)
-		}
-	}
-	for _, required := range []string{"reason=cleanup_failed", "error_class=internal", "stage=persist"} {
-		if !strings.Contains(logged, required) {
-			t.Fatalf("cleanup record missing %q:\n%s", required, logged)
-		}
 	}
 }
 

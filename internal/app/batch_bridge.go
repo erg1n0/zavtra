@@ -636,6 +636,9 @@ func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.Ba
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}
+	if previous != nil && freshness.Stale(*previous) {
+		previous = nil
+	}
 	parts, reason, send, err := alert.DigestAtPreSend(profile, mapAlertGeneration(*generation), alertState, snapshot, previous, request.Now)
 	if err != nil {
 		// ErrDigestUnusable and ErrDigestTooLong propagate unchanged: no digest

@@ -21,7 +21,6 @@ import (
 // count. The source attribute map is never copied.
 var (
 	deliveryIDPattern = regexp.MustCompile(`^[0-9a-f]{32}$`)
-
 	scopeTokenPattern = regexp.MustCompile(`^[a-z0-9][a-z0-9_-]{0,63}$`)
 	// Queue identifiers are numeric dotted tokens ("1.1", "6.2") in the
 	// schedule catalogue, so they cannot use the plain scope pattern.
@@ -89,18 +88,6 @@ func deliveryBool(set map[string]struct{}, value string) bool {
 }
 func validDecisionReason(reason string, legacy map[string]struct{}) bool {
 	return deliveryBool(legacy, reason) || store.ReasonCode(reason).Validate() == nil
-}
-
-// forwardedIdentityMessage lists records whose delivery identity is handed to
-// this boundary raw and replaced here with the opaque correlation. Ordinary
-// lifecycle records still require the hex delivery identity up front.
-func forwardedIdentityMessage(msg string) bool {
-	switch msg {
-	case logging.MsgNotificationDecisionCommitted, logging.MsgDeliveryTerminal,
-		logging.MsgDeliveryTerminalSkip, logging.MsgDeliveryCancellation:
-		return true
-	}
-	return false
 }
 
 // decisionFacts are the committed decision attributes carried by the existing
@@ -283,7 +270,7 @@ func (h *deliveryDiagnosticsHandler) Handle(ctx context.Context, record slog.Rec
 		}
 		return true
 	})
-	if idOK && !forwardedIdentityMessage(record.Message) && !deliveryIDPattern.MatchString(deliveryID) {
+	if idOK && !validForwardedID(deliveryID) {
 		return nil
 	}
 	if attemptOK && attempt <= 0 {

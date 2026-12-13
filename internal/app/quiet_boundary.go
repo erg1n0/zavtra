@@ -420,7 +420,7 @@ func (m *quietBoundaryMaterializer) Materialize(ctx context.Context, view alert.
 		return err
 	})
 	if errors.Is(err, errBoundaryInvalid) {
-		return nil
+		return suppress()
 	}
 	return err
 }

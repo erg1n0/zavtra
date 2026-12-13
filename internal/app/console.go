@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"energy-mk/internal/admin"
@@ -39,6 +40,7 @@ const (
 
 // ConsoleDeps are the composition inputs for the administration console.
 type ConsoleDeps struct {
+	DispatchLock sync.Locker
 	Config     config.Config
 	DB         *sql.DB
 	Clock      clock.Clock
@@ -116,6 +118,7 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 	}
 
 	privacyService, err := privacy.New(d.DB, privacy.Options{
+		DispatchLock: d.DispatchLock,
 		Clock:        now,
 		Confirmation: &confirmationSender{api: api},
 		Logger:       logger,

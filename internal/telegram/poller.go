@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"sync"
 	"time"
 
 	"energy-mk/internal/logging"
@@ -51,6 +52,14 @@ type PollerOptions struct {
 	MaxAttempts int
 	BaseBackoff time.Duration
 	MaxBackoff  time.Duration
+	// DispatchLock serializes one update's reload, handler execution and
+	// acknowledgement against a subject deletion completing in the same
+	// process. The composition root injects the same locker into the privacy
+	// service, so deletion either waits for an in-flight handler or the drain
+	// reloads the redacted payload after deletion and never dispatches stale
+	// content. A nil lock leaves dispatch unlocked; production composition
+	// must wire it.
+	DispatchLock sync.Locker
 }
 
 // failureMarker is the optional inbox capability for retaining a terminal
@@ -62,16 +71,17 @@ type failureMarker interface {
 
 // Poller owns the update offset and the durable inbox drain.
 type Poller struct {
-	api         *API
-	inbox       Inbox
-	handler     Handler
-	logger      *slog.Logger
-	limit       int
-	timeout     time.Duration
-	maxAttempts int
-	baseBackoff time.Duration
-	maxBackoff  time.Duration
-	attempts    map[int64]int
+	api          *API
+	inbox        Inbox
+	handler      Handler
+	logger       *slog.Logger
+	limit        int
+	timeout      time.Duration
+	maxAttempts  int
+	baseBackoff  time.Duration
+	maxBackoff   time.Duration
+	attempts     map[int64]int
+	dispatchLock sync.Locker
 }
 
 // NewPoller validates the dependencies and applies defaults.
@@ -90,16 +100,17 @@ func NewPoller(options PollerOptions) (*Poller, error) {
 		logger = slog.New(slog.DiscardHandler)
 	}
 	poller := &Poller{
-		api:         options.API,
-		inbox:       options.Inbox,
-		handler:     options.Handler,
-		logger:      logger,
-		limit:       options.Limit,
-		timeout:     options.Timeout,
-		maxAttempts: options.MaxAttempts,
-		baseBackoff: options.BaseBackoff,
-		maxBackoff:  options.MaxBackoff,
-		attempts:    make(map[int64]int),
+		api:          options.API,
+		inbox:        options.Inbox,
+		handler:      options.Handler,
+		logger:       logger,
+		limit:        options.Limit,
+		timeout:      options.Timeout,
+		maxAttempts:  options.MaxAttempts,
+		baseBackoff:  options.BaseBackoff,
+		maxBackoff:   options.MaxBackoff,
+		attempts:     make(map[int64]int),
+		dispatchLock: options.DispatchLock,
 	}
 	if poller.limit <= 0 {
 		poller.limit = defaultPollLimit
@@ -209,63 +220,97 @@ func (p *Poller) ProcessPending(ctx context.Context) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}
-		current, found, err := p.inbox.PendingEntry(ctx, entry.UpdateID)
-		if err != nil {
-			return withStage("inbox", err)
-		}
-		if !found {
-			continue
-		}
-		entry = current
-		var update Update
-		if err := json.Unmarshal(entry.Payload, &update); err != nil {
-			// A corrupt payload can never succeed; acknowledge it and keep the
-			// failure visible instead of blocking the whole inbox.
-			p.logger.Error("telegram update unreadable",
-				"stage", "drain",
-				"result", "unreadable",
-				"update_id", entry.UpdateID,
-				"error_class", "invalid_payload")
-			reason := "corrupt payload"
-			if err := p.acknowledgeFailure(ctx, entry.UpdateID, reason); err != nil {
-				return err
-			}
-			continue
-		}
-		if p.logger.Enabled(ctx, slog.LevelDebug) {
-			p.logger.DebugContext(ctx, "telegram update draining", "stage", "drain", "result", "start")
-		}
-		if err := p.handler.Handle(ctx, update); err != nil {
-			p.attempts[entry.UpdateID]++
-			attempt := p.attempts[entry.UpdateID]
-			// A handler failure is a Bot API exchange failure whose attempt was
-			// already recorded. Only the terminal drop below is owned here.
-			if attempt < p.maxAttempts {
-				return withStage("drain", err)
-			}
-			dropped := []any{
-				"stage", "drain",
-				"result", "dropped",
-				"update_id", entry.UpdateID,
-				"attempts", attempt,
-			}
-			dropped = append(dropped, logErrorAttrs(err)...)
-			p.logger.Error("telegram update dropped after repeated failures", dropped...)
-			delete(p.attempts, entry.UpdateID)
-			if err := p.acknowledgeFailure(ctx, entry.UpdateID, "handler failed: "+errorClass(err)); err != nil {
-				return err
-			}
-			continue
-		}
-		delete(p.attempts, entry.UpdateID)
-		if err := p.inbox.MarkProcessed(ctx, entry.UpdateID); err != nil {
-			return withUpdateStage(ackStage, entry.UpdateID, err)
-		}
-		if p.logger.Enabled(ctx, slog.LevelDebug) {
-			p.logger.DebugContext(ctx, "telegram update processed", "stage", "drain", "result", "ok")
+		if err := p.processEntry(ctx, entry); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// processEntry reloads one update under the dispatch lock and keeps the lock
+// through the redacted acknowledgement or the handler call. A deletion
+// completing in the same process therefore either waits for an in-flight
+// handler or commits first, after which this reload sees the redacted payload
+// and acknowledges it without dispatch.
+func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
+	p.lockDispatch()
+	defer p.unlockDispatch()
+	current, found, err := p.inbox.PendingEntry(ctx, entry.UpdateID)
+	if err != nil {
+		return withStage("inbox", err)
+	}
+	if !found {
+		return nil
+	}
+	entry = current
+	var update Update
+	if err := json.Unmarshal(entry.Payload, &update); err != nil {
+		// A corrupt payload can never succeed; acknowledge it and keep the
+		// failure visible instead of blocking the whole inbox.
+		p.logger.Error("telegram update unreadable",
+			"stage", "drain",
+			"result", "unreadable",
+			"update_id", entry.UpdateID,
+			"error_class", "invalid_payload")
+		reason := "corrupt payload"
+		if err := p.acknowledgeFailure(ctx, entry.UpdateID, reason); err != nil {
+			return err
+		}
+		return nil
+	}
+	if update.Message == nil && update.CallbackQuery == nil {
+		if err := p.inbox.MarkProcessed(ctx, entry.UpdateID); err != nil {
+			return withUpdateStage(ackStage, entry.UpdateID, err)
+		}
+		delete(p.attempts, entry.UpdateID)
+		return nil
+	}
+	if p.logger.Enabled(ctx, slog.LevelDebug) {
+		p.logger.DebugContext(ctx, "telegram update draining", "stage", "drain", "result", "start")
+	}
+	if err := p.handler.Handle(ctx, update); err != nil {
+		p.attempts[entry.UpdateID]++
+		attempt := p.attempts[entry.UpdateID]
+		// A handler failure is a Bot API exchange failure whose attempt was
+		// already recorded. Only the terminal drop below is owned here.
+		if attempt < p.maxAttempts {
+			return withStage("drain", err)
+		}
+		dropped := []any{
+			"stage", "drain",
+			"result", "dropped",
+			"update_id", entry.UpdateID,
+			"attempts", attempt,
+		}
+		dropped = append(dropped, logErrorAttrs(err)...)
+		p.logger.Error("telegram update dropped after repeated failures", dropped...)
+		delete(p.attempts, entry.UpdateID)
+		if err := p.acknowledgeFailure(ctx, entry.UpdateID, "handler failed: "+errorClass(err)); err != nil {
+			return err
+		}
+		return nil
+	}
+	delete(p.attempts, entry.UpdateID)
+	if err := p.inbox.MarkProcessed(ctx, entry.UpdateID); err != nil {
+		return withUpdateStage(ackStage, entry.UpdateID, err)
+	}
+	if p.logger.Enabled(ctx, slog.LevelDebug) {
+		p.logger.DebugContext(ctx, "telegram update processed", "stage", "drain", "result", "ok")
+	}
+	return nil
+}
+
+// lockDispatch takes the shared deletion lock when one is configured.
+func (p *Poller) lockDispatch() {
+	if p.dispatchLock != nil {
+		p.dispatchLock.Lock()
+	}
+}
+
+func (p *Poller) unlockDispatch() {
+	if p.dispatchLock != nil {
+		p.dispatchLock.Unlock()
+	}
 }
 
 // acknowledgeFailure acknowledges a permanently failed update. Inboxes that can

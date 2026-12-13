@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strconv"
+	"sync"
 	"time"
 
 	"energy-mk/internal/apperr"
@@ -50,6 +51,9 @@ type ConfirmationSender interface {
 type Options struct {
 	Clock        clock.Clock
 	Confirmation ConfirmationSender
+	// DispatchLock is shared with inbox dispatch. Only completion acquires
+	// it; a handler may request deletion while already holding this lock.
+	DispatchLock sync.Locker
 	// Logger receives sanitized cleanup diagnostics. A nil logger writes
 	// nothing; production completion callers pass the process logger.
 	Logger *slog.Logger
@@ -66,6 +70,7 @@ type Service struct {
 	tx           *sql.Tx
 	clock        clock.Clock
 	confirmation ConfirmationSender
+	dispatchLock sync.Locker
 	logger       *slog.Logger
 	emitDecision func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string)
 }
@@ -79,7 +84,7 @@ func New(db *sql.DB, opts Options) (*Service, error) {
 	if c == nil {
 		c = clock.SystemClock{}
 	}
-	return &Service{db: db, clock: c, confirmation: opts.Confirmation, logger: opts.Logger, emitDecision: opts.EmitDecision}, nil
+	return &Service{db: db, clock: c, confirmation: opts.Confirmation, dispatchLock: opts.DispatchLock, logger: opts.Logger, emitDecision: opts.EmitDecision}, nil
 }
 
 // WithTx returns a copy that records the request through tx, so a Telegram
@@ -167,9 +172,16 @@ ON CONFLICT(user_id) DO NOTHING`,
 			return fmt.Errorf("remove notification suppressions: %w", store.Translate(err))
 		}
 		if s.tx != nil {
-			_, _, _, err := cancelDeletionBatch(ctx, tx, userID, now)
-			if err != nil {
-				return fmt.Errorf("cancel pending deliveries: %w", err)
+			// The caller owns the commit. Drain bounded settlements here so
+			// a later batch failure rolls back with the request and menu.
+			for {
+				_, _, selected, err := cancelDeletionBatch(ctx, tx, userID, now)
+				if err != nil {
+					return fmt.Errorf("cancel pending deliveries: %w", err)
+				}
+				if selected < deletionDeliveryBatchSize {
+					break
+				}
 			}
 		}
 		if inserted != 0 {
@@ -314,6 +326,16 @@ func (s *Service) AuditSupportAccess(ctx context.Context, actor string, userID i
 	})
 }
 
+// Serialize the deletion transaction with inbox reload and dispatch. Acquire
+// before taking a DB connection and release before any confirmation I/O.
+func (s *Service) completeDeletionTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	if s.dispatchLock != nil {
+		s.dispatchLock.Lock()
+		defer s.dispatchLock.Unlock()
+	}
+	return store.WithTx(ctx, s.db, fn)
+}
+
 // CompleteDeletion removes all user-linked rows in one transaction, removes the
 // audit subject mapping without touching existing audit rows, and then makes a
 // single confirmation attempt to a transient destination that is removed
@@ -325,7 +347,7 @@ func (s *Service) CompleteDeletion(ctx context.Context, actor string, userID ide
 	report := Completion{UserID: userID}
 	now := s.now()
 	var chatID int64
-	err := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+	err := s.completeDeletionTx(ctx, func(tx *sql.Tx) error {
 		var state string
 		err := tx.QueryRowContext(ctx, `SELECT state FROM deletion_requests WHERE user_id = ?`, int64(userID)).Scan(&state)
 		if errors.Is(err, sql.ErrNoRows) {

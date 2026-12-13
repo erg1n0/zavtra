@@ -138,7 +138,8 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 		if htmlStart < 0 || headStart <= htmlStart || titleAt <= headStart || headEnd <= titleAt || bodyStart <= headEnd || bodyEnd <= bodyStart || htmlEnd <= bodyEnd {
 			return nil, incompatible("dnem page is not a complete document")
 		}
-		heading := pageHeadingPattern.FindStringSubmatch(identity[bodyStart:bodyEnd])
+		visibleBody := removeHiddenDescendants(identity[bodyStart:bodyEnd])
+		heading := pageHeadingPattern.FindStringSubmatch(visibleBody)
 		if heading == nil {
 			return nil, incompatible("dnem page has no identity heading")
 		}
@@ -147,6 +148,10 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 		if headingErr != nil || headingPage != PageDnipro {
 			return nil, incompatible("dnem heading contradicts page identity")
 		}
+	}
+
+	if page == PageDnipro {
+		text = removeHiddenDescendants(identity)
 	}
 
 	publication := &Publication{StructureVersion: PayloadStructureVersion, Page: page}
@@ -162,6 +167,12 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 		return nil, incompatible("page has no queue list")
 	}
 
+	if page == PageDnipro {
+		text, err = canonicalDNEMQueueTags(text)
+		if err != nil {
+			return nil, err
+		}
+	}
 	queues, err := parseQueues(text, fetchedAt)
 	if err != nil {
 		return nil, err
@@ -276,7 +287,7 @@ func classifyWarningBlocks(text string, publication *Publication) (string, error
 			// cancellation notice.
 			return "", incompatible("ambiguous dnem note block")
 		case block.bad:
-			if strings.Contains(visible, cancellationSentencePrefix) {
+			if strings.Contains(visibleText(visible), cancellationSentencePrefix) {
 				return "", incompatible("dnem cancellation conflicts with an applicability warning")
 			}
 			approved := false
@@ -749,6 +760,31 @@ func isApprovedAdvisory(sentence string) bool {
 		}
 	}
 	return false
+}
+
+// canonicalDNEMQueueTags identifies every visible queue element using parsed
+// attributes, then presents its exact decoded identifier to the shared parser.
+func canonicalDNEMQueueTags(text string) (string, error) {
+	for _, span := range reverseTagSpans(findTags(text)) {
+		tag := text[span[0]:span[1]]
+		lower := strings.ToLower(tag)
+		if !strings.HasPrefix(lower, "<li") || len(lower) < 4 || !strings.ContainsAny(lower[3:4], " \t\r\n>") || !hasClassToken(tag, "qc") {
+			continue
+		}
+		id, ok := attributeValueFlexible(tag, "data-q")
+		if !ok || len(id) > 32 || !dnemQueuePattern.MatchString(id) {
+			return "", incompatible("invalid dnem queue identifier")
+		}
+		text = text[:span[0]] + `<li class="qc" data-q="` + id + `">` + text[span[1]:]
+	}
+	return text, nil
+}
+
+func reverseTagSpans(spans [][2]int) [][2]int {
+	for left, right := 0, len(spans)-1; left < right; left, right = left+1, right-1 {
+		spans[left], spans[right] = spans[right], spans[left]
+	}
+	return spans
 }
 
 func parseQueues(text string, fetchedAt time.Time) ([]QueueDays, error) {

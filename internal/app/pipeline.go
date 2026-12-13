@@ -48,6 +48,7 @@ const (
 // PipelineDeps are the composition inputs for the ingestion, alerting,
 // delivery, and Telegram surfaces.
 type PipelineDeps struct {
+	DispatchLock sync.Locker
 	Config     config.Config
 	DB         *sql.DB
 	Clock      clock.Clock
@@ -57,12 +58,13 @@ type PipelineDeps struct {
 
 // Pipeline owns the wired dependencies for one running bot process.
 type Pipeline struct {
-	cfg            config.Config
-	db             *sql.DB
-	clock          clock.Clock
-	http           *http.Client
-	logger         *slog.Logger
-	scheduledTicks func(time.Duration) (<-chan time.Time, func())
+	cfg              config.Config
+	db               *sql.DB
+	clock            clock.Clock
+	http             *http.Client
+	logger           *slog.Logger
+	scheduledTicks   func(time.Duration) (<-chan time.Time, func())
+	retentionBacklog bool
 	// diagnostics owns the bounded transition memory for debug-only source
 	// diagnostics. It never changes ingestion, selection, or delivery outcomes.
 	diagnostics *sourceDiagnostics
@@ -275,18 +277,19 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	// The deletion lifecycle owns deletion_requests; the Telegram surface
 	// records requests through it so administrators can list and complete them.
 	// This instance is not used for completion and needs no confirmation sender.
-	deletions, err := privacy.New(d.DB, privacy.Options{Clock: now, Logger: deliveryLogger,
+	deletions, err := privacy.New(d.DB, privacy.Options{Clock: now, Logger: deliveryLogger, DispatchLock: d.DispatchLock,
 		EmitDecision: func(ctx context.Context, db *sql.DB, changes []store.TerminalChange, kind string) {
-			emitDeliveryDecisions(ctx, deliveryLogger, db, changes, kind)
+			emitDeliveryDecisions(ctx, logger, db, changes, kind)
 		},
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build privacy service: %w", err)
 	}
 
+	telegramProfileAdapter := &telegramProfiles{service: profiles, privacy: deletions, db: d.DB}
 	router, err := telegram.NewRouter(telegram.RouterOptions{
 		Sender:   api,
-		Profiles: &telegramProfiles{service: profiles, privacy: deletions, db: d.DB},
+		Profiles: telegramProfileAdapter,
 		Status:   &telegramStatus{pipeline: p},
 		Menus:    telegram.NewMenuRepository(d.DB),
 		Clock:    now,
@@ -347,6 +350,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 		return nil, fmt.Errorf("app: build delivery outbox: %w", err)
 	}
 	p.outbox = outbox
+	telegramProfileAdapter.reengage = outbox.ReengageRecipient
 
 	fanout, err := delivery.NewFanout(d.DB, delivery.FanoutOptions{
 		Clock:      now,
@@ -359,6 +363,7 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 	p.fanout = fanout
 
 	updates, err := telegram.NewPoller(telegram.PollerOptions{
+		DispatchLock: d.DispatchLock,
 		API:     api,
 		Inbox:   inbox,
 		Handler: router,
@@ -1618,6 +1623,7 @@ func (a *alertIntents) RekeyPrewarning(ctx context.Context, previous, revised al
 	}
 
 	outcome := alert.RekeyUnchanged
+	var changes []store.TerminalChange
 	err = store.WithTx(ctx, a.db, func(tx *sql.Tx) error {
 		var state string
 		var started sql.NullString
@@ -1654,15 +1660,18 @@ WHERE i.dedup_key = ? AND d.state = 'pending' AND i.state = 'pending' AND i.send
 				return fmt.Errorf("app: check revised prewarning reservation: %w", err)
 			}
 			if reservation.Reserved {
-				now := formatTime(a.clock.Now().UTC())
-				if _, err := tx.ExecContext(ctx, `
+				decided := a.clock.Now().UTC().Truncate(time.Second)
+				now := formatTime(decided)
+				change := store.TerminalChange{State: "cancelled", Reason: "superseded", DescriptionVersion: 1, At: decided}
+				if err := tx.QueryRowContext(ctx, `
 UPDATE deliveries SET state='cancelled', diagnostic_version=1, terminal_at=?,
  terminal_reason_code='superseded', terminal_description_version=1,
  retry_disposition='not_retryable_before_send', claimed_by=NULL, claimed_until=NULL, updated_at=?
-WHERE state='pending' AND intent_id = (SELECT id FROM intents WHERE dedup_key = ?)`,
-					now, now, revised.DedupKey); err != nil {
+WHERE state='pending' AND intent_id = (SELECT id FROM intents WHERE dedup_key = ?)
+RETURNING id,intent_id`, now, now, revised.DedupKey).Scan(&change.DeliveryID, &change.IntentID); err != nil {
 					return fmt.Errorf("app: cancel superseded prewarning delivery: %w", store.Translate(err))
 				}
+				changes = append(changes, change)
 				if _, err := tx.ExecContext(ctx, `
 UPDATE intents SET state = 'cancelled', updated_at = ? WHERE state = 'pending'
  AND send_started_at IS NULL AND dedup_key = ?`, now, revised.DedupKey); err != nil {
@@ -1694,6 +1703,7 @@ WHERE dedup_key = ? AND state = 'pending' AND send_started_at IS NULL`,
 	if err != nil {
 		return alert.RekeyUnchanged, err
 	}
+	delivery.EmitCommittedDecisions(ctx, a.log, a.db, changes, "", 0, "", "")
 	return outcome, nil
 }
 
@@ -2634,6 +2644,7 @@ type telegramProfiles struct {
 	privacy *privacy.Service
 	db      *sql.DB
 	tx      *sql.Tx
+	reengage func(context.Context, identity.UserID) error
 }
 
 func (t *telegramProfiles) Start(ctx context.Context, contact telegram.Contact) (telegram.ProfileView, error) {
@@ -2646,6 +2657,11 @@ func (t *telegramProfiles) Start(ctx context.Context, contact telegram.Contact) 
 	})
 	if err != nil {
 		return telegram.ProfileView{}, err
+	}
+	if t.reengage != nil {
+		if err := t.reengage(ctx, contact.UserID); err != nil {
+			return telegram.ProfileView{}, err
+		}
 	}
 	return profileView(view), nil
 }

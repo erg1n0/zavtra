@@ -31,7 +31,7 @@ func ReserveSourceHistoryAttempt(ctx context.Context, db *sql.DB, a SourceHistor
 	if attempts >= 100000 {
 		// One bounded reclaim per reservation; a still-full store remains a
 		// local gap and the caller still issues the original source request.
-		if _, err := ReclaimSourceHistory(ctx, db, a.StartedAt); err != nil {
+		if _, err := cleanupSourceHistory(ctx, db, a.StartedAt, reclaimAttempts); err != nil {
 			return err
 		}
 	}
@@ -109,17 +109,25 @@ func FinalizeAcceptedSourceHistory(ctx context.Context, db *sql.DB, resultID str
 // The return value counts physical row deletes and digest detaches, not markers.
 // Callers own safe local-gap logging; errors must never affect source health.
 func CleanupSourceHistory(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
-	return cleanupSourceHistory(ctx, db, now, false)
+	return cleanupSourceHistory(ctx, db, now, expireHistory)
 }
 
 // ReclaimSourceHistory first expires history, then reclaims the oldest eligible
 // owner when admission needs capacity. An in-flight group is protected for at
 // most five minutes. Callers must recheck capacity after each bounded chunk.
 func ReclaimSourceHistory(ctx context.Context, db *sql.DB, now time.Time) (int, error) {
-	return cleanupSourceHistory(ctx, db, now, true)
+	return cleanupSourceHistory(ctx, db, now, reclaimHistory)
 }
 
-func cleanupSourceHistory(ctx context.Context, db *sql.DB, now time.Time, capacity bool) (int, error) {
+type historyCleanupMode int
+
+const (
+	expireHistory historyCleanupMode = iota
+	reclaimHistory
+	reclaimAttempts
+)
+
+func cleanupSourceHistory(ctx context.Context, db *sql.DB, now time.Time, mode historyCleanupMode) (int, error) {
 	work := 0
 	err := WithTx(ctx, db, func(tx *sql.Tx) error {
 		var group sql.NullString
@@ -138,24 +146,31 @@ func cleanupSourceHistory(ctx context.Context, db *sql.DB, now time.Time, capaci
 			hasGroup := err == nil
 			var d []byte
 			var be int64
-			err = tx.QueryRowContext(ctx, `SELECT digest,expires_at FROM source_bodies ORDER BY expires_at LIMIT 1`).Scan(&d, &be)
-			if err != nil && !errors.Is(err, sql.ErrNoRows) {
-				return err
+			// A body root cannot free attempt slots. Only resume an already
+			// journaled eviction or select an eligible group under attempt pressure.
+			hasBody := false
+			if mode != reclaimAttempts {
+				err = tx.QueryRowContext(ctx, `SELECT digest,expires_at FROM source_bodies ORDER BY expires_at LIMIT 1`).Scan(&d, &be)
+				if err != nil && !errors.Is(err, sql.ErrNoRows) {
+					return err
+				}
+				hasBody = err == nil && be <= now.UnixMilli()
 			}
-			hasBody := err == nil && be <= now.UnixMilli()
 			reason = sql.NullString{String: "expired", Valid: true}
 			if hasGroup && (!hasBody || ge <= be) {
 				group = sql.NullString{String: g, Valid: true}
 			} else if hasBody {
 				digest = d
 			}
-			if !group.Valid && digest == nil && capacity {
+			if !group.Valid && digest == nil && mode != expireHistory {
 				reason.String = "evicted"
-				err = tx.QueryRowContext(ctx, `SELECT digest FROM source_bodies ORDER BY created_at LIMIT 1`).Scan(&digest)
-				if err != nil && !errors.Is(err, sql.ErrNoRows) {
-					return err
+				if mode == reclaimHistory {
+					err = tx.QueryRowContext(ctx, `SELECT digest FROM source_bodies ORDER BY created_at LIMIT 1`).Scan(&digest)
+					if err != nil && !errors.Is(err, sql.ErrNoRows) {
+						return err
+					}
 				}
-				if errors.Is(err, sql.ErrNoRows) {
+				if digest == nil {
 					err = tx.QueryRowContext(ctx, `SELECT fetch_group_id FROM source_attempts WHERE coordinator=1 AND protected_until<=? ORDER BY started_at LIMIT 1`, now.UnixMilli()).Scan(&g)
 					if err != nil && !errors.Is(err, sql.ErrNoRows) {
 						return err

@@ -3,6 +3,7 @@ package offenergy
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -25,6 +26,19 @@ const (
 	defaultMaxBodyBytes = 4 << 20
 	userAgent           = "energy-mk-official-source/1"
 )
+
+var errEndpointTooLarge = fmt.Errorf("%w: official endpoint response too large", apperr.ErrSourceUnavailable)
+
+// capacityFailure marks a response rejected for exceeding the configured body
+// bound before parsing. The type stays unexported; the poll boundary discovers
+// it through the CapacityFailure method without a new exported error API.
+type capacityFailure struct{ err error }
+
+func (e *capacityFailure) Error() string { return e.err.Error() }
+func (e *capacityFailure) Unwrap() error { return e.err }
+func (e *capacityFailure) CapacityFailure() bool {
+	return true
+}
 
 // Option configures a Client.
 type Option func(*Client)
@@ -185,10 +199,19 @@ func (c *Client) FetchBundle(ctx context.Context) (Bundle, error) {
 // marker is never silently discarded by the round failure.
 func (c *Client) FetchEvidence(ctx context.Context) (Catalogue, Catalogue, error) {
 	fetchedAt := c.now().UTC()
-	gavBody, gavErr := c.get(ctx, PathGAVQueues)
-	sgavBody, sgavErr := c.get(ctx, PathSGAVQueues)
+	gavBody, gavCapture, gavErr := c.fetch(ctx, PathGAVQueues)
+	sgavBody, sgavCapture, sgavErr := c.fetch(ctx, PathSGAVQueues)
 	if ctx.Err() != nil {
 		return Catalogue{}, Catalogue{}, fmt.Errorf("%w: official evidence fetch cancelled: %w", apperr.ErrSourceUnavailable, ctx.Err())
+	}
+	// An overflowed evidence round retains neither body: a sibling catalogue
+	// must not survive as evidence for a round that failed acquisition.
+	if !errors.Is(gavErr, errEndpointTooLarge) && !errors.Is(sgavErr, errEndpointTooLarge) {
+		for _, capture := range []func(){gavCapture, sgavCapture} {
+			if capture != nil {
+				capture()
+			}
+		}
 	}
 	gav := parseCatalogue(gavBody, errText(gavErr), CatalogueGAV, fetchedAt)
 	sgav := parseCatalogue(sgavBody, errText(sgavErr), CatalogueSGAV, fetchedAt)
@@ -236,6 +259,7 @@ func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
 	fetchedAt := c.now().UTC()
 	endpoints := roundEndpoints()
 	bodies := make([]json.RawMessage, len(endpoints))
+	captures := make([]func(), len(endpoints))
 	failures := make([]error, len(endpoints))
 
 	var wait sync.WaitGroup
@@ -243,12 +267,13 @@ func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
 		wait.Add(1)
 		go func(index int) {
 			defer wait.Done()
-			body, err := c.get(ctx, endpoints[index].path)
+			body, capture, err := c.fetch(ctx, endpoints[index].path)
 			if err != nil {
 				failures[index] = err
 				return
 			}
 			bodies[index] = body
+			captures[index] = capture
 		}(index)
 	}
 	wait.Wait()
@@ -258,8 +283,18 @@ func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
 	}
 	var requiredErr error
 	for index, entry := range endpoints {
+		if errors.Is(failures[index], errEndpointTooLarge) {
+			// Capacity failure precedes parsing, so no response body from this
+			// round, including a successful sibling endpoint, becomes evidence.
+			return nil, time.Time{}, failures[index]
+		}
 		if entry.required && failures[index] != nil && requiredErr == nil {
 			requiredErr = fmt.Errorf("%s: %w", entry.path, failures[index])
+		}
+	}
+	for _, capture := range captures {
+		if capture != nil {
+			capture()
 		}
 	}
 
@@ -294,27 +329,48 @@ func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
 }
 
 func (c *Client) get(ctx context.Context, path string) (json.RawMessage, error) {
+	body, capture, err := c.fetch(ctx, path)
+	if err != nil {
+		return nil, err
+	}
+	capture()
+	return body, nil
+}
+
+// fetch performs the bounded GET and returns an unresolved body capture. The
+// caller decides whether the round may retain any endpoint input, so an
+// overflow in one endpoint never turns a sibling's successful response into
+// evidence for a rejected round.
+func (c *Client) fetch(ctx context.Context, path string) (json.RawMessage, func(), error) {
 	var lastErr error
 	for attempt := range 2 {
 		if attempt > 0 && !sleep(ctx, c.retryDelay) {
-			return nil, fmt.Errorf("%w: %s: %w", apperr.ErrSourceUnavailable, path, ctx.Err())
+			return nil, nil, fmt.Errorf("%w: %s: %w", apperr.ErrSourceUnavailable, path, ctx.Err())
 		}
-		body, retry, err := c.attempt(ctx, path)
+		body, capture, retry, err := c.attemptFetch(ctx, path)
 		if err == nil {
-			return body, nil
+			return body, capture, nil
 		}
 		lastErr = err
 		if !retry || ctx.Err() != nil {
-			return nil, err
+			return nil, nil, err
 		}
 	}
-	return nil, lastErr
+	return nil, nil, lastErr
 }
 
 // attempt issues one idempotent GET. Only a transport error detected before a
 // response arrives, or a 5xx status, is retryable; a 4xx, an oversized body, a
 // read failure, or cancellation is final.
+// attempt issues one idempotent GET and reports retry eligibility. It does not
+// capture the body: only a caller that owns the whole round may decide whether
+// any endpoint input becomes evidence.
 func (c *Client) attempt(ctx context.Context, path string) (json.RawMessage, bool, error) {
+	body, _, retry, err := c.attemptFetch(ctx, path)
+	return body, retry, err
+}
+
+func (c *Client) attemptFetch(ctx context.Context, path string) (json.RawMessage, func(), bool, error) {
 	observation := source.NewAttemptObservation()
 	requestCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -325,7 +381,7 @@ func (c *Client) attempt(ctx context.Context, path string) (json.RawMessage, boo
 	if err != nil {
 		buildErr := fmt.Errorf("%w: build request for %s: %v", apperr.ErrSourceUnavailable, path, err)
 		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "build", 0, buildErr, c.attemptFields()...)
-		return nil, false, buildErr
+		return nil, nil, false, buildErr
 	}
 	request.Header.Set("User-Agent", userAgent)
 	request.Header.Set("Accept", "application/json")
@@ -363,7 +419,7 @@ func (c *Client) attempt(ctx context.Context, path string) (json.RawMessage, boo
 		if !source.CallerCanceled(ctx) {
 			source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "transport", 0, err, c.attemptFields()...)
 		}
-		return nil, retry, transportErr
+		return nil, nil, retry, transportErr
 	}
 	defer func() { _ = response.Body.Close() }()
 	facts.Status = response.StatusCode
@@ -378,24 +434,27 @@ func (c *Client) attempt(ctx context.Context, path string) (json.RawMessage, boo
 		if !source.CallerCanceled(ctx) {
 			source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "read", response.StatusCode, readErr, c.attemptFields()...)
 		}
-		return nil, false, readFailure
-	}
-	if int64(len(body)) > c.maxBodyBytes {
-		facts.Class = "body"
-		oversized := fmt.Errorf("%w: %s exceeds %d bytes", apperr.ErrPayloadIncompatible, path, c.maxBodyBytes)
-		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "body", response.StatusCode, oversized, c.attemptFields()...)
-		return nil, false, oversized
+		return nil, nil, false, readFailure
 	}
 	if response.StatusCode != http.StatusOK {
 		facts.Class = "status"
 		statusErr := fmt.Errorf("%w: %s returned status %d", apperr.ErrSourceUnavailable, path, response.StatusCode)
 		retry := response.StatusCode >= 500
 		source.EmitOutboundFailure(c.logger, retry, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields()...)
-		return nil, retry, statusErr
+		return nil, nil, retry, statusErr
+	}
+	if int64(len(body)) > c.maxBodyBytes {
+		facts.Class = "size"
+		oversized := &capacityFailure{err: fmt.Errorf("%w: %s exceeds %d bytes", errEndpointTooLarge, path, c.maxBodyBytes)}
+		source.EmitOutboundFailure(c.logger, false, observation, http.MethodGet, "body", response.StatusCode, oversized, c.attemptFields()...)
+		return nil, nil, false, oversized
 	}
 	facts.Succeeded = true
-	source.CaptureHistoryBody(ctx, recorder, attemptID, body, response.Request != nil && response.Request != request)
-	return json.RawMessage(body), false, nil
+	redirected := response.Request != nil && response.Request != request
+	capture := func() {
+		source.CaptureHistoryBody(ctx, recorder, attemptID, body, redirected)
+	}
+	return json.RawMessage(body), capture, false, nil
 }
 
 // attemptFields returns the bounded source identity of one attempt. Values are

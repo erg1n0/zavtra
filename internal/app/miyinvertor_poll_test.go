@@ -8,6 +8,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,6 +24,7 @@ import (
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/source"
 	"energy-mk/internal/source/miyinvertor"
+	"energy-mk/internal/source/offenergy"
 	"energy-mk/internal/source/ranok"
 	"energy-mk/internal/store"
 )
@@ -241,6 +243,222 @@ func operatorFailureFor(round OperatorPollRound, operator model.OperatorID) (Ope
 		}
 	}
 	return OperatorFailure{}, false
+}
+
+// pollBoundaryRecorder observes attempt facts and body captures so a poll test
+// can prove which responses became durable evidence.
+type pollBoundaryRecorder struct {
+	mu       sync.Mutex
+	endpoint map[string]string
+	facts    map[string]source.AttemptFacts
+	bodies   map[string][]byte
+}
+
+func newPollBoundaryRecorder() *pollBoundaryRecorder {
+	return &pollBoundaryRecorder{
+		endpoint: make(map[string]string),
+		facts:    make(map[string]source.AttemptFacts),
+		bodies:   make(map[string][]byte),
+	}
+}
+
+func (r *pollBoundaryRecorder) Reserve(_ context.Context, _ string, _ string, endpoint string) (string, error) {
+	id := endpoint + "/attempt"
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.endpoint[id] = endpoint
+	return id, nil
+}
+
+func (r *pollBoundaryRecorder) Finish(_ context.Context, id string, facts source.AttemptFacts) error {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.facts[r.endpoint[id]] = facts
+	return nil
+}
+
+func (r *pollBoundaryRecorder) CaptureBody(_ context.Context, id string, body []byte) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.bodies[r.endpoint[id]] = append([]byte(nil), body...)
+}
+
+func (r *pollBoundaryRecorder) fact(endpoint string) (source.AttemptFacts, bool) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	facts, ok := r.facts[endpoint]
+	return facts, ok
+}
+
+func (r *pollBoundaryRecorder) captured(endpoint string) bool {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	_, ok := r.bodies[endpoint]
+	return ok
+}
+
+func TestMiyinvertorPollOversizedPageIsCapacityBeforeParse(t *testing.T) {
+	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
+	oversized := strings.Repeat("x", 8*1024*1024+1)
+	transport := &recordingTransport{
+		pages: map[string][]byte{
+			"/grafik/dnipro":     []byte(oversized),
+			"/grafik/dnipro-cek": readMiyinvertorFixture(t, "dnipro-cek.html"),
+		},
+		failures: map[string]bool{},
+	}
+	poller, health, sink := newOperatorPoller(t, dniproRegistry(t), now, transport)
+	recorder := newPollBoundaryRecorder()
+
+	round := poller.Poll(source.WithAttemptRecorder(context.Background(), recorder))
+	failure, ok := operatorFailureFor(round, "dnem")
+	if !ok {
+		t.Fatalf("oversized dnem page has no failure outcome: %+v", round)
+	}
+	if !errors.Is(failure.Err, miyinvertor.ErrPageTooLarge) || failure.ErrorClass != apperr.Class(miyinvertor.ErrPageTooLarge) {
+		t.Fatalf("dnem failure = %+v, want the non-retryable size classification", failure)
+	}
+	if errors.Is(failure.Err, context.DeadlineExceeded) {
+		t.Fatalf("oversized page was reported as a deadline: %v", failure.Err)
+	}
+	if len(sink.get("dnem")) != 0 {
+		t.Fatalf("oversized page stored %d snapshots", len(sink.get("dnem")))
+	}
+	if recorder.captured("dnipro") {
+		t.Fatal("oversized page body was captured as evidence")
+	}
+	facts, ok := recorder.fact("dnipro")
+	if !ok || facts.Class != "size" || facts.Succeeded || facts.Bytes != int64(len(oversized)) {
+		t.Fatalf("oversized attempt facts = %+v (present %v)", facts, ok)
+	}
+	if result, ok := operatorResultFor(round, "tsek"); !ok || len(result.Snapshots) != 24 {
+		t.Fatalf("sibling tsek result = %+v (present %v), want unaffected pages", result, ok)
+	}
+	if degraded, ok := health.get("dnem"); !ok || degraded.ConsecutiveFailures != 1 {
+		t.Fatalf("dnem health = %+v (present %v)", degraded, ok)
+	}
+}
+
+// overflowOnlySource is an official-identity source that cannot supply
+// independent catalogue evidence, so the poll boundary classifies only the
+// failed schedule fetch.
+type overflowOnlySource struct{}
+
+func (overflowOnlySource) ID() model.SourceID { return offenergy.SourceID }
+func (overflowOnlySource) Capabilities() []source.Capability {
+	return []source.Capability{{Region: offenergy.Region, Kind: source.CapabilitySchedules, Operators: []model.OperatorID{offenergy.Operator}}}
+}
+func (overflowOnlySource) Fetch(context.Context, source.FetchRequest) ([]source.OperatorFetch, error) {
+	return nil, errors.New("not used")
+}
+
+func TestOfficialEndpointOverflowIsCapacityBeforeParse(t *testing.T) {
+	const limit = 64
+	overflowPath := offenergy.PathTimeSeries
+	var mu sync.Mutex
+	requested := make(map[string]int)
+	server := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		mu.Lock()
+		requested[request.URL.Path]++
+		mu.Unlock()
+		if request.URL.Path == overflowPath {
+			_, _ = io.WriteString(writer, strings.Repeat("x", limit+1))
+			return
+		}
+		_, _ = io.WriteString(writer, `[]`)
+	}))
+	t.Cleanup(server.Close)
+	client, err := offenergy.NewClient(server.URL, offenergy.WithMaxBodyBytes(limit), offenergy.WithRetryDelay(0))
+	if err != nil {
+		t.Fatal(err)
+	}
+	recorder := newPollBoundaryRecorder()
+	outcomes, err := client.Fetch(source.WithAttemptRecorder(context.Background(), recorder), source.FetchRequest{Region: offenergy.Region, Kind: source.CapabilitySchedules})
+	if err != nil || len(outcomes) != 1 {
+		t.Fatalf("fetch = %+v, error = %v", outcomes, err)
+	}
+	if !errors.Is(outcomes[0].Err, apperr.ErrSourceUnavailable) || errors.Is(outcomes[0].Err, apperr.ErrPayloadIncompatible) || len(outcomes[0].Payload.Body) != 0 {
+		t.Fatalf("overflow outcome = %+v, want a fetch/capacity failure without a body", outcomes[0])
+	}
+	mu.Lock()
+	requests := make(map[string]int, len(requested))
+	for path, count := range requested {
+		requests[path] = count
+	}
+	mu.Unlock()
+	if requests[overflowPath] != 1 {
+		t.Fatalf("overflow endpoint requests = %d, want no retry", requests[overflowPath])
+	}
+	for path, count := range requests {
+		if path == overflowPath {
+			continue
+		}
+		if count != 1 {
+			t.Fatalf("sibling endpoint %s requests = %d, want 1", path, count)
+		}
+	}
+	for path := range requests {
+		if _, pathErr := offenergyPathToID(path); pathErr != nil {
+			t.Fatalf("unexpected endpoint %q", path)
+		}
+		if recorder.captured(offenergyPathToEndpointName(path)) {
+			t.Fatalf("endpoint %s body was captured as parse-rejection evidence", path)
+		}
+	}
+
+	now := clock.NewFakeClock(time.Date(2026, time.November, 30, 21, 20, 0, 0, time.UTC))
+	health := &fakeOperatorHealth{byOp: map[model.OperatorID]model.SourceHealth{}}
+	poller := &miyinvertorPoller{
+		clock:      now,
+		health:     health,
+		sink:       &fakeOperatorSink{byOp: map[model.OperatorID][]model.Snapshot{}},
+		thresholds: ranok.Thresholds{FetchRecency: time.Hour, MaxPublicationAge: 24 * time.Hour},
+		source:     offenergy.SourceID,
+	}
+	region := source.Region{ID: offenergy.Region, Enabled: true}
+	history := &historyResultState{parse: "failed", commit: "unattempted", stage: "fetch", class: "unknown"}
+	ctx := context.WithValue(context.Background(), historyResultKey{}, history)
+	selection := source.OperatorSelection{
+		Source:     overflowOnlySource{},
+		Capability: source.Capability{Region: offenergy.Region, Kind: source.CapabilitySchedules},
+		Role:       source.OperatorRolePrimary,
+	}
+	result, failure, pollErr := poller.pollOperator(ctx, region, outcomes[0], selection, "")
+	if result != nil || failure == nil || pollErr == nil {
+		t.Fatalf("overflow poll outcome = %+v/%+v/%v", result, failure, pollErr)
+	}
+	if failure.ErrorClass != apperr.Class(apperr.ErrSourceUnavailable) || errors.Is(failure.Err, apperr.ErrPayloadIncompatible) {
+		t.Fatalf("overflow failure = %+v, want fetch/capacity rather than parse rejection", failure)
+	}
+	if history.parse != "failed" || history.stage != "fetch" || history.class != "capacity" {
+		t.Fatalf("history state = %+v, want fetch/capacity with no parser rejection", history)
+	}
+	if stored, ok := health.get(offenergy.Operator); !ok || stored.Incompatible || stored.IncompatibleCount != 0 {
+		t.Fatalf("overflow health = %+v (present %v), want no payload-incompatibility record", stored, ok)
+	}
+}
+
+// offenergyPathToID maps a request path back to the endpoint identity used by
+// the history recorder, failing on any unexpected path.
+func offenergyPathToID(path string) (string, error) {
+	switch path {
+	case offenergy.PathGPVQueues:
+		return "gpv", nil
+	case offenergy.PathTimeSeries:
+		return "time_series", nil
+	case offenergy.PathActiveDays:
+		return "active", nil
+	case offenergy.PathGAVQueues:
+		return "gav", nil
+	case offenergy.PathSGAVQueues:
+		return "sgav", nil
+	}
+	return "", errors.New("unexpected official endpoint " + path)
+}
+
+func offenergyPathToEndpointName(path string) string {
+	id, _ := offenergyPathToID(path)
+	return id
 }
 
 // --- round behavior ----------------------------------------------------------

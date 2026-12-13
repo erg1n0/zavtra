@@ -18,7 +18,7 @@ const SourceID model.SourceID = "miyinvertor"
 // PayloadStructureVersion names the observed public HTML structure this
 // adapter supports. It is recorded on every snapshot and must be updated
 // together with the parser, README, and fixtures.
-const PayloadStructureVersion = "miyinvertor-html-v3"
+const PayloadStructureVersion = "miyinvertor-html-v4"
 
 // Page is one fetched operator page under /grafik/.
 type Page string

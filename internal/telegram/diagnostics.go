@@ -15,8 +15,15 @@ import (
 // response. The raw transport error embeds the request URL and therefore the
 // bot token, so only a fixed network category is retained.
 type transportError struct {
-	Method   string
-	Category string
+	Method    string
+	Category  string
+	Operation string
+	Reason    string
+	Deadline  bool
+}
+
+func (e *transportError) Is(target error) bool {
+	return e.Deadline && target == context.DeadlineExceeded
 }
 
 // Error renders the failure without transport text, URL, or token.

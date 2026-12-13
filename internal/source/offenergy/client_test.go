@@ -57,6 +57,36 @@ func newFixtureServer(t *testing.T, fail map[string]int) (*httptest.Server, *rec
 	return server, record
 }
 
+func TestFetchEndpointOverflowIsCapacityFailure(t *testing.T) {
+	for _, path := range []string{PathGPVQueues, PathGAVQueues} {
+		t.Run(path, func(t *testing.T) {
+			var mu sync.Mutex
+			hits := make(map[string]int)
+			transport := historyTransport(func(r *http.Request) (*http.Response, error) {
+				mu.Lock()
+				hits[r.URL.Path]++
+				mu.Unlock()
+				body := `[]`
+				if r.URL.Path == path {
+					body = strings.Repeat("x", 33)
+				}
+				return &http.Response{StatusCode: 200, Body: io.NopCloser(strings.NewReader(body)), Header: make(http.Header)}, nil
+			})
+			client, err := NewClient("https://example.test", WithMaxBodyBytes(32), WithHTTPClient(&http.Client{Transport: transport}))
+			if err != nil {
+				t.Fatal(err)
+			}
+			outcomes, err := client.Fetch(context.Background(), source.FetchRequest{Region: Region, Kind: source.CapabilitySchedules})
+			if err != nil || len(outcomes) != 1 || !errors.Is(outcomes[0].Err, apperr.ErrSourceUnavailable) || errors.Is(outcomes[0].Err, apperr.ErrPayloadIncompatible) || len(outcomes[0].Payload.Body) != 0 {
+				t.Fatalf("overflow outcome = %+v, error = %v", outcomes, err)
+			}
+			if hits[path] != 1 {
+				t.Fatalf("overflow endpoint requests = %d", hits[path])
+			}
+		})
+	}
+}
+
 func TestFetchReadsFiveEndpointsAndRoundTrips(t *testing.T) {
 	server, record := newFixtureServer(t, nil)
 	fixed := time.Date(2026, 11, 30, 21, 20, 42, 0, time.UTC)

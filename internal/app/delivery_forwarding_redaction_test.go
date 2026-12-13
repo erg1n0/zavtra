@@ -392,6 +392,21 @@ func TestDeliveryForwardingAcceptsCatalogueReasonsAndRejectsUnknown(t *testing.T
 	}
 }
 
+func TestDeliveryForwardingFrozenRetryUsesOpaqueCorrelation(t *testing.T) {
+	logger, buf := captureDeliveryForwarding(t)
+	id := "FROZEN7DELIVERY7ID7NON7HEX00"
+	logger.Info(logging.MsgDeliveryRetryScheduled, "delivery_id", id, "attempt", 1,
+		"error_class", "unreachable", "delivery_state", "pending",
+		"kind", "digest", "reason", "retryable")
+	records := decodeDiagnosticRecords(t, buf)
+	if len(records) != 1 || records[0]["delivery_id"] != store.NotificationDeliveryCorrelation(id) {
+		t.Fatalf("frozen retry records = %v", records)
+	}
+	if strings.Contains(buf.String(), id) {
+		t.Fatal("raw frozen ID leaked")
+	}
+}
+
 func TestDeliveryDecisionForwardingUsesOpaqueCorrelation(t *testing.T) {
 	logger, buf := captureDeliveryForwarding(t)
 	rawID := "FROZEN7DELIVERY7ID7NON7HEX00"

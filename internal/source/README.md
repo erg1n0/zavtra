@@ -224,7 +224,7 @@ Changing the supported structure or semantics requires updating
 
 ## Supported miyinvertor structure
 
-Supported structure version: **`miyinvertor-html-v3`** (constant
+Supported structure version: **`miyinvertor-html-v4`** (constant
 `PayloadStructureVersion`).
 
 The parser targets the observed public HTML pages under `/grafik/<page>`. Each
@@ -259,6 +259,23 @@ day: `00:00`–`24:00` is valid, `12:00`–`12:00` and `22:00`–`02:00` are not
 The page-level `Оновлено` value is a page/render timestamp whose relationship
 to an individual queue/day revision is not established. It never becomes a
 publication time; see "Provenance and freshness".
+
+### Identity, hidden content, and the queue catalogue
+
+ДнЕМ identity requires the complete document, the page `<title>`, and the
+visible heading to identify ДнЕМ together; a title-less fragment, or matching
+wording inside a comment, script, or hidden element, is not identity and fails
+closed. Parsed `hidden`, `aria-hidden="true"`, style `display:none` or
+`visibility:hidden`, and a `hidden` class (including on an ancestor) make the
+element and its descendants supply no identity, queue, warning, or
+cancellation evidence.
+
+The dynamic catalogue contains only the exact visible published `data-q`
+identifiers: unique, nonempty, at most 256 entries and 32 bytes per identifier,
+and matching `digits.digits`. Identifiers are never positionally remapped to
+fill a gap. A malformed, duplicate, unsupported, or out-of-bounds visible
+identifier rejects the complete publication as `ErrPayloadIncompatible`; no
+partial catalogue is made current and no hidden identifier enters it.
 
 Unsupported or changed shapes fail as `ErrPayloadIncompatible`; no partial
 schedule is emitted, previous data stays stale, and source health records the

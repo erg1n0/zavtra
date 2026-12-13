@@ -2,6 +2,7 @@ package auth
 
 import (
 	"context"
+	"crypto/sha256"
 	"crypto/subtle"
 	"database/sql"
 	"errors"
@@ -51,6 +52,10 @@ const (
 	DefaultLockoutThreshold = 5
 	DefaultRecoveryCodes    = 10
 	MinPasswordLength       = 12
+	// Unknown login attempts are retained for at most 1024 names and expire
+	// after one lockout duration without an attempt. Oldest entries are evicted
+	// under pressure; known administrator lockouts are stored independently.
+	maxUnknownAttempts = 1024
 )
 
 // Config configures a Service. DB, SessionKey, and TOTPEncryptionKey are
@@ -92,12 +97,13 @@ type Service struct {
 	dummyHash         string
 
 	mu      sync.Mutex
-	unknown map[string]attemptState
+	unknown map[[32]byte]attemptState
 }
 
 type attemptState struct {
 	failures int
 	lockedTo time.Time
+	lastSeen time.Time
 }
 
 // Enrollment is the one-time material revealed when an administrator is
@@ -212,7 +218,7 @@ func New(cfg Config) (*Service, error) {
 		minPasswordLength: cfg.MinPasswordLength,
 		logger:            cfg.Logger,
 		dummyHash:         dummy,
-		unknown:           make(map[string]attemptState),
+		unknown:           make(map[[32]byte]attemptState),
 	}, nil
 }
 
@@ -492,20 +498,38 @@ func (s *Service) registerFailure(ctx context.Context, tx *sql.Tx, admin adminRe
 func (s *Service) noteUnknownFailure(username string, now time.Time) (locked, lockoutStarted bool) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	state := s.unknown[username]
+	key := sha256.Sum256([]byte(username))
+	for k, entry := range s.unknown {
+		if !now.Before(entry.lastSeen.Add(s.lockoutDuration)) && !now.Before(entry.lockedTo) {
+			delete(s.unknown, k)
+		}
+	}
+	state, exists := s.unknown[key]
+	if !exists && len(s.unknown) >= maxUnknownAttempts {
+		var oldest [32]byte
+		var oldestTime time.Time
+		for k, entry := range s.unknown {
+			if oldestTime.IsZero() || entry.lastSeen.Before(oldestTime) {
+				oldest, oldestTime = k, entry.lastSeen
+			}
+		}
+		delete(s.unknown, oldest)
+	}
+	state.lastSeen = now
 	if !state.lockedTo.IsZero() && now.Before(state.lockedTo) {
+		s.unknown[key] = state
 		return true, false
 	}
 	if !state.lockedTo.IsZero() {
-		state = attemptState{}
+		state = attemptState{lastSeen: now}
 	}
 	state.failures++
 	if state.failures >= s.lockoutThreshold {
 		state.lockedTo = now.Add(s.lockoutDuration)
-		s.unknown[username] = state
+		s.unknown[key] = state
 		return true, true
 	}
-	s.unknown[username] = state
+	s.unknown[key] = state
 	return false, false
 }
 

@@ -395,11 +395,11 @@ func newDayReply(view DayView, header string) dayReply {
 	suffix := updatedLine(view.FetchedAt)
 	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
 		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
-		lines := []string{unknownApplicabilityNotice, header + ":"}
+		lines := make([]string, 0, len(view.Segments))
 		for _, seg := range view.Segments {
 			lines = append(lines, dayBullet(seg))
 		}
-		return dayReply{header: "<b>" + unknownApplicabilityLabel + "</b>", lines: lines, suffix: suffix}
+		return dayReply{header: "<b>" + unknownApplicabilityLabel + "</b>\n" + unknownApplicabilityNotice + "\n" + header + ":", lines: lines, suffix: suffix}
 	}
 	switch view.Trust {
 	case TrustEmergency:
@@ -412,8 +412,7 @@ func newDayReply(view DayView, header string) dayReply {
 			}
 			bullets = append(bullets, presentation.ListedRow(sharedSegment(seg), false))
 		}
-		lines := append([]string{header + ":"}, bullets...)
-		return dayReply{header: "<b>" + historicalLabel + "</b>", lines: lines, suffix: suffix}
+		return dayReply{header: "<b>" + historicalLabel + "</b>\n" + header + ":", lines: bullets, suffix: suffix}
 	case TrustSuppressed:
 		switch {
 		case view.Stale:
@@ -501,23 +500,14 @@ func splitDayReplyLabelled(reply dayReply, label string) ([]string, error) {
 		return []string{prefix + messageTooLongFallback}, nil
 	}
 
-	// Reserve every repeated frame component, including the warning lines that
-	// precede the dated header, before choosing row boundaries.
+	// Reserve the complete repeated frame before choosing row boundaries.
 	perPart := maxMessageUTF16Units - reserve - messageUTF16Units(reply.header) - 1
-	if reply.header == "<b>"+unknownApplicabilityLabel+"</b>" {
-		perPart -= messageUTF16Units(unknownApplicabilityNotice) + 1
-		perPart -= messageUTF16Units(reply.lines[1]) + 1
-	}
 	finalCapacity := perPart - messageUTF16Units(reply.suffix)
 	if perPart <= 0 || finalCapacity < 0 {
 		return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: the dated header cannot carry the label")
 	}
 	lines := reply.lines
 	repeated := []string{reply.header}
-	if reply.header == "<b>"+unknownApplicabilityLabel+"</b>" {
-		repeated = append(repeated, unknownApplicabilityNotice, reply.lines[1])
-		lines = reply.lines[2:]
-	}
 	for _, line := range lines {
 		if messageUTF16Units(line) > perPart {
 			return nil, fmt.Errorf("telegram: labelled day reply cannot fit the message bound: a whole bullet cannot carry the label")

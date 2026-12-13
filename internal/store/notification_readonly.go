@@ -58,7 +58,14 @@ func (f NotificationFilter) validate() error {
 func (f NotificationFilter) key() string {
 	return fmt.Sprintf("%s/%s/%q/%q/%q/%q", f.From.UTC().Format(time.RFC3339Nano), f.Until.UTC().Format(time.RFC3339Nano), f.Source, f.Region, f.Operator, f.Queue)
 }
-func (f NotificationFilter) where(alias string, columns [4]string, clock string, c *NotificationCursor, kind string) (string, []any, error) {
+
+// Persisted UTC timestamps have zero to nine fractional digits. Keep all nine
+// in the key: SQLite date functions would round sub-millisecond boundaries.
+func notificationClock(column string) string {
+	return "(substr(" + column + ",1,19)||'.'||substr(replace(substr(" + column + ",21),'Z','')||'000000000',1,9))"
+}
+
+func (f NotificationFilter) where(alias string, columns [4]string, clock, id string, c *NotificationCursor, kind string) (string, []any, error) {
 	if err := f.validate(); err != nil {
 		return "", nil, err
 	}
@@ -66,7 +73,8 @@ func (f NotificationFilter) where(alias string, columns [4]string, clock string,
 		return "", nil, errors.New("notification cursor does not match query")
 	}
 	q := clock + ">=? AND " + clock + "<?"
-	args := []any{f.From.UTC().Format(time.RFC3339Nano), f.Until.UTC().Format(time.RFC3339Nano)}
+	const stamp = "2006-01-02T15:04:05.000000000"
+	args := []any{f.From.UTC().Format(stamp), f.Until.UTC().Format(stamp)}
 	for n, v := range []string{f.Source, f.Region, f.Operator, f.Queue} {
 		if v != "" {
 			q += " AND " + alias + "." + columns[n] + "=?"
@@ -74,7 +82,7 @@ func (f NotificationFilter) where(alias string, columns [4]string, clock string,
 		}
 	}
 	if c != nil {
-		q += " AND (" + clock + ">? OR (" + clock + "=? AND " + alias + ".id>?))"
+		q += " AND (" + clock + ">? OR (" + clock + "=? AND " + id + ">?))"
 		args = append(args, c.at, c.at, c.id)
 	}
 	return q, args, nil
@@ -84,8 +92,8 @@ func (f NotificationFilter) where(alias string, columns [4]string, clock string,
 // absent from this join. Legacy created_at is used only as a pagination key,
 // never presented as an invented planned timestamp.
 func (r *ReadOnlyDB) NotificationLifecyclePage(ctx context.Context, f NotificationFilter, c *NotificationCursor) (page NotificationLifecyclePage, err error) {
-	const clock = "COALESCE(i.planned_at,i.created_at)"
-	where, args, err := f.where("i", [4]string{"schedule_source", "schedule_region", "schedule_operator", "schedule_queue"}, clock, c, "lifecycle")
+	clock := notificationClock("COALESCE(i.planned_at,i.created_at)")
+	where, args, err := f.where("i", [4]string{"schedule_source", "schedule_region", "schedule_operator", "schedule_queue"}, clock, "i.id", c, "lifecycle")
 	if err != nil {
 		return page, err
 	}
@@ -153,7 +161,8 @@ type NotificationSuppressionPage struct {
 }
 
 func (r *ReadOnlyDB) NotificationSuppressionPage(ctx context.Context, f NotificationFilter, c *NotificationCursor) (page NotificationSuppressionPage, err error) {
-	where, args, err := f.where("s", [4]string{"source_id", "region_id", "operator_id", "queue_key"}, "s.decided_at", c, "suppression")
+	clock := notificationClock("s.decided_at")
+	where, args, err := f.where("s", [4]string{"source_id", "region_id", "operator_id", "queue_key"}, clock, "s.id", c, "suppression")
 	if err != nil {
 		return page, err
 	}
@@ -162,18 +171,19 @@ func (r *ReadOnlyDB) NotificationSuppressionPage(ctx context.Context, f Notifica
 	}
 	defer func() { err = errors.Join(err, r.Check(ctx)) }()
 	args = append(args, f.Limit)
-	rows, err := r.Conn.QueryContext(ctx, `SELECT s.id,s.kind,s.boundary_kind,s.target_date,s.source_id,s.region_id,s.operator_id,s.queue_key,s.reason_code,c.description,s.decided_at,s.description_version,s.diagnostic_version FROM notification_suppressions s JOIN notification_reason_catalogue c ON c.code=s.reason_code AND c.description_version=s.description_version WHERE `+where+` ORDER BY s.decided_at,s.id LIMIT ?`, args...)
+	rows, err := r.Conn.QueryContext(ctx, `SELECT s.id,s.kind,s.boundary_kind,s.target_date,s.source_id,s.region_id,s.operator_id,s.queue_key,s.reason_code,c.description,s.decided_at,s.description_version,s.diagnostic_version,`+clock+` AS time_key FROM notification_suppressions s JOIN notification_reason_catalogue c ON c.code=s.reason_code AND c.description_version=s.description_version WHERE `+where+` ORDER BY time_key,s.id LIMIT ?`, args...)
 	if err != nil {
 		return page, fmt.Errorf("query notification suppressions: %w", err)
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		var row NotificationSuppressionRow
-		if err = rows.Scan(&row.Correlation, &row.Kind, &row.BoundaryKind, &row.TargetDate, &row.Source, &row.Region, &row.Operator, &row.Queue, &row.ReasonCode, &row.Description, &row.DecidedAt, &row.DescriptionVersion, &row.DiagnosticVersion); err != nil {
+		var at string
+		if err = rows.Scan(&row.Correlation, &row.Kind, &row.BoundaryKind, &row.TargetDate, &row.Source, &row.Region, &row.Operator, &row.Queue, &row.ReasonCode, &row.Description, &row.DecidedAt, &row.DescriptionVersion, &row.DiagnosticVersion, &at); err != nil {
 			return page, fmt.Errorf("scan notification suppression: %w", err)
 		}
 		page.Rows = append(page.Rows, row)
-		page.Next = &NotificationCursor{at: row.DecidedAt, id: row.Correlation, filter: f.key(), kind: "suppression"}
+		page.Next = &NotificationCursor{at: at, id: row.Correlation, filter: f.key(), kind: "suppression"}
 	}
 	return page, rows.Err()
 }
@@ -196,24 +206,11 @@ type NotificationAttemptPage struct {
 // NotificationAttemptPage has an independent bounded keyset. It does not expand
 // lifecycle rows, even when a delivery has a long attempt history.
 func (r *ReadOnlyDB) NotificationAttemptPage(ctx context.Context, f NotificationFilter, c *NotificationCursor) (page NotificationAttemptPage, err error) {
-	if err = f.validate(); err != nil {
-		return page, err
-	}
 	// Scope belongs to immutable intent facts, not attempt rows.
-	where := "a.started_at>=? AND a.started_at<?"
-	args := []any{f.From.UTC().Format(time.RFC3339Nano), f.Until.UTC().Format(time.RFC3339Nano)}
-	for n, v := range []string{f.Source, f.Region, f.Operator, f.Queue} {
-		if v != "" {
-			where += " AND i." + []string{"schedule_source", "schedule_region", "schedule_operator", "schedule_queue"}[n] + "=?"
-			args = append(args, v)
-		}
-	}
-	if c != nil {
-		if c.filter != f.key() || c.kind != "attempt" {
-			return page, errors.New("notification cursor does not match query")
-		}
-		where += " AND (a.started_at>? OR (a.started_at=? AND a.id>?))"
-		args = append(args, c.at, c.at, c.id)
+	clock := notificationClock("a.started_at")
+	where, args, err := f.where("i", [4]string{"schedule_source", "schedule_region", "schedule_operator", "schedule_queue"}, clock, "a.id", c, "attempt")
+	if err != nil {
+		return page, err
 	}
 	if err = r.Check(ctx); err != nil {
 		return page, err
@@ -226,22 +223,22 @@ func (r *ReadOnlyDB) NotificationAttemptPage(ctx context.Context, f Notification
  CASE WHEN a.diagnostic_version=1 THEN a.transmission_knowledge END,
  CASE WHEN a.diagnostic_version=1 THEN a.retry_disposition END,
  CASE WHEN a.diagnostic_version=1 THEN a.http_status END,
- CASE WHEN a.diagnostic_version=1 THEN a.api_status END,a.retry_after_seconds
- FROM delivery_attempts a JOIN deliveries d ON d.id=a.delivery_id JOIN intents i ON i.id=d.intent_id WHERE `+where+` ORDER BY a.started_at,a.id LIMIT ?`, args...)
+ CASE WHEN a.diagnostic_version=1 THEN a.api_status END,a.retry_after_seconds,`+clock+` AS time_key
+ FROM delivery_attempts a JOIN deliveries d ON d.id=a.delivery_id JOIN intents i ON i.id=d.intent_id WHERE `+where+` ORDER BY time_key,a.id LIMIT ?`, args...)
 	if err != nil {
 		return page, fmt.Errorf("query notification attempts: %w", err)
 	}
 	defer func() { err = errors.Join(err, rows.Close()) }()
 	for rows.Next() {
 		var row NotificationAttemptRow
-		var id, delivery string
-		if err = rows.Scan(&id, &delivery, &row.StartedAt, &row.FinishedAt, &row.Attempt, &row.DiagnosticVersion, &row.Stage, &row.Class, &row.Transmission, &row.RetryDisposition, &row.HTTPStatus, &row.APIStatus, &row.RetryAfterSeconds); err != nil {
+		var id, delivery, at string
+		if err = rows.Scan(&id, &delivery, &row.StartedAt, &row.FinishedAt, &row.Attempt, &row.DiagnosticVersion, &row.Stage, &row.Class, &row.Transmission, &row.RetryDisposition, &row.HTTPStatus, &row.APIStatus, &row.RetryAfterSeconds, &at); err != nil {
 			return page, fmt.Errorf("scan notification attempt: %w", err)
 		}
 		row.Correlation = NotificationDeliveryCorrelation(delivery)
 		row.ExplanationAvailable = row.DiagnosticVersion == 1
 		page.Rows = append(page.Rows, row)
-		page.Next = &NotificationCursor{at: row.StartedAt, id: id, filter: f.key(), kind: "attempt"}
+		page.Next = &NotificationCursor{at: at, id: id, filter: f.key(), kind: "attempt"}
 	}
 	return page, rows.Err()
 }

@@ -1104,6 +1104,30 @@ func TestEvaluatorFootersUseGeneratingPublication(t *testing.T) {
 	}
 }
 
+func TestTomorrowRevisionIgnoresEarlierSemanticReservation(t *testing.T) {
+	now := at(t, "2026-11-17", "20:00")
+	tomorrow := kyivDay(t, now, 1)
+	previous := scheduledSnapshot(tomorrow, now.Add(-time.Hour), interval("old", tomorrow, "14:00", "15:00", model.CertaintyDefinite))
+	current := scheduledSnapshot(tomorrow, now.Add(-time.Minute), interval("new", tomorrow, "16:00", "17:00", model.CertaintyDefinite))
+	current.Provenance.Digest = "revision-two"
+	h := newHarness(t, now, defaultProfile(), previous, current)
+	oldPayload := alert.Payload{
+		Region: testRegion, Operator: testOperator, Queue: testQueue, DateLabel: tomorrow,
+	}
+	subject, err := alert.EventSubject(alert.KindTomorrowRevision, oldPayload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if h.store.reserved == nil {
+		h.store.reserved = make(map[string]bool)
+	}
+	h.store.reserved[string(alert.KindTomorrowRevision)+"|"+subject] = true
+	h.run(t)
+	if got := h.store.byKind(alert.KindTomorrowRevision); len(got) != 1 {
+		t.Fatalf("tomorrow revisions = %d, want later revision despite earlier accepted/uncertain reservation", len(got))
+	}
+}
+
 func TestQuietPrewindowCarriesDateLabelAndWindowIdentity(t *testing.T) {
 	now := at(t, "2026-11-17", "21:55")
 	profile := defaultProfile()

@@ -26,8 +26,8 @@ func TestDNEMCancellationFixtureParses(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if PayloadStructureVersion != "miyinvertor-html-v3" {
-		t.Fatalf("PayloadStructureVersion = %q, want miyinvertor-html-v3", PayloadStructureVersion)
+	if PayloadStructureVersion != "miyinvertor-html-v4" {
+		t.Fatalf("PayloadStructureVersion = %q, want miyinvertor-html-v4", PayloadStructureVersion)
 	}
 	if publication.StructureVersion != PayloadStructureVersion {
 		t.Fatalf("structure version = %q, want %q", publication.StructureVersion, PayloadStructureVersion)
@@ -89,7 +89,7 @@ func TestDNEMCancellationFixtureNormalizesNormally(t *testing.T) {
 		if snapshot.UnavailableReason != "" {
 			t.Fatalf("snapshot %s/%s reason = %q, want none", snapshot.Queue, snapshot.DateLabel, snapshot.UnavailableReason)
 		}
-		if snapshot.Provenance.PayloadVersion != "miyinvertor-html-v3" {
+		if snapshot.Provenance.PayloadVersion != "miyinvertor-html-v4" {
 			t.Fatalf("snapshot payload version = %q", snapshot.Provenance.PayloadVersion)
 		}
 		if snapshot.State != model.StateScheduled {

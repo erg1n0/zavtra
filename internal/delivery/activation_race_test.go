@@ -255,7 +255,7 @@ func TestHeldCandidateReleasedWhenBlockerExpired(t *testing.T) {
 	}
 }
 
-func TestHeldCandidateReleasedWhenBlockerBlocked(t *testing.T) {
+func TestHeldCandidateBlockedWhenBlockerBlocked(t *testing.T) {
 	f := newFixture(t, fixtureOptions{
 		users: []identity.UserID{7},
 		behaviour: []func() (delivery.SendResult, error){
@@ -272,8 +272,8 @@ func TestHeldCandidateReleasedWhenBlockerBlocked(t *testing.T) {
 	if intent, _ := deliveryState(t, f.db, "blocked-blocker"); intent != "blocked" {
 		t.Fatalf("blocker state = %q, want blocked", intent)
 	}
-	if state, blocking := heldPointer(t, f.db, "held-blocked"); state != "pending" || blocking.Valid {
-		t.Fatalf("held candidate = %q blocking=%v, want a released pending row", state, blocking.Valid)
+	if state, _ := heldPointer(t, f.db, "held-blocked"); state != "blocked" {
+		t.Fatalf("held candidate = %q, want blocked", state)
 	}
 }
 

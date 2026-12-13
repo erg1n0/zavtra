@@ -12,6 +12,40 @@ import (
 	"energy-mk/internal/source"
 )
 
+func TestDNEMVisibleIdentityAndCatalogue(t *testing.T) {
+	body := strings.Replace(string(dnemDocument(dnemQueueEntry("8.3"))), `<h1>Дніпропетровська область</h1>`, `<section hidden><h1>ЦЕК</h1>`+dnemQueueEntry("9.9")+`</section><h1>Дніпропетровська область</h1>`, 1)
+	result, err := Normalize(source.RawPayload{Region: "dnipro", Kind: source.CapabilitySchedules, Body: []byte(body), FetchedAt: kyivFetch(2026, time.November, 23, 12, 0)}, defaultRegistry(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(result.Observed) != 1 || result.Observed[0].External != "8.3" {
+		t.Fatalf("visible catalogue = %+v", result.Observed)
+	}
+	hiddenOnly := strings.Replace(body, `<h1>Дніпропетровська область</h1>`, `<h1 hidden>Дніпропетровська область</h1>`, 1)
+	if _, err := Parse([]byte(hiddenOnly), kyivFetch(2026, time.November, 23, 12, 0)); !errors.Is(err, apperr.ErrPayloadIncompatible) {
+		t.Fatalf("hidden identity error = %v", err)
+	}
+}
+
+func TestDNEMVisibleInvalidQueueCannotBeSkipped(t *testing.T) {
+	for _, invalid := range []string{
+		`<li data-q="not-a-queue" class="selected qc"></li>`,
+		`<li class='qc' data-q=''></li>`,
+	} {
+		if _, err := Parse(dnemDocument(dnemQueueEntry("8.3"), invalid), kyivFetch(2026, time.November, 23, 12, 0)); !errors.Is(err, apperr.ErrPayloadIncompatible) {
+			t.Fatalf("invalid visible queue accepted: %v", err)
+		}
+	}
+}
+
+func TestDNEMEncodedCancellationConflictsWithWarning(t *testing.T) {
+	body := dnemPage(`<div class="note bad"><p>Аварійні відключення скасовано о 12:00. Графік погодинних відключень може не діяти.</p></div>`)
+	body = []byte(strings.Replace(string(body), "скасовано", "скас&#1086;вано", 1))
+	if _, err := Parse(body, kyivFetch(2026, time.November, 23, 12, 0)); !errors.Is(err, apperr.ErrPayloadIncompatible) {
+		t.Fatalf("encoded conflict error = %v", err)
+	}
+}
+
 func TestDNEMDynamicExactQueues(t *testing.T) {
 	body := []byte(`<html><head><title>Графік відключень світла Дніпропетровська область — сьогодні і завтра</title></head><body><h1>Дніпропетровська область</h1><ul class="queues" id="queues"><li class="qc" data-q="8.3"><div class="day"><div class="day-h"><b>Сьогодні</b></div><p class="times">Без світла: 08:00–09:00</p></div></li></ul></body></html>`)
 	result, err := Normalize(source.RawPayload{Region: "dnipro", Kind: source.CapabilitySchedules, Body: body, FetchedAt: kyivFetch(2026, time.November, 23, 12, 0)}, defaultRegistry(t))
@@ -367,8 +401,8 @@ func TestDNEMWarningFixtureParsesCompoundBlock(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if PayloadStructureVersion != "miyinvertor-html-v3" {
-		t.Fatalf("PayloadStructureVersion = %q, want miyinvertor-html-v3", PayloadStructureVersion)
+	if PayloadStructureVersion != "miyinvertor-html-v4" {
+		t.Fatalf("PayloadStructureVersion = %q, want miyinvertor-html-v4", PayloadStructureVersion)
 	}
 	if publication.StructureVersion != PayloadStructureVersion {
 		t.Fatalf("structure version = %q, want %q", publication.StructureVersion, PayloadStructureVersion)
@@ -415,7 +449,7 @@ func TestDNEMWarningFixtureNormalizesUnknownApplicability(t *testing.T) {
 		if snapshot.UnavailableReason != "schedule_may_not_apply" {
 			t.Fatalf("snapshot %s/%s reason = %q", snapshot.Queue, snapshot.DateLabel, snapshot.UnavailableReason)
 		}
-		if snapshot.Provenance.PayloadVersion != "miyinvertor-html-v3" {
+		if snapshot.Provenance.PayloadVersion != "miyinvertor-html-v4" {
 			t.Fatalf("snapshot payload version = %q", snapshot.Provenance.PayloadVersion)
 		}
 		if snapshot.State != model.StateScheduled {

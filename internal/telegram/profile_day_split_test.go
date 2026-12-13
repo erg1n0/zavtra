@@ -62,6 +62,41 @@ func TestDayLabelledSplitRepeatsLabelAndHeaderOnEveryChunk(t *testing.T) {
 	}
 }
 
+func TestNamedProfileQualifiedDayPartsRepeatContext(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		trust         StatusTrust
+		qualification string
+	}{
+		{"historical", TrustHistorical, historicalLabel},
+		{"unknown applicability", TrustApplicabilityUnknown, unknownApplicabilityNotice},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			scope := Scope{Region: "mykolaiv", Operator: "mykolaivoblenergo", Queue: "1.1"}
+			h := newHarness(t)
+			h.profiles.active = []ScheduleProfile{{Name: "home", Scope: scope}}
+			h.status.dayByScope = map[Scope]DayView{scope: {
+				Queue: "1.1", Label: "2026-11-21", State: model.StateScheduled,
+				Trust: tc.trust, Segments: dayCycleSegments(300),
+			}}
+			parts := h.sendAll(t, "/day")
+			if len(parts) < 2 {
+				t.Fatalf("got %d parts, want multiple", len(parts))
+			}
+			for i, part := range parts {
+				for _, want := range []string{"<b>Home</b>", "Черга <b>1.1</b>", "2026-11-21", tc.qualification} {
+					if !strings.Contains(part, want) {
+						t.Errorf("part %d missing %q", i, want)
+					}
+				}
+				if testUTF16CodeUnits(part) > maxMessageUTF16Units {
+					t.Errorf("part %d exceeds message limit", i)
+				}
+			}
+		})
+	}
+}
+
 // TestDayMultiProfilePacksWholeBlockThenIsolatesOversizedSibling proves one
 // small labelled block is packed alone before an oversized sibling splits: the
 // fixed Home then Work order survives, every chunk keeps its own label and

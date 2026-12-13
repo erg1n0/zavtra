@@ -404,6 +404,45 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 	}
 }
 
+func TestPollerAcknowledgesRedactedUpdatesWithoutDispatch(t *testing.T) {
+	inbox := &recordingInbox{entries: []InboxEntry{{UpdateID: 7, Payload: []byte(`{"update_id":7}`)}}}
+	called := false
+	poller := newFailurePoller(t, inbox, HandlerFunc(func(context.Context, Update) error {
+		called = true
+		return nil
+	}), 2)
+	if err := poller.ProcessPending(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if called || len(inbox.processed) != 1 || inbox.processed[0] != 7 {
+		t.Fatalf("redacted update dispatched=%v acknowledged=%v", called, inbox.processed)
+	}
+}
+
+func TestCommandDeadlineIsOwnedByExchange(t *testing.T) {
+	capture := &recordHandler{}
+	client := &http.Client{Transport: diagnosticRoundTripper(func(r *http.Request) (*http.Response, error) {
+		return nil, r.Context().Err()
+	})}
+	api, err := NewAPI("http://example.invalid", "test-token", client, WithLogger(slog.New(capture)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	inbox := &recordingInbox{entries: []InboxEntry{{UpdateID: 7, Payload: updatePayload(t, 7)}}}
+	poller := newFailurePoller(t, inbox, HandlerFunc(func(ctx context.Context, _ Update) error {
+		ctx, cancel := context.WithDeadline(ctx, time.Time{})
+		defer cancel()
+		return api.SendMessage(ctx, 1, "hello")
+	}), 2)
+	err = poller.PollOnce(context.Background())
+	if !errors.Is(err, context.DeadlineExceeded) || !isExchangeFailure(err) {
+		t.Fatalf("command failure must remain deadline and exchange-owned: %v", err)
+	}
+	if _, count := findRecord(capture.records, "outbound request failed"); count != 1 {
+		t.Fatalf("attempt records = %d, want one", count)
+	}
+}
+
 // TestPollerGetUpdatesFailureOwnedOnce proves a failed getUpdates exchange
 // produces exactly one Bot API attempt record and no duplicate poll-loop
 // record.
