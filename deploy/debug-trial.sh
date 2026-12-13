@@ -104,6 +104,7 @@ S_SAVED=
 S_PRIOR_META=
 S_PRIOR_KEY_COUNT=0
 S_PRIOR_DIGEST=
+S_CONFIG_SIG=
 S_PRIOR_LEVEL=
 S_HAS_KEY=0
 RUNNING_LEVEL=
@@ -429,9 +430,11 @@ awk_bot_image() {
   '
 }
 
-# Canonical rendering with the bot image value replaced by a placeholder. The
-# repository-only and override-merged configurations must hash identically, so
-# only the authorized image setting differs.
+# Canonical rendering with the two things this script is authorized to change
+# excluded: the bot image (replaced by the protected override pin) and the
+# single ENERGYMK_LOG_LEVEL entry (the trial mutation). The repository-only and
+# override-merged configurations must hash identically before and after the
+# authorized mutation, so any other rendered drift changes the fingerprint.
 awk_config_signature() {
   "$AWK" '
     { line=$0; sub(/\r$/, "", line) }
@@ -442,6 +445,11 @@ awk_config_signature() {
       inbot=(name == "bot"); print line; next
     }
     inbot && line ~ /^    image:/ { print "    image: __ENERGYMK_DEBUG_IMAGE__"; next }
+    # The sole authorized env mutation may also append the key, so its value
+    # and presence are excluded here and checked byte-exactly by the env-file
+    # helpers instead.
+    inbot && line ~ /^      ENERGYMK_LOG_LEVEL[ \t]*:/ { next }
+    inbot && line ~ /^      - ENERGYMK_LOG_LEVEL=/ { next }
     { print line }
   ' | "$SHA256SUM" | "$AWK" '{ print $1 }'
 }
@@ -651,6 +659,7 @@ save_state() {
     printf 'S_PRIOR_META=%q\n' "$S_PRIOR_META"
     printf 'S_PRIOR_KEY_COUNT=%q\n' "$S_PRIOR_KEY_COUNT"
     printf 'S_PRIOR_DIGEST=%q\n' "$S_PRIOR_DIGEST"
+    printf 'S_CONFIG_SIG=%q\n' "$S_CONFIG_SIG"
     printf 'S_PRIOR_LEVEL=%q\n' "$S_PRIOR_LEVEL"
     printf 'S_HAS_KEY=%q\n' "$S_HAS_KEY"
   } > "$tmp"
@@ -748,6 +757,28 @@ check_pin() {
     fail "the pinned reference no longer resolves to the frozen bot image"
 }
 
+# Re-resolve the complete effective Compose configuration through the same
+# provider and working directory as `up`, then compare the canonical
+# fingerprint recorded at preflight. The protected override may change only the
+# bot image, so the repository and merged renderings must stay identical after
+# the image placeholder substitution. Any rendered drift stops before mutation.
+verify_compose_fingerprint() {
+  local base merged base_sig merged_sig
+  base=$(compose_do -f "$COMPOSE_FILE" config) ||
+    fail "could not resolve the repository Compose configuration"
+  merged=$(compose_do -f "$COMPOSE_FILE" -f "$OVERRIDE" config) ||
+    fail "could not resolve the merged Compose configuration"
+  base_sig=$(printf '%s\n' "$base" | awk_config_signature) ||
+    fail "could not fingerprint the repository Compose configuration"
+  merged_sig=$(printf '%s\n' "$merged" | awk_config_signature) ||
+    fail "could not fingerprint the merged Compose configuration"
+  [ "$base_sig" = "$merged_sig" ] ||
+    fail "the protected override changes settings other than the bot image"
+  [ -n "$S_CONFIG_SIG" ] || fail "no preflight Compose fingerprint is recorded in the private state"
+  [ "$base_sig" = "$S_CONFIG_SIG" ] ||
+    fail "the resolved Compose configuration changed since preflight; refusing to continue (re-run preflight)"
+}
+
 write_override() {
   (
     umask 077
@@ -759,22 +790,24 @@ write_override() {
 
 recreate_bot() {
   local before after rc=0
-  before=$(container_id "$BOT") ||
-    fail "could not inspect the bot container before recreation"
-  [ -n "$before" ] || fail "the bot container ID is empty before recreation"
+  before=$(container_id "$BOT" 2>/dev/null || true)
+  [ -n "$before" ] ||
+    warn "no existing bot container was found; the pinned image will create a replacement"
   (compose_do -f "$COMPOSE_FILE" -f "$OVERRIDE" \
     up -d --no-deps --no-build --pull=never --force-recreate bot) || rc=$?
   if [ "$rc" -ne 0 ]; then
     after=$(container_id "$BOT" 2>/dev/null || true)
-    if [ -n "$after" ] && [ "$after" != "$before" ]; then
-      # The container was replaced even if the replacement is not running yet.
+    if [ -z "$after" ] || [ "$after" != "$before" ]; then
+      # The original container is gone, whether or not a replacement exists.
+      # Keep the private state so recovery is explicit and never auto-rolls
+      # back a bot that may already have been recreated.
       BOT_RECREATED=1
     fi
     fail "bot recreation failed (exit $rc)"
   fi
   after=$(container_id "$BOT") ||
     fail "could not inspect the recreated bot container"
-  [ "$after" != "$before" ] ||
+  [ -z "$before" ] || [ "$after" != "$before" ] ||
     fail "bot recreation did not replace the container (the original container is still running)"
   BOT_RECREATED=1
 }
@@ -876,6 +909,7 @@ preflight() {
     fail "could not fingerprint the merged configuration"
   [ "$base_sig" = "$merged_sig" ] ||
     fail "the protected override changes settings other than the bot image"
+  S_CONFIG_SIG=$base_sig
   help=$(compose_do -f "$COMPOSE_FILE" -f "$OVERRIDE" up --help) ||
     fail "could not read Compose up options"
   "$GREP" -q -F -- '--no-build' <<<"$help" || fail "Compose up does not support --no-build"
@@ -906,6 +940,7 @@ enable() {
     fail "level drift: running '$RUNNING_LEVEL' vs env-file '$ENVFILE_LEVEL'"
   [ "$ENVFILE_LEVEL" != debug ] || fail "the effective level is already debug"
   check_pin
+  verify_compose_fingerprint
   env_saved_unchanged_exactly
 
   step "enable: change only ENERGYMK_LOG_LEVEL"
@@ -914,8 +949,10 @@ enable() {
   log "env file updated; all other bytes, mode, and owner verified unchanged"
 
   # Immediately before starting: the merged image is the pin and resolves to the
-  # frozen ID. Never build, pull, retag, or use the mutable reference.
+  # frozen ID, and the complete resolved configuration is unchanged. Never
+  # build, pull, retag, or use the mutable reference.
   check_pin
+  verify_compose_fingerprint
   step "enable: force-recreate only the bot from the pinned image"
   recreate_bot
   S_STAGE=enabled
@@ -986,12 +1023,17 @@ restore() {
   require_tools
   local raw level restored_at n
 
+  step "restore: verify the frozen Compose contract"
+  check_pin
+  verify_compose_fingerprint
+
   step "restore: restore the exact saved env-file bytes"
   restore_env_precheck
   restore_env_bytes || fail "could not restore the saved env-file bytes exactly"
   log "env file restored byte-for-byte; filtered digest, mode, owner, and key count verified"
 
   check_pin
+  verify_compose_fingerprint
   step "restore: force-recreate only the bot from the pinned image"
   restored_at=$("$DATE" -u +%Y-%m-%dT%H:%M:%SZ)
   recreate_bot

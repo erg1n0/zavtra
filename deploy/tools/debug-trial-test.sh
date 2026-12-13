@@ -123,6 +123,9 @@ compose_handle() {
           [[ -n $level ]] && printf '      ENERGYMK_LOG_LEVEL: "%s"\n' "$level"
         fi
       fi
+      if [[ ${MOCK_CONFIG_DRIFT:-0} == 1 ]]; then
+        printf '      ENERGYMK_HTTP_ADDR: 0.0.0.0:9999\n'
+      fi
       printf '  proxy:\n    image: localhost/energymk-proxy:1.27.5\n';;
     up)
       if [[ ${rest[*]:-} == *--help* ]]; then
@@ -166,6 +169,9 @@ case $cmd in
         *) name=$1; shift;;
       esac
     done
+    if [[ ${MOCK_BOT_MISSING:-0} == 1 && $name != *proxy* ]]; then
+      exit 1
+    fi
     case $name in
       *proxy*) id=proxyid0001; image=sha256:frozenproxy;;
       *) id=botid0001
@@ -413,6 +419,8 @@ run_trial() {
     MOCK_RESTORE_DEBUG="${MOCK_RESTORE_DEBUG:-0}" \
     MOCK_PIN_EXISTS="${MOCK_PIN_EXISTS:-0}" \
     MOCK_DATE_BY_UP="${MOCK_DATE_BY_UP:-0}" \
+    MOCK_CONFIG_DRIFT="${MOCK_CONFIG_DRIFT:-0}" \
+    MOCK_BOT_MISSING="${MOCK_BOT_MISSING:-0}" \
     "${state_args[@]}" \
     "$SCRIPT" "$@" 2>&1)
   RC=$?
@@ -931,6 +939,85 @@ EOF
   check_log_lacks '(^| )up( |$)'
 }
 
+# The original container can disappear while a failed recreation is in flight.
+# That is not the same as "nothing was recreated": the env file may already be
+# debug-enabled and the bot may be gone, so the private state must survive for
+# explicit recovery instead of being reported as an unmutated retry.
+case_failed_recreation_missing_container_keeps_state() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_TELEGRAM_BOT_TOKEN=SUPERSECRET_TOKEN_VALUE
+ENERGYMK_LOG_LEVEL="Info"
+EOF
+  printf 'Info\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  run_trial preflight
+  check_rc 0
+  export MOCK_BOT_MISSING=1 MOCK_UP_FAIL=1
+  run_trial enable
+  unset MOCK_BOT_MISSING MOCK_UP_FAIL
+  check_rc_nonzero
+  check_out_contains "bot recreation failed"
+  check_out_contains "replacement"
+  check_out_lacks "not recreated"
+  check_out_contains "State kept at"
+  check_out_contains "restore"
+  if grep -q '"debug"' "$ENV"; then ok; else bad "missing-container failure restored the env although recreation is uncertain"; fi
+  if [[ -r $STATE/state ]] && grep -q '^S_STAGE=enabled$' "$STATE/state"; then ok; else bad "state stage is not enabled after a missing-container recreation failure"; fi
+  check_exists "$OVERRIDE"
+
+  # Recovery must still work when no old container exists to compare against.
+  run_trial restore
+  check_rc 0
+  if cmp -s "$ENV" "$ORIGINAL"; then ok; else bad "restore did not recover the original env bytes without an old container"; fi
+  check_absent "$STATE"
+  check_absent "$OVERRIDE"
+  check_log_has 'up .*--force-recreate bot'
+}
+
+# A changed resolved Compose configuration after preflight must block enable
+# before any env mutation, and the recorded signature must be a fingerprint of
+# every rendered setting, not just the pinned image.
+case_compose_drift_blocks_enable() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_TELEGRAM_BOT_TOKEN=SUPERSECRET_TOKEN_VALUE
+ENERGYMK_LOG_LEVEL="Info"
+EOF
+  printf 'Info\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  run_trial preflight
+  check_rc 0
+  export MOCK_CONFIG_DRIFT=1
+  run_trial enable
+  unset MOCK_CONFIG_DRIFT
+  check_rc_nonzero
+  check_out_contains "Compose configuration changed since preflight"
+  if cmp -s "$ENV" "$ORIGINAL"; then ok; else bad "enable mutated the env file despite Compose drift"; fi
+  check_log_lacks 'up .*--force-recreate bot'
+  if [[ -r $STATE/state ]] && grep -q '^S_STAGE=ready$' "$STATE/state"; then ok; else bad "state stage is not ready after refusing a drifted configuration"; fi
+}
+
+case_compose_drift_blocks_restore() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_TELEGRAM_BOT_TOKEN=SUPERSECRET_TOKEN_VALUE
+ENERGYMK_LOG_LEVEL="Info"
+EOF
+  printf 'Info\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  write_logs_fixture
+  run_trial preflight
+  check_rc 0
+  run_trial enable
+  check_rc 0
+  export MOCK_CONFIG_DRIFT=1
+  run_trial restore
+  unset MOCK_CONFIG_DRIFT
+  check_rc_nonzero
+  check_out_contains "Compose configuration changed since preflight"
+  if grep -q '"debug"' "$ENV"; then ok; else bad "restore reverted the env despite Compose drift"; fi
+  check_exists "$STATE"
+  check_exists "$OVERRIDE"
+}
+
 case_restore_debug_boundary() {
   reset_case
   write_env <<'EOF'
@@ -990,6 +1077,9 @@ run_case "resumed verify failure refreshes proxy and hints restore" case_resumed
 run_case "log read failure keeps private state" case_log_read_failure_keeps_state
 run_case "verification requires diagnostic evidence" case_diagnostic_evidence_required
 run_case "already-debug requires diagnostic evidence" case_existing_debug_requires_diagnostics
+run_case "failed recreation with a missing container keeps recovery state" case_failed_recreation_missing_container_keeps_state
+run_case "compose drift blocks enable" case_compose_drift_blocks_enable
+run_case "compose drift blocks restore" case_compose_drift_blocks_restore
 run_case "restore captures boundary before recreation" case_restore_debug_boundary
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"

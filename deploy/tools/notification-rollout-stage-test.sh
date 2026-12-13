@@ -11,7 +11,9 @@ set -Eeuo pipefail
 export LC_ALL=C LANG=C
 
 ROOT=$(cd "$(dirname "$0")/../.." && pwd)
-WORK_SRC=$ROOT/temp/notification-decisions-auditable-rollout
+# The guarded stage scripts are tracked under deploy/rollout so this harness
+# runs in a clean checkout. Nothing here reads ignored temp/ fixtures.
+WORK_SRC=$ROOT/deploy/rollout
 PASS=0
 FAIL=0
 # prepare() runs in a command substitution, so an in-memory tree list never

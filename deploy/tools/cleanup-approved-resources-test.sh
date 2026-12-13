@@ -127,6 +127,14 @@ fire_hooks() {
 }
 case "$1" in
   image)
+    if [ "${2-}" = exists ]; then
+      id=$(resolve "${3-}") || exit 1
+      if [ -f "$S/image_exists_error" ]; then
+        echo "Error: image storage is unavailable" >&2
+        exit 125
+      fi
+      exit 0
+    fi
     [ "${2-}" = inspect ] || stop "bad image command"
     shift 2
     fmt=
@@ -134,6 +142,10 @@ case "$1" in
     [ "$#" -gt 0 ] || stop "missing image ID"
     for a in "$@"; do
       id=$(resolve "$a") || stop "no such image: $a"
+      if [ -z "$fmt" ] && [ -f "$S/image_inspect_error" ]; then
+        echo "Error: image storage is unavailable" >&2
+        exit 125
+      fi
       if [ -z "$fmt" ]; then
         printf '{"Id":"%s"}\n' "$id"
         continue
@@ -302,6 +314,10 @@ stub_selfcheck() {
   local p=$T/bin/podman
   MOCK_STATE="$S" MOCK_REPO="$T/repo" "$p" image inspect "$MISSING" >/dev/null 2>&1 &&
     die "stub: absent image inspect succeeded"
+  MOCK_STATE="$S" MOCK_REPO="$T/repo" "$p" image exists "$MISSING" >/dev/null 2>&1 &&
+    die "stub: absent image exists succeeded"
+  MOCK_STATE="$S" MOCK_REPO="$T/repo" "$p" image exists "$TASK83" >/dev/null 2>&1 ||
+    die "stub: present image exists failed"
   MOCK_STATE="$S" "$p" image inspect -f '{{.Id}}' "$MISSING" >/dev/null 2>&1 &&
     die "stub: formatted absent image inspect succeeded"
   MOCK_STATE="$S" "$p" inspect -f '{{.Image}}' missing-container >/dev/null 2>&1 &&
@@ -618,15 +634,42 @@ vol_present "$VOL1" || die "volume removed after failed existence check"
 temp_intact || die "temp sentinel lost"
 echo "PASS: volume existence storage error fails closed before any removal"
 }
+# 23. A failed plain image inspect is an inspection error, never "absent".
+case_23() {
+  setup; : >"$S/image_inspect_error"
+  run y --apply; rc_is 1
+  check "image inspect error rejected" 'cannot inspect image'
+  check "inspect error not read as absence" 'refusing to assume it is absent'
+  no_removals
+  for id in "$TASK83" "$ACCEPT" "$PLAY" "$I1" "$I2" "$I3" "$I4" "$I5"; do
+    img_present "$id" || die "image removed despite inspect error: $id"
+  done
+  vol_present "$VOL1" && vol_present "$VOL2" || die "volume removed despite inspect error"
+  temp_intact || die "temp sentinel lost"
+  echo "PASS: image inspection error stops every removal"
+}
+
+# 24. When inspect and the existence fallback both fail, the image is not
+# treated as genuinely absent either.
+case_24() {
+  setup; : >"$S/image_inspect_error"; : >"$S/image_exists_error"
+  run y --apply; rc_is 1
+  check "image existence storage error rejected" 'cannot determine image existence for'
+  no_removals
+  img_present "$TASK83" || die "image removed after existence storage error"
+  temp_intact || die "temp sentinel lost"
+  echo "PASS: image existence storage error stops every removal"
+}
+
 CASES=("${SELECTED[@]}")
 if [ "${#CASES[@]}" -eq 0 ]; then
-  CASES=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22)
+  CASES=(1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24)
 fi
 for c in "${CASES[@]}"; do
   case "$c" in
-    ''|*[!0-9]*) die "usage: $0 [case-number ...] (valid 1-22)" ;;
+    ''|*[!0-9]*) die "usage: $0 [case-number ...] (valid 1-24)" ;;
   esac
-  declare -F "case_$c" >/dev/null || die "unknown case: $c (valid 1-22)"
+  declare -F "case_$c" >/dev/null || die "unknown case: $c (valid 1-24)"
   "case_$c"
 done
 echo "ALL MOCK SAFETY CASES PASSED"

@@ -23,8 +23,10 @@
 # or a broad rm. The displayed candidate set is frozen: anything appearing
 # after the prompt stops the run before the first removal; displayed items
 # that vanished are skipped only after a successful existence check confirms
-# they are absent. A volume inspection/storage error stops the run instead of
-# being read as absence. Directory identities (device, inode, birth) of
+# they are absent. A volume or image inspection/storage error stops the run
+# instead of being read as absence: a failed inspect is confirmed against a
+# separate, successful existence query before anything is called absent.
+# Directory identities (device, inode, birth) of
 # each volume parent/_data are frozen read-only and checked for every surviving
 # volume before the first removal and again immediately before its own removal;
 # a missing birth time fails closed. Keep all writers and cleanup processes
@@ -121,7 +123,22 @@ dir_identity() {
   printf '%s|%s|%s' "$dev" "$inode" "$birth"
 }
 
-image_exists() { podman image inspect "$1" >/dev/null 2>&1; }
+# Return 0 for a present image, 1 only when a successful existence query
+# confirms genuine absence. A failed inspect is never a no-op: the operator
+# must not lose approved artifacts because storage was temporarily unreadable.
+image_exists() {
+  local id=$1 rc
+  podman image inspect "$id" >/dev/null 2>&1 && return 0
+  rc=$?
+  if podman image exists "$id" >/dev/null 2>&1; then
+    fail "cannot inspect image $id (inspect exited $rc); refusing to assume it is absent"
+  else
+    rc=$?
+  fi
+  [ "$rc" -eq 1 ] ||
+    fail "cannot determine image existence for $id (podman image exists exited $rc); refusing to assume it is absent"
+  return 1
+}
 image_id_of_ref() { podman image inspect -f '{{.Id}}' "$1"; }
 image_tags() { podman image inspect -f '{{json .RepoTags}}' "$1"; }
 image_parent() { podman image inspect -f '{{.Parent}}' "$1"; }
@@ -200,9 +217,12 @@ container_uses_volume() {
 
 # Full-ID parent map for the proven-exclusive chain; child lists are full IDs.
 refresh_children() {
-  local ids out full parent
-  mapfile -t ids < <(podman images -a --format '{{.ID}}')
-  [ "${#ids[@]}" -gt 0 ] || fail "cannot list images"
+  local ids out full parent listed
+  # Capture the listing directly: process substitution would discard podman's
+  # exit status and turn a listing failure into an empty, accepted child map.
+  listed=$(podman images -a --format '{{.ID}}') || fail "cannot list images"
+  [ -n "$listed" ] || fail "cannot list images"
+  mapfile -t ids <<<"$listed"
   out=$(podman image inspect -f '{{.Id}}|{{.Parent}}' "${ids[@]}") ||
     fail "cannot inspect image parents"
   CHILDREN=()
@@ -219,7 +239,13 @@ refresh_children() {
 verify_image() {
   local id=$1 ref=$2 got tags expected
   image_exists "$id" || return 1
-  got=$(image_id_of_ref "$ref" 2>/dev/null) || got=""
+  got=$(image_id_of_ref "$ref" 2>/dev/null) || {
+    # An unresolvable tag is only a no-op if the tag itself is truly gone.
+    if image_exists "$ref"; then
+      fail "cannot resolve approved tag $ref"
+    fi
+    got=""
+  }
   if [ -n "$got" ] && [ "$got" != "$id" ]; then
     fail "approved tag $ref now resolves to an unapproved image ($got); left untouched"
   fi
