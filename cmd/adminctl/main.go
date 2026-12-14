@@ -12,6 +12,7 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"strings"
@@ -19,6 +20,7 @@ import (
 
 	"energy-mk/internal/auth"
 	"energy-mk/internal/config"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/store"
 )
 
@@ -43,6 +45,15 @@ type Dependencies struct {
 	APIBaseURL string
 	HTTPClient *http.Client
 	Now        func() time.Time
+	// Logger is the single process logger configured by run from the shared
+	// logging settings and written to stderr. A nil logger keeps diagnostics
+	// silent for direct subcommand tests.
+	Logger *slog.Logger
+	// CloseDB releases an opened database. A nil hook calls the database's own
+	// Close. It is injectable so the fixed close-failure diagnostic, which a
+	// healthy driver cannot produce, stays covered without changing the
+	// command result.
+	CloseDB func(io.Closer) error
 }
 
 // version is overridden by the container build.
@@ -54,6 +65,13 @@ func main() {
 }
 
 func run(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, deps Dependencies) int {
+	boot := newBootstrapEmitter(stderr)
+	log, err := configureLogging(getenv, boot, stderr)
+	if err != nil {
+		return 1
+	}
+	deps.Logger = log
+	ctx = logging.WithLogger(ctx, log)
 	if len(args) == 0 {
 		usage(stderr)
 		return 2
@@ -69,17 +87,42 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		usage(stdout)
 		return 0
 	default:
-		fmt.Fprintf(stderr, "adminctl: unknown command %q\n", args[0])
+		fmt.Fprintln(stderr, "adminctl: unknown command")
 		usage(stderr)
 		return 2
 	}
 }
 
+// configureLogging reads the shared logging settings once, before any command
+// work. An invalid setting fails with one bounded bootstrap event that names
+// only the setting, never the supplied value.
+func configureLogging(getenv func(string) string, boot *bootstrapEmitter, stderr io.Writer) (*slog.Logger, error) {
+	lookup := func(key string) (string, bool) {
+		if getenv == nil {
+			return "", false
+		}
+		value := getenv(key)
+		return value, value != ""
+	}
+	settings, err := config.LoadLoggingFrom(lookup)
+	if err != nil {
+		boot.Emit(bootstrapStageConfig, bootstrapClassOf(err), bootstrapFieldOf(err))
+		return nil, err
+	}
+	log, err := logging.New(stderr, settings.Level, settings.Format)
+	if err != nil {
+		boot.Emit(bootstrapStageLogging, bootstrapClassOf(err), "")
+		return nil, err
+	}
+	return log, nil
+}
+
 func runBootstrap(ctx context.Context, args []string, getenv func(string) string, stderr io.Writer, deps Dependencies) int {
 	flags := flag.NewFlagSet("bootstrap", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
 	username := flags.String("username", "", "administrator login name")
 	if err := flags.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "adminctl: invalid bootstrap arguments")
 		return 2
 	}
 	if *username == "" {
@@ -95,33 +138,34 @@ func runBootstrap(ctx context.Context, args []string, getenv func(string) string
 	if dbPath == "" {
 		dbPath = "energy.db"
 	}
-	db, err := store.Open(ctx, dbPath)
+	db, err := store.Open(ctx, dbPath, store.WithLogger(deps.Logger))
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: open database: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: cannot open database")
 		return 1
 	}
-	defer func() {
-		if closeErr := db.Close(); closeErr != nil {
-			fmt.Fprintf(stderr, "adminctl: close database: %v\n", closeErr)
-		}
-	}()
+	defer closeDatabase(db, deps, stderr, "database")
 	if err := deps.Bootstrap(ctx, db, *username); err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(stderr, "adminctl: bootstrap cancelled")
 			return 1
 		}
-		fmt.Fprintf(stderr, "adminctl: bootstrap administrator: %v\n", err)
+		if errors.Is(err, auth.ErrAlreadyProvisioned) {
+			fmt.Fprintln(stderr, "adminctl: administrator already exists")
+			return 1
+		}
+		fmt.Fprintln(stderr, "adminctl: bootstrap administrator failed")
 		return 1
 	}
-	fmt.Fprintf(stderr, "adminctl: administrator %q created\n", *username)
+	fmt.Fprintln(stderr, "adminctl: administrator created")
 	return 0
 }
 
 func runPassword(ctx context.Context, args []string, getenv func(string) string, stdin io.Reader, stdout, stderr io.Writer, deps Dependencies) int {
 	flags := flag.NewFlagSet("password", flag.ContinueOnError)
-	flags.SetOutput(stderr)
+	flags.SetOutput(io.Discard)
 	username := flags.String("username", "", "administrator login name")
 	if err := flags.Parse(args); err != nil {
+		fmt.Fprintln(stderr, "adminctl: invalid password arguments")
 		return 2
 	}
 	if strings.TrimSpace(*username) == "" {
@@ -137,26 +181,46 @@ func runPassword(ctx context.Context, args []string, getenv func(string) string,
 	if dbPath == "" {
 		dbPath = "energy.db"
 	}
-	db, err := store.Open(ctx, dbPath)
+	db, err := store.Open(ctx, dbPath, store.WithLogger(deps.Logger))
 	if err != nil {
-		fmt.Fprintf(stderr, "adminctl: open database: %v\n", err)
+		fmt.Fprintln(stderr, "adminctl: cannot open database")
 		return 1
 	}
-	defer func() {
-		if closeErr := db.Close(); closeErr != nil {
-			fmt.Fprintf(stderr, "adminctl: close database: %v\n", closeErr)
-		}
-	}()
+	defer closeDatabase(db, deps, stderr, "database")
 	if err := deps.ResetPassword(ctx, db, *username, stdin, stdout); err != nil {
 		if errors.Is(err, context.Canceled) {
 			fmt.Fprintln(stderr, "adminctl: password reset cancelled")
 			return 1
 		}
-		fmt.Fprintf(stderr, "adminctl: reset password: %v\n", err)
+		if errors.Is(err, auth.ErrAdminNotFound) {
+			fmt.Fprintln(stderr, "adminctl: administrator does not exist")
+			return 1
+		}
+		if errors.Is(err, auth.ErrPasswordPolicy) {
+			fmt.Fprintln(stderr, "adminctl: password does not meet the minimum requirements")
+			return 1
+		}
+		fmt.Fprintln(stderr, "adminctl: password reset failed")
 		return 1
 	}
-	fmt.Fprintf(stderr, "adminctl: password reset for %q succeeded\n", *username)
+	fmt.Fprintln(stderr, "adminctl: password reset succeeded")
 	return 0
+}
+
+// closeDatabase releases db and reports a close failure with one fixed
+// diagnostic. The raw error is never written: it can carry driver detail. The
+// command's result and exit status are already decided when the deferred close
+// runs, so a close failure never changes them.
+func closeDatabase(db io.Closer, deps Dependencies, stderr io.Writer, label string) {
+	var err error
+	if deps.CloseDB != nil {
+		err = deps.CloseDB(db)
+	} else {
+		err = db.Close()
+	}
+	if err != nil {
+		fmt.Fprintf(stderr, "adminctl: cannot close %s\n", label)
+	}
 }
 
 func usage(w io.Writer) {

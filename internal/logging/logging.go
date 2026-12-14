@@ -43,9 +43,15 @@ const (
 	ComponentDelivery  = "delivery"
 )
 
-// New builds a JSON slog logger writing to w at the given level. Supported
-// levels are debug, info, warn, and error.
-func New(w io.Writer, level string) (*slog.Logger, error) {
+// LevelTrace is the opt-in verbosity below DEBUG. It is used only for bounded
+// complex or concurrent orchestration steps, never routine entry and exit.
+const LevelTrace = slog.Level(-8)
+
+// New builds the shared slog logger writing to w at the given level and
+// encoding. Levels are trace, debug, info, warn, and error; the encoding is
+// json (the default when format is omitted) or text. Both encodings carry the
+// same records; only the encoding differs.
+func New(w io.Writer, level string, format ...string) (*slog.Logger, error) {
 	parsed, err := parseLevel(level)
 	if err != nil {
 		return nil, err
@@ -53,13 +59,34 @@ func New(w io.Writer, level string) (*slog.Logger, error) {
 	if w == nil {
 		return nil, fmt.Errorf("logging: nil writer")
 	}
-	return slog.New(slog.NewJSONHandler(w, &slog.HandlerOptions{Level: parsed})), nil
+	encoding := "json"
+	if len(format) > 1 {
+		return nil, fmt.Errorf("logging: at most one format is accepted")
+	}
+	if len(format) == 1 {
+		encoding, err = parseFormat(format[0])
+		if err != nil {
+			return nil, err
+		}
+	}
+	options := &slog.HandlerOptions{
+		Level:       parsed,
+		ReplaceAttr: levelLabel,
+	}
+	if encoding == "text" {
+		return slog.New(IsolateHandler(newEnvelopeHandler(slog.NewTextHandler(w, options)))), nil
+	}
+	// A failing or panicking sink must never fail or recursively log observed
+	// work, so the shared handler is isolated at its invocation boundary.
+	return slog.New(IsolateHandler(newEnvelopeHandler(slog.NewJSONHandler(w, options)))), nil
 }
 
 func parseLevel(level string) (slog.Level, error) {
 	switch strings.ToLower(strings.TrimSpace(level)) {
 	case "", "info":
 		return slog.LevelInfo, nil
+	case "trace":
+		return LevelTrace, nil
 	case "debug":
 		return slog.LevelDebug, nil
 	case "warn":
@@ -69,6 +96,30 @@ func parseLevel(level string) (slog.Level, error) {
 	default:
 		return 0, fmt.Errorf("logging: unsupported level %q", level)
 	}
+}
+
+func parseFormat(format string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(format)) {
+	case "", "json":
+		return "json", nil
+	case "text":
+		return "text", nil
+	default:
+		return "", fmt.Errorf("logging: unsupported format %q", format)
+	}
+}
+
+// levelLabel maps only the built-in top-level level value below DEBUG to the
+// fixed TRACE label. It is not a redaction or string-substitution mechanism:
+// debug, info, warn, and error keep slog's standard labels in both encodings.
+func levelLabel(_ []string, attr slog.Attr) slog.Attr {
+	if attr.Key != slog.LevelKey {
+		return attr
+	}
+	if level, ok := attr.Value.Any().(slog.Level); ok && level == LevelTrace {
+		return slog.String(slog.LevelKey, "TRACE")
+	}
+	return attr
 }
 
 // WithComponent returns a logger that stamps the component on every entry.

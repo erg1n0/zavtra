@@ -6,10 +6,13 @@ import (
 	"encoding/json"
 	"errors"
 	"net"
+	"net/http"
 	"strings"
 	"testing"
+	"time"
 
 	"energy-mk/internal/config"
+	"energy-mk/internal/logging"
 )
 
 func TestLifecycleRecordsExcludeConfigurationSecrets(t *testing.T) {
@@ -53,6 +56,112 @@ func TestLifecycleRecordsExcludeConfigurationSecrets(t *testing.T) {
 	}
 	if starts != 1 || stops != 1 {
 		t.Fatalf("starts=%d stops=%d output=%s", starts, stops, text)
+	}
+}
+
+func TestRuntimeComponentContextsCarryProcessLogger(t *testing.T) {
+	env := baseEnv(t)
+	env[config.EnvLogLevel] = "debug"
+	runtime := newFakeRuntime(t, nil)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	deps := Dependencies{Pipeline: runtime, Listen: func(network, _ string) (net.Listener, error) {
+		return net.Listen(network, "127.0.0.1:0")
+	}}
+	done := make(chan error, 1)
+	go func() { done <- Run(ctx, envLookup(env), &out, deps) }()
+	for _, name := range []string{"telegram", "delivery", "scheduled_jobs"} {
+		name := name
+		waitFor(t, name+" component context", func() bool { return runtime.contextFor(name) != nil })
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run returned error on shutdown: %v", err)
+		}
+	case <-time.After(15 * time.Second):
+		t.Fatal("Run did not stop after cancellation")
+	}
+	for _, name := range []string{"telegram", "delivery", "scheduled_jobs"} {
+		cctx := runtime.contextFor(name)
+		log := logging.PersistenceLogger(cctx, nil)
+		if log == nil {
+			t.Fatalf("%s context lacks the configured process logger", name)
+		}
+		log.DebugContext(cctx, "runtime-context-logger-canary", "component", "test")
+	}
+	if got := strings.Count(out.String(), "runtime-context-logger-canary"); got != 3 {
+		t.Fatalf("runtime logger records = %d, want 3: %s", got, out.String())
+	}
+}
+
+func TestPipelineShutdownTimeoutLogsBoundedFailure(t *testing.T) {
+	var out bytes.Buffer
+	log, err := logging.New(&out, "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	logPipelineShutdownTimeout(log)
+	assertBoundedRuntimeRecord(t, out.String(), assertRuntimeRecord{
+		level: "ERROR", component: "app", stage: "shutdown", operation: "shutdown", class: "internal", msg: logging.MsgServiceFailed,
+	})
+}
+
+func TestRunRoutesStandardHTTPServerErrorsThroughBoundedAdapter(t *testing.T) {
+	env := baseEnv(t)
+	env[config.EnvLogLevel] = "debug"
+	admin := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+		// net/http reports this second call through http.Server.ErrorLog.
+		w.WriteHeader(http.StatusNoContent)
+	})
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var out bytes.Buffer
+	deps := Dependencies{
+		Pipeline: newFakeRuntime(t, admin),
+		Listen: func(network, _ string) (net.Listener, error) {
+			listener, err := net.Listen(network, "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			go func() {
+				client := &http.Client{Timeout: 5 * time.Second}
+				resp, err := client.Get("http://" + listener.Addr().String() + "/")
+				if err == nil {
+					_ = resp.Body.Close()
+				}
+				cancel()
+			}()
+			return listener, nil
+		},
+	}
+	if err := Run(ctx, envLookup(env), &out, deps); err != nil {
+		t.Fatal(err)
+	}
+	text := out.String()
+	var serverErrors int
+	decoder := json.NewDecoder(strings.NewReader(text))
+	for decoder.More() {
+		var record map[string]any
+		if err := decoder.Decode(&record); err != nil {
+			t.Fatal(err)
+		}
+		if record["msg"] != logging.MsgHTTPServerError {
+			continue
+		}
+		serverErrors++
+		if record["level"] != "DEBUG" || record["component"] != "http" || record["stage"] != "serve" {
+			t.Fatalf("server error record = %v", record)
+		}
+	}
+	if serverErrors == 0 {
+		t.Fatalf("no bounded server error record: %s", text)
+	}
+	if strings.Contains(text, "superfluous") || strings.Contains(text, "app.go") {
+		t.Fatalf("raw standard-library server text forwarded: %s", text)
 	}
 }
 

@@ -48,11 +48,11 @@ running_level() {
   return 1
 }
 
-env_file_level() {
-  local file=$1 q
+env_file_key() {
+  local file=$1 key=$2 q
   q=$(printf "\\047")
-  "$MOCK_AWK" -v q="$q" '
-    /^[ \t]*ENERGYMK_LOG_LEVEL[ \t]*=/ {
+  "$MOCK_AWK" -v q="$q" -v key="$key" '
+    $0 ~ "^[ \\t]*" key "[ \\t]*=" {
       v=$0
       sub(/^[^=]*=/, "", v)
       sub(/\r$/, "", v)
@@ -67,12 +67,18 @@ env_file_level() {
 }
 
 set_running_from_env() {
-  local file=$1 level
-  level=$(env_file_level "$file")
+  local file=$1 level format
+  level=$(env_file_key "$file" ENERGYMK_LOG_LEVEL)
   if [[ -n $level ]]; then
     printf '%s\n' "$level" > "${MOCK_RUNNING_LEVEL_FILE:?}"
   else
     rm -f -- "${MOCK_RUNNING_LEVEL_FILE:?}"
+  fi
+  format=$(env_file_key "$file" ENERGYMK_LOG_FORMAT)
+  if [[ -n $format ]]; then
+    printf '%s\n' "$format" > "${MOCK_RUNNING_FORMAT_FILE:?}"
+  else
+    rm -f -- "${MOCK_RUNNING_FORMAT_FILE:?}"
   fi
 }
 
@@ -103,13 +109,14 @@ compose_handle() {
     version)
       printf 'podman compose mock 0.0.0\n';;
     config)
-      local image=localhost/energymk:latest level=
+      local image=localhost/energymk:latest level= format=
       if [[ -n $override_file && -r $override_file ]]; then
         image=$("$MOCK_AWK" '/^[ \t]*image:[ \t]*/ { v=$0; sub(/^[^:]*:[ \t]*/, "", v); print v; exit }' "$override_file")
         [[ -n $image ]] || image=localhost/energymk:latest
       fi
       if [[ -n $env_file && -r $env_file ]]; then
-        level=$(env_file_level "$env_file")
+        level=$(env_file_key "$env_file" ENERGYMK_LOG_LEVEL)
+        format=$(env_file_key "$env_file" ENERGYMK_LOG_FORMAT)
       fi
       if [[ ${MOCK_CONFIG_FORM:-map} == envfile ]]; then
         printf 'services:\n  bot:\n    image: %s\n    env_file:\n    - %s\n    environment:\n      ENERGYMK_DB_PATH: /data/energy.db\n' "$image" "$env_file"
@@ -118,9 +125,11 @@ compose_handle() {
         if [[ ${MOCK_CONFIG_FORM:-map} == list ]]; then
           printf '      - ENERGYMK_DB_PATH=/data/energy.db\n'
           [[ -n $level ]] && printf '      - ENERGYMK_LOG_LEVEL=%s\n' "$level"
+          [[ -n $format ]] && printf '      - ENERGYMK_LOG_FORMAT=%s\n' "$format"
         else
           printf '      ENERGYMK_DB_PATH: /data/energy.db\n'
           [[ -n $level ]] && printf '      ENERGYMK_LOG_LEVEL: "%s"\n' "$level"
+          [[ -n $format ]] && printf '      ENERGYMK_LOG_FORMAT: "%s"\n' "$format"
         fi
       fi
       if [[ ${MOCK_CONFIG_DRIFT:-0} == 1 ]]; then
@@ -181,6 +190,7 @@ case $cmd in
     case $fmt in
       *Health*) cat -- "${MOCK_HEALTH_FILE:?}";;
       *State.Status*) cat -- "${MOCK_BOT_STATE_FILE:?}";;
+      *LogConfig.Type*) cat -- "${MOCK_LOG_DRIVER_FILE:?}";;
       *Image*) printf '%s\n' "$image";;
       *Name*) printf '/%s\n' "$name";;
       *) printf '%s\n' "$id";;
@@ -229,7 +239,14 @@ case $cmd in
       esac
     else
       case ${1:-} in
-        printenv) running_level;;
+        printenv)
+          case ${2:-} in
+            ENERGYMK_LOG_LEVEL) running_level;;
+            ENERGYMK_LOG_FORMAT)
+              [[ -n ${MOCK_RUNNING_FORMAT_FILE:-} && -s ${MOCK_RUNNING_FORMAT_FILE} ]] &&
+                cat -- "$MOCK_RUNNING_FORMAT_FILE" || exit 1;;
+            *) exit 1;;
+          esac;;
         curl)
           case ${*: -1} in
             */readyz) printf '{"status":"ready","migrations":"ok"}\n';;
@@ -347,6 +364,8 @@ reset_case() {
   MOCK_LOGS_FILE=$CASE/logs
   MOCK_HEALTH_FILE=$CASE/health
   MOCK_RUNNING_LEVEL_FILE=$CASE/running-level
+  MOCK_RUNNING_FORMAT_FILE=$CASE/running-format
+  MOCK_LOG_DRIVER_FILE=$CASE/log-driver
   MOCK_UP_COUNT_FILE=$CASE/up-count
   MOCK_SNAPSHOT_DIR=$CASE/snap
   MOCK_BOT_ID_FILE=$CASE/bot-id
@@ -361,7 +380,8 @@ reset_case() {
   echo 0 > "$MOCK_UP_COUNT_FILE"
   mkdir -p "$CASE/state" "$CASE/tmp" "$CASE/snap"
   printf 'dummy-ca\n' > "$CASE/ca.pem"
-  rm -f -- "$MOCK_RUNNING_LEVEL_FILE"
+  rm -f -- "$MOCK_RUNNING_LEVEL_FILE" "$MOCK_RUNNING_FORMAT_FILE"
+  echo k8s-file > "$MOCK_LOG_DRIVER_FILE"
   CASE_OK=1
 }
 write_env() { # $1 = optional full line set marker; stdin = body
@@ -405,6 +425,8 @@ run_trial() {
     MOCK_LOGS_FILE="$MOCK_LOGS_FILE" \
     MOCK_HEALTH_FILE="$MOCK_HEALTH_FILE" \
     MOCK_RUNNING_LEVEL_FILE="$MOCK_RUNNING_LEVEL_FILE" \
+    MOCK_RUNNING_FORMAT_FILE="$MOCK_RUNNING_FORMAT_FILE" \
+    MOCK_LOG_DRIVER_FILE="$MOCK_LOG_DRIVER_FILE" \
     MOCK_UP_COUNT_FILE="$MOCK_UP_COUNT_FILE" \
     MOCK_SNAPSHOT_DIR="$MOCK_SNAPSHOT_DIR" \
     MOCK_BOT_ID_FILE="$MOCK_BOT_ID_FILE" \
@@ -1035,6 +1057,75 @@ EOF
 }
 
 
+case_persistent_debug_baseline_refused() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_LOG_LEVEL=debug
+ENERGYMK_LOG_FORMAT=json
+EOF
+  printf 'debug\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  printf 'json\n' > "$MOCK_RUNNING_FORMAT_FILE"
+  echo journald > "$MOCK_LOG_DRIVER_FILE"
+  write_logs_fixture
+  run_trial run --yes-enable --yes-restore
+  check_rc_nonzero
+  check_out_contains "journald"
+  check_absent "$STATE"
+  check_absent "$OVERRIDE"
+  check_log_lacks '(^| )tag( |$)'
+  check_log_lacks '(^| )up( |$)'
+  if cmp -s "$ENV" "$ORIGINAL"; then ok; else bad "refused persistent baseline mutated the env file"; fi
+}
+
+case_conflicting_format_refused() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_TELEGRAM_BOT_TOKEN=SUPERSECRET_TOKEN_VALUE
+ENERGYMK_LOG_LEVEL=Info
+ENERGYMK_LOG_FORMAT=text
+EOF
+  printf 'Info\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  printf 'text\n' > "$MOCK_RUNNING_FORMAT_FILE"
+  write_logs_fixture
+  run_trial run --yes-enable --yes-restore
+  check_rc_nonzero
+  check_out_contains "JSON"
+  check_absent "$STATE"
+  check_absent "$OVERRIDE"
+  check_log_lacks '(^| )tag( |$)'
+  check_log_lacks '(^| )up( |$)'
+  if cmp -s "$ENV" "$ORIGINAL"; then ok; else bad "refused format trial did not preserve the env bytes exactly"; fi
+}
+
+case_pending_restore_state_preserved() {
+  reset_case
+  write_env <<'EOF'
+ENERGYMK_TELEGRAM_BOT_TOKEN=SUPERSECRET_TOKEN_VALUE
+ENERGYMK_LOG_LEVEL=debug
+ENERGYMK_LOG_FORMAT=json
+EOF
+  printf 'debug\n' > "$MOCK_RUNNING_LEVEL_FILE"
+  mkdir -p "$STATE"
+  chmod 0700 "$STATE"
+  printf 'S_STAGE=enabled\nS_SAVED=%q\nS_HAS_KEY=0\n' "$STATE/env.saved" > "$STATE/state"
+  chmod 0600 "$STATE/state"
+  cp -p "$ORIGINAL" "$STATE/env.saved"
+  before=$(sha256sum "$STATE/state" "$STATE/env.saved" | sha256sum)
+  run_trial run --yes-enable --yes-restore
+  check_rc_nonzero
+  check_out_contains "pending trial restore state"
+  check_log_lacks '(^| )tag( |$)'
+  check_log_lacks '(^| )up( |$)'
+  if [[ $(sha256sum "$STATE/state" "$STATE/env.saved" | sha256sum) == "$before" ]]; then
+    ok
+  else
+    bad "pending recovery evidence changed during refusal"
+  fi
+  run_trial status
+  check_rc 0
+  check_out_contains "stage:      enabled"
+}
+
 run_case() {
   local name=$1 fn=$2
   CASE_OK=1
@@ -1081,6 +1172,9 @@ run_case "failed recreation with a missing container keeps recovery state" case_
 run_case "compose drift blocks enable" case_compose_drift_blocks_enable
 run_case "compose drift blocks restore" case_compose_drift_blocks_restore
 run_case "restore captures boundary before recreation" case_restore_debug_boundary
+run_case "persistent journald DEBUG baseline refused" case_persistent_debug_baseline_refused
+run_case "conflicting log format refused before mutation" case_conflicting_format_refused
+run_case "pending restore state preserved on refusal" case_pending_restore_state_preserved
 
 printf '\n%d passed, %d failed\n' "$PASSED" "$FAILED"
 [[ $FAILED -eq 0 ]]

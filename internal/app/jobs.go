@@ -22,6 +22,7 @@ const (
 	scheduledJobTick = time.Minute
 	// retentionInterval is the minimum spacing between retention purges.
 	retentionInterval = 24 * time.Hour
+	retentionBudget   = 256
 	day               = 24 * time.Hour
 )
 
@@ -34,12 +35,13 @@ func (p *Pipeline) DispatchAnnouncements(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+	log := p.loggerFor(ctx)
 	items, err := service.List(ctx)
 	if err != nil {
 		if canceled(ctx) {
 			return nil
 		}
-		logging.Emit(p.logger, slog.LevelError, logging.MsgInternalStorageFault,
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgInternalStorageFault,
 			logging.Component("job"),
 			logging.Stage("job"),
 			logging.Operation("query"),
@@ -78,11 +80,35 @@ func (p *Pipeline) DispatchAnnouncements(ctx context.Context) error {
 		if (result.Recipients > 0 && result.Announcement.State == announcement.StateDispatching) ||
 			(item.State == announcement.StateScheduled && result.Announcement.State == announcement.StateCompleted &&
 				(result.Announcement.ExpiresAt == nil || result.Announcement.UpdatedAt.Before(*result.Announcement.ExpiresAt))) {
-			logging.EmitContext(ctx, p.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+			logging.EmitContext(ctx, log, slog.LevelInfo, logging.MsgAnnouncementCommitted,
 				logging.Component("job"), logging.Action("announcement.dispatch"), logging.Count(int64(result.Recipients)))
 		}
 	}
 	return errors.Join(failures...)
+}
+
+// scheduledPassContext derives one trusted scope for a scheduled-jobs pass.
+// A pass is a multi-step fan-out root: one internally generated job and trace
+// identifier covers announcement dispatch, cleanup and retention, and nested
+// work rederives its logger from this context instead of stacking stamps.
+func (p *Pipeline) scheduledPassContext(ctx context.Context) context.Context {
+	base := p.logger
+	if base == nil {
+		base = slog.New(slog.DiscardHandler)
+	}
+	scope := logging.Scope{JobID: "scheduled_jobs-" + logging.NewID(), TraceID: logging.NewID()}
+	return logging.WithLogger(logging.WithScope(ctx, scope), scope.Logger(logging.FromContext(ctx, base)))
+}
+
+// loggerFor returns the correlated logger from ctx, falling back to the
+// component logger. A nil component logger stays silent instead of defaulting
+// to the global logger.
+func (p *Pipeline) loggerFor(ctx context.Context) *slog.Logger {
+	fallback := p.logger
+	if fallback == nil {
+		fallback = slog.New(slog.DiscardHandler)
+	}
+	return logging.FromContext(ctx, fallback)
 }
 
 // RunScheduledJobs dispatches due announcements every minute and purges
@@ -101,19 +127,19 @@ func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
 
 	var nextRetention time.Time
 	for {
-		if err := p.DispatchAnnouncements(ctx); err != nil {
+		passCtx := p.scheduledPassContext(ctx)
+		if err := p.DispatchAnnouncements(passCtx); err != nil {
 			return err
 		}
 		now := p.clock.Now().UTC()
-		p.cleanupSourceHistory(ctx, now)
+		p.cleanupSourceHistory(passCtx, now)
 		if nextRetention.IsZero() || !now.Before(nextRetention) {
-			if err := p.purgeRetention(ctx); err != nil {
+			if err := p.purgeRetention(passCtx); err != nil {
 				return err
 			}
 			nextRetention = p.clock.Now().UTC().Add(retentionInterval)
 			if p.retentionBacklog {
-				// Continue capped cleanup on the normal scheduler cadence while
-				// work remains, rather than leaving the backlog for a full day.
+				// A full pass warrants another check, not proof of remaining work.
 				nextRetention = p.clock.Now().UTC().Add(scheduledJobTick)
 			}
 		}
@@ -132,8 +158,12 @@ func (p *Pipeline) cleanupSourceHistory(ctx context.Context, now time.Time) {
 	if p.db == nil {
 		return
 	}
-	if _, err := store.CleanupSourceHistory(ctx, p.db, now); err != nil && p.logger != nil {
-		p.logger.WarnContext(ctx, "source history unavailable", "component", "source_history", "operation", "cleanup")
+	log := p.loggerFor(ctx)
+	started, _ := logging.DiagnosticDetail(ctx, log, slog.LevelDebug, time.Now)
+	count, err := store.CleanupSourceHistory(ctx, p.db, now)
+	p.observeRetention(ctx, started, "source_history", count, nil, err)
+	if err != nil {
+		log.WarnContext(ctx, "source history unavailable", "component", "source_history", "operation", "cleanup")
 	}
 }
 
@@ -171,20 +201,26 @@ func (p *Pipeline) purgeRetention(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("app: build retention job: %w", err)
 	}
+	log := p.loggerFor(ctx)
+	started, _ := logging.DiagnosticDetail(ctx, log, slog.LevelDebug, time.Now)
 	report, err := retention.Purge(ctx, delivery.RetentionPolicy{
 		DeliveryRetention:  policy.DeliveryRetention,
 		AggregateRetention: policy.AggregateRetention,
 		MinGroup:           policy.MinGroup,
 	})
+	remaining := retentionBudget - report.Mutations
+	p.observeRetention(ctx, started, "notification", report.Mutations, nil, err)
 	auxiliary := 0
 	if err == nil {
-		auxiliary, err = p.purgeRetentionAuxiliary(ctx, 256-report.Mutations)
+		started, _ = logging.DiagnosticDetail(ctx, log, slog.LevelDebug, time.Now)
+		auxiliary, err = p.purgeRetentionAuxiliary(ctx, remaining)
+		p.observeRetention(ctx, started, "auxiliary", auxiliary, &remaining, err)
 	}
 	if err != nil {
 		if canceled(ctx) {
 			return nil
 		}
-		logging.EmitContext(ctx, p.logger, slog.LevelError, logging.MsgRetentionPurgeFailed,
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgRetentionPurgeFailed,
 			logging.Component("job"),
 			logging.Stage("purge"),
 			logging.Operation("retention"),
@@ -192,13 +228,30 @@ func (p *Pipeline) purgeRetention(ctx context.Context) error {
 		)
 		return fmt.Errorf("app: retention purge: %w", err)
 	}
-	p.retentionBacklog = report.Mutations+auxiliary >= 256
-	if p.logger != nil && p.logger.Enabled(ctx, slog.LevelDebug) {
-		count := int64(report.Mutations + auxiliary)
-		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgRetentionSummary,
-			logging.Component("job"), logging.Stage("purge"), logging.Operation("retention"), logging.Count(count))
-	}
+	p.retentionBacklog = auxiliary >= remaining
 	return nil
+}
+
+func (p *Pipeline) observeRetention(ctx context.Context, started time.Time, stage string, count int, remaining *int, err error) {
+	if started.IsZero() {
+		return
+	}
+	event := logging.PersistenceEvent{Operation: "retention", Stage: stage, Duration: time.Since(started)}
+	switch {
+	case err != nil:
+		event.Outcome, event.Class = "failed", store.StorageClass(err)
+	case remaining != nil && *remaining <= 0:
+		// The notification phase consumed the budget; no auxiliary transaction ran.
+		event.Outcome = "skipped"
+	default:
+		rows := int64(count)
+		event.Outcome, event.AffectedRows = "committed", &rows
+	}
+	if err == nil && remaining != nil {
+		saturated := count >= *remaining
+		event.BudgetSaturated = &saturated
+	}
+	event.Emit(ctx, p.loggerFor(ctx), logging.MsgRetentionSummary)
 }
 
 // purgeRetentionAuxiliary shares the notification cleanup's mutation budget.
@@ -275,7 +328,7 @@ func (p *Pipeline) retentionPolicy(ctx context.Context) (privacy.RetentionPolicy
 		if value, convErr := strconv.Atoi(raw); convErr == nil {
 			override.apply(value)
 		} else {
-			logging.EmitContext(ctx, p.logger, slog.LevelWarn, logging.MsgRetentionOverrideMalformed,
+			logging.EmitContext(ctx, p.loggerFor(ctx), slog.LevelWarn, logging.MsgRetentionOverrideMalformed,
 				logging.Component("job"),
 				logging.Stage("retention"),
 				logging.Action(override.key),

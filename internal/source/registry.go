@@ -132,7 +132,11 @@ func (s OperatorSelection) Fetch(ctx context.Context) ([]OperatorFetch, error) {
 	fetches, err := s.Source.Fetch(ctx, FetchRequest{Region: s.Capability.Region, Kind: s.Capability.Kind})
 	if err != nil {
 		wrapped := apperr.WrapSource(string(s.Source.ID()), string(s.Capability.Region), "fetch", err)
-		s.emitRequestFailure(wrapped)
+		// A caller cancellation is expected shutdown, not an operational
+		// failure, and is reported by the owner of the shutdown path.
+		if ctx.Err() == nil {
+			s.emitRequestFailure(wrapped)
+		}
 		return nil, wrapped
 	}
 	id := s.Source.ID()

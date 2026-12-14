@@ -213,10 +213,14 @@ type Options struct {
 	Digests        DigestFreshness
 	Publications   PublicationFreshness
 	Logger         *slog.Logger
-	Config         Config
-	Pacer          Pacer
-	Owner          string
-	Jitter         func() float64
+	// Diagnostics carries worker-loop faults that are not delivery lifecycle
+	// records. Delivery lifecycle logs may be routed through a filtering sink,
+	// so a pass failure logged there could disappear. Nil inherits Logger.
+	Diagnostics *slog.Logger
+	Config      Config
+	Pacer       Pacer
+	Owner       string
+	Jitter      func() float64
 }
 
 // Outbox is the durable delivery path.
@@ -233,6 +237,7 @@ type Outbox struct {
 	digests        DigestFreshness
 	publications   PublicationFreshness
 	log            *slog.Logger
+	diag           *slog.Logger
 	cfg            Config
 	pacer          Pacer
 	owner          string
@@ -260,6 +265,10 @@ func NewOutbox(db DB, opts Options) (*Outbox, error) {
 		logger = slog.Default()
 	}
 	cfg := opts.Config.normalized()
+	diagnostics := opts.Diagnostics
+	if diagnostics == nil {
+		diagnostics = logger
+	}
 	owner := opts.Owner
 	if owner == "" {
 		owner = "delivery-worker"
@@ -289,6 +298,7 @@ func NewOutbox(db DB, opts Options) (*Outbox, error) {
 		digests:        opts.Digests,
 		publications:   opts.Publications,
 		log:            logger,
+		diag:           diagnostics,
 		cfg:            cfg,
 		pacer:          pacer,
 		owner:          owner,
@@ -803,7 +813,11 @@ func (o *Outbox) worker(ctx context.Context) {
 			if errors.Is(err, context.Canceled) {
 				return
 			}
-			o.log.ErrorContext(ctx, "delivery worker pass failed", "error_class", "delivery_worker")
+			logging.EmitContext(ctx, o.diag, slog.LevelError, logging.MsgServiceFailed,
+				logging.Component(logging.ComponentDelivery),
+				logging.Stage("dispatch"),
+				logging.Operation("dispatch"),
+				logging.ErrorClass("internal"))
 		}
 		select {
 		case <-ctx.Done():

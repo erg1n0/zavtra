@@ -331,12 +331,13 @@ func TestPollerFailureReasonIsBoundedClass(t *testing.T) {
 	}
 }
 
-func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
+func TestPollerAckFailureLogsBoundedStorageFault(t *testing.T) {
 	cases := []struct {
-		name     string
-		inbox    *failureRecordingInbox
-		handler  Handler
-		updateID int64
+		name        string
+		inbox       *failureRecordingInbox
+		handler     Handler
+		updateID    int64
+		maxAttempts int
 	}{
 		{
 			name: "mark processed",
@@ -349,12 +350,16 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 		},
 		{
 			name: "mark failed",
+			// A valid payload keeps the drain on the handler-error path so the
+			// only storage fault is the failing MarkFailed acknowledgement; a
+			// corrupt payload would emit its own decode record first.
 			inbox: &failureRecordingInbox{
-				recordingInbox: recordingInbox{entries: []InboxEntry{{UpdateID: 52, Payload: []byte("{not json")}}},
+				recordingInbox: recordingInbox{entries: []InboxEntry{{UpdateID: 52, Payload: updatePayload(t, 52)}}},
 				markFailedErr:  errors.New("mark failed write: secret-token-456"),
 			},
-			handler:  HandlerFunc(func(context.Context, Update) error { return nil }),
-			updateID: 52,
+			handler:     HandlerFunc(func(context.Context, Update) error { return errors.New("handler failed: secret-token-456") }),
+			updateID:    52,
+			maxAttempts: 1,
 		},
 	}
 	for _, tc := range cases {
@@ -363,7 +368,7 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			capture.onRecord = func(record capturedRecord) {
-				if record.message == "telegram poll failed" {
+				if record.message == "internal storage failure" {
 					cancel()
 				}
 			}
@@ -372,6 +377,7 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 				Inbox:       tc.inbox,
 				Handler:     tc.handler,
 				Logger:      slog.New(capture),
+				MaxAttempts: tc.maxAttempts,
 				BaseBackoff: time.Hour,
 			})
 			if err != nil {
@@ -381,18 +387,17 @@ func TestPollerAckFailureLogsStageAndUpdateID(t *testing.T) {
 				t.Fatalf("run: %v", err)
 			}
 
-			event, count := findRecord(capture.records, "telegram poll failed")
+			event, count := findRecord(capture.records, "internal storage failure")
 			if count != 1 {
-				t.Fatalf("poll failure events = %d, want exactly one diagnostic event", count)
+				t.Fatalf("storage failure events = %d, want exactly one", count)
 			}
-			if event.attrs["stage"] != ackStage {
-				t.Fatalf("stage = %v, want %q", event.attrs["stage"], ackStage)
+			// The acknowledgement fault is reported at the loop boundary, never
+			// as the payload decode stage.
+			if stage, _ := event.attrs["stage"].(string); stage != "commit" {
+				t.Fatalf("stage = %v, want the acknowledgement stage", event.attrs["stage"])
 			}
-			if event.attrs["result"] != "error" {
-				t.Fatalf("result = %v, want error", event.attrs["result"])
-			}
-			if event.attrs["update_id"] != tc.updateID {
-				t.Fatalf("update_id = %v, want %d", event.attrs["update_id"], tc.updateID)
+			if _, exists := event.attrs["update_id"]; exists {
+				t.Fatalf("record carries an update id: %v", event.attrs)
 			}
 			if event.attrs["error_class"] != "internal" {
 				t.Fatalf("error_class = %v, want internal", event.attrs["error_class"])
@@ -490,7 +495,7 @@ func TestPollerGetUpdatesFailureOwnedOnce(t *testing.T) {
 	default:
 		t.Fatalf("attempt status = %v (%T)", status, status)
 	}
-	if _, count := findRecord(capture.records, "telegram poll failed"); count != 0 {
+	if _, count := findRecord(capture.records, "internal storage failure"); count != 0 {
 		t.Fatalf("poll loop repeated the exchange failure %d times", count)
 	}
 }
@@ -532,7 +537,7 @@ func TestPollerResultDecodeFailureOwnedOnce(t *testing.T) {
 	if event.attrs["method"] != "getUpdates" || event.attrs["stage"] != "decode" || event.attrs["error_class"] != "invalid_response" {
 		t.Fatalf("attempt record = %v", event.attrs)
 	}
-	if _, count := findRecord(capture.records, "telegram poll failed"); count != 0 {
+	if _, count := findRecord(capture.records, "internal storage failure"); count != 0 {
 		t.Fatalf("poll loop repeated the exchange failure %d times", count)
 	}
 }

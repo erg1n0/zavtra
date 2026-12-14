@@ -2,6 +2,8 @@ package admin
 
 import (
 	"bytes"
+	"context"
+	"errors"
 	"html/template"
 	"log/slog"
 	"net/http"
@@ -61,6 +63,36 @@ func TestRenderFaultLogsOnceAndKeepsGenericResponse(t *testing.T) {
 		if strings.Contains(raw, forbidden) {
 			t.Fatalf("render record leaked %q: %q", forbidden, raw)
 		}
+	}
+}
+
+type failingRenderHandler struct{}
+
+func (failingRenderHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (failingRenderHandler) Handle(context.Context, slog.Record) error {
+	return errors.New("sink failure")
+}
+func (h failingRenderHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h failingRenderHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestRenderFailureResponseIndependentOfDiagnosticSink(t *testing.T) {
+	for name, logger := range map[string]*slog.Logger{
+		"error-only": slog.New(slog.NewJSONHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError})),
+		"broken":     slog.New(failingRenderHandler{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			server := &Server{
+				logger: logger,
+				templates: map[string]*template.Template{
+					"broken.html": template.Must(template.New("layout").Parse(`partial {{template "missing" .}}`)),
+				},
+			}
+			recorder := httptest.NewRecorder()
+			server.render(recorder, "broken.html", http.StatusOK, Page{Title: "private"})
+			if recorder.Code != http.StatusInternalServerError || recorder.Body.String() != "internal error\n" {
+				t.Fatalf("response = %d %q", recorder.Code, recorder.Body.String())
+			}
+		})
 	}
 }
 

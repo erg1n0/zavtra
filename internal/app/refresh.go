@@ -229,7 +229,23 @@ func (s *RefreshService) InProgress(scope RefreshScope) bool {
 }
 
 func (s *RefreshService) run(ctx context.Context, key string, call *refreshCall, scope RefreshScope) (err error) {
-	jobID := logging.NewID()
+	// A scheduled refresh reuses the scheduler cycle's job and trace ids. An
+	// out-of-band refresh is its own complex root: it keeps an applicable
+	// request scope from the triggering HTTP request and adds exactly one job
+	// and trace id. Nested work rederives its logger from this trusted scope.
+	logScope, scoped := logging.ScopeFromContext(ctx)
+	base := s.log
+	if scoped {
+		if logScope.TraceID == "" {
+			logScope.TraceID = logging.NewID()
+			ctx = logging.WithScope(ctx, logScope)
+		}
+	} else {
+		base = logging.FromContext(ctx, s.log)
+		logScope = logging.Scope{JobID: "refresh-" + logging.NewID(), TraceID: logging.NewID()}
+		ctx = logging.WithScope(ctx, logScope)
+	}
+	log := logScope.Logger(base)
 	defer func() {
 		if recovered := recover(); recovered != nil {
 			panic(recovered)
@@ -250,6 +266,7 @@ func (s *RefreshService) run(ctx context.Context, key string, call *refreshCall,
 	s.beginProgress(scope)
 
 	roundCtx, cancel := context.WithCancel(store.WithLease(ctx, lease))
+	roundCtx = logging.WithLogger(roundCtx, log)
 	var lost atomic.Bool
 	renewDone := make(chan struct{})
 	go func() {
@@ -267,9 +284,8 @@ func (s *RefreshService) run(ctx context.Context, key string, call *refreshCall,
 		releaseErr := s.releaseLease(lease)
 		switch {
 		case lost.Load():
-			s.log.Warn("refresh round lost its lease",
+			log.Warn("refresh round lost its lease",
 				logging.AttrComponent, logging.ComponentPoller,
-				logging.AttrJobID, jobID,
 				logging.AttrLease, lease.Name,
 				"lease_generation", lease.Generation,
 				"error_class", apperr.Class(apperr.ErrLeaseLost),

@@ -8,7 +8,6 @@ import (
 	"flag"
 	"fmt"
 	"io"
-	"log/slog"
 	"os"
 	"path/filepath"
 	"strings"
@@ -175,11 +174,7 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 		fmt.Fprintln(stderr, "adminctl: cannot open read-only database")
 		return 1
 	}
-	defer func() {
-		if closeErr := ro.Close(); closeErr != nil {
-			fmt.Fprintln(stderr, "adminctl: cannot close read-only database")
-		}
-	}()
+	defer closeDatabase(ro, deps, stderr, "read-only database")
 	if err := ro.Check(ctx); err != nil {
 		fmt.Fprintln(stderr, "adminctl: read-only database check failed")
 		return 1
@@ -194,7 +189,15 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 	}
 	data, err := app.LoadPreviewData(ctx, ro.Conn, req)
 	if err != nil {
-		fmt.Fprintln(stderr, "adminctl: load preview data failed")
+		// Only the bounded rejection reason reaches the operator. The raw
+		// error may carry store detail, scope identifiers or dates, so an
+		// unclassified failure keeps a fixed generic description.
+		reason := "the preview data could not be read"
+		var rejection *app.PreviewRejection
+		if errors.As(err, &rejection) {
+			reason = rejection.Reason()
+		}
+		fmt.Fprintf(stderr, "adminctl: load preview data: %s\n", reason)
 		return 1
 	}
 	if err := ro.Check(ctx); err != nil {
@@ -226,8 +229,7 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 			return 1
 		}
 	}
-	logger := slog.New(slog.NewJSONHandler(stderr, nil))
-	api, err := telegram.NewAPI(baseURL(deps, getenv), token, deps.HTTPClient, telegram.WithLogger(logger))
+	api, err := telegram.NewAPI(baseURL(deps, getenv), token, deps.HTTPClient, telegram.WithLogger(deps.Logger))
 	if err != nil {
 		fmt.Fprintln(stderr, "adminctl: invalid telegram api configuration")
 		return 1

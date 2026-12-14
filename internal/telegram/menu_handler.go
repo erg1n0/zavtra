@@ -449,7 +449,7 @@ func (h *MenuHandler) Handle(ctx context.Context, update Update) error {
 		h.notice(ctx, identity.ChatID(menu.ChatID), notice)
 		return nil
 	}
-	h.logger.Info("telegram callback applied", "stage", "callback", "result", "ok", "update_id", update.UpdateID)
+	h.logger.Info("telegram callback applied", "stage", "callback", "result", "ok")
 	return nil
 }
 
@@ -623,7 +623,7 @@ func (h *MenuHandler) closeMenu(ctx context.Context, update Update, menu MenuEnt
 		h.notice(ctx, identity.ChatID(menu.ChatID), MenuCloseFailedText)
 		return nil
 	}
-	h.logger.Info("telegram callback applied", "stage", "callback", "result", "ok", "update_id", update.UpdateID)
+	h.logger.Info("telegram callback applied", "stage", "callback", "result", "ok")
 	return nil
 }
 

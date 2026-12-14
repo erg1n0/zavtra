@@ -5,6 +5,10 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"log/slog"
+	"time"
+
+	"energy-mk/internal/logging"
 )
 
 // ErrReadOnlyUnavailable means the engine could not establish verified query_only.
@@ -28,7 +32,13 @@ func OpenReadOnly(ctx context.Context, path string) (*ReadOnlyDB, error) {
 	return openReadOnly(ctx, path, func(dsn string) (*sql.DB, error) { return sql.Open("turso", dsn) })
 }
 
-func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (*ReadOnlyDB, error) {
+func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (result *ReadOnlyDB, err error) {
+	log := logging.PersistenceLogger(ctx, nil)
+	event := logging.PersistenceEvent{Operation: "preview", Stage: "open"}
+	debug := logging.PersistenceEnabled(ctx, log, slog.LevelDebug)
+	if debug {
+		defer finishInitialization(ctx, log, &event, time.Now(), &err)
+	}
 	if path == "" {
 		return nil, errors.New("open read-only database: empty path")
 	}
@@ -36,17 +46,29 @@ func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (*ReadO
 	if err != nil {
 		return nil, fmt.Errorf("open read-only database: %w", err)
 	}
+	event.Stage = "acquire"
+	var start time.Time
+	if debug {
+		start = time.Now()
+	}
 	conn, err := db.Conn(ctx)
+	if debug {
+		wait := time.Since(start)
+		event.Wait = &wait
+	}
 	if err != nil {
 		return nil, errors.Join(ErrReadOnlyUnavailable, fmt.Errorf("open read-only connection: %w", err), db.Close())
 	}
 	ro := &ReadOnlyDB{Conn: conn, db: db}
+	event.Stage = "configure"
 	if _, err := conn.ExecContext(ctx, "PRAGMA query_only=1"); err != nil {
 		return nil, errors.Join(ErrReadOnlyUnavailable, fmt.Errorf("enable read-only database: %w", err), ro.Close())
 	}
+	event.Stage = "verify"
 	if err := ro.Check(ctx); err != nil {
 		return nil, errors.Join(ErrReadOnlyUnavailable, err, ro.Close())
 	}
+	event.Outcome = "success"
 	return ro, nil
 }
 

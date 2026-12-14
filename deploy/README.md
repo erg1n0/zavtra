@@ -136,6 +136,92 @@ Scoped syntax check:
 bash -n deploy/update-bot.sh
 ```
 
+## Persistent private-trial logging profile (separately authorized)
+
+This profile is prepared offline as two tracked artifacts:
+
+- `deploy/trial-logging.env.example` contains the durable
+  `ENERGYMK_LOG_LEVEL=debug` and `ENERGYMK_LOG_FORMAT=json` entries to merge
+  into the bot's existing env_file `/opt/deploy/energy-mk/.env`. Do not export
+  them from a shell; preserve every unrelated entry and the file mode/owner.
+- `deploy/trial-logging.override.yml` selects the `journald` driver for the bot
+  only. It is never a standalone definition. Every bot create, recreate, update
+  and recovery while the profile is active must pass both files:
+
+  ```sh
+  cd deploy
+  podman compose --env-file /opt/deploy/energy-mk/.env \
+    -f docker-compose.yml -f trial-logging.override.yml \
+    up -d --no-build --no-deps --force-recreate bot
+  ```
+
+  A deliberate, separately authorized reversal restores the saved Compose
+  selection instead of using the override.
+
+Production remains INFO/JSON. Do not use the base-only `deploy/update-bot.sh`
+or the rollback command it prints while the persistent profile is active; use
+the explicit base-plus-override invocation above for updates and recovery too.
+Admission of this profile, a
+live activation, any restart or recreation, and every reversal are separately
+authorized operator actions; they are not performed by this change or by an
+apply task.
+
+### Preflight (operator, before any live change)
+
+- Confirm no temporary trial state exists: `deploy/debug-trial.sh status` must
+  report no active trial, and no saved restore profile may be pending.
+- Confirm the provider really honors the journald driver, and record the
+  effective shared journal policy: `SystemMaxUse` at most 256 MiB,
+  `SystemMaxFileSize` at most 16 MiB, `MaxRetentionSec` positive and at most
+  seven days. All of these must be finite and positive, and the equivalent
+  production policy must also be verified finite. Missing evidence or
+  incompatible shared-host policy blocks activation; do not tune the host
+  automatically.
+- Prove effective read access to current and rotated bot records is limited to
+  the dedicated deployment account, explicitly approved Energy-MK operations
+  staff and trusted host administrators. Check group membership, ACLs, runtime
+  access and any forwarding destination. An unrelated reader, unknown
+  principal or incomplete evidence blocks activation; do not broaden
+  permissions or print identities. Retain only aggregate pass/fail evidence.
+- Check protected backups, the pinned image, unchanged database/migration
+  compatibility, TLS material and binds before disruption. Privately save the
+  exact prior environment entries, including absence, permissions, ownership
+  and the prior Compose selection.
+
+### Fresh-instance verification
+
+For each authorized creation and recreation, record an opaque instance ID and
+start boundary, then assemble a private evidence directory and run:
+
+```sh
+deploy/tools/verify-persistent-trial.sh --evidence /path/to/private/evidence
+```
+
+The check accepts only an approved reader roster; rejects missing or
+ineffective journald, unbounded or excessive size/rotation/age, stale or
+malformed records, TRACE, missing DEBUG or an approved poll/decision DEBUG
+record, failed health/readiness/certificate-verified HTTPS probes and
+incomplete restoration; and prints only sanitized aggregates. Require at least
+one approved JSON DEBUG poll or decision event within ten minutes of each
+start. Never send test messages. Missing evidence is failure, not permission to
+restart. Offline checks: `deploy/tools/persistent-trial-test.sh`.
+
+### Update, recovery and reversal
+
+A trial update or recovery retains the trial override until deliberate
+reversal: use the explicit base-plus-override invocation above, then refresh
+the proxy so nginx resolves the recreated bot, and verify health, readiness,
+certificate-verified HTTPS and fresh DEBUG/JSON evidence. Never roll back
+automatically.
+
+Reversal requires separate explicit authorization. Restore the exact saved
+environment entries and the prior Compose selection (drop the trial override),
+recreate from the pinned compatible definition, and verify the normalized
+effective settings against the prior policy plus health, readiness, HTTPS and
+fresh non-DEBUG/TRACE evidence. Do not restore data, run a migration, delete
+volumes or replace data as a rollback step. On a failed reversal, keep the
+protected recovery state and stop.
+
 ## Controlled debug trial (operator-run)
 
 `deploy/debug-trial.sh` is the single entry point for the controlled

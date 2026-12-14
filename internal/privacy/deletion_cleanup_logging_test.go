@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"strings"
 	"testing"
@@ -101,6 +102,48 @@ func TestCompleteDeletionLogsCleanupFailuresIndependently(t *testing.T) {
 		if strings.Contains(buf.String(), forbidden) {
 			t.Errorf("cleanup log contains identifier or raw error text %q", forbidden)
 		}
+	}
+}
+
+type brokenCleanupHandler struct{}
+
+func (brokenCleanupHandler) Enabled(context.Context, slog.Level) bool { return true }
+func (brokenCleanupHandler) Handle(context.Context, slog.Record) error {
+	return errors.New("sink failure")
+}
+func (h brokenCleanupHandler) WithAttrs([]slog.Attr) slog.Handler { return h }
+func (h brokenCleanupHandler) WithGroup(string) slog.Handler      { return h }
+
+func TestDeletionCleanupAndAuditIndependentOfDiagnosticSink(t *testing.T) {
+	for name, logger := range map[string]*slog.Logger{
+		"normal":     slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+		"error-only": slog.New(slog.NewJSONHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError})),
+		"broken":     slog.New(brokenCleanupHandler{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := newFixture(t)
+			f.addUser(t, 7)
+			if _, err := f.svc.RequestDeletion(context.Background(), identity.UserID(7)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := f.db.Exec(`CREATE TRIGGER fail_transient_cleanup BEFORE DELETE ON transient_confirmations BEGIN SELECT RAISE(ABORT, 'cleanup blocked'); END`); err != nil {
+				t.Fatal(err)
+			}
+			svc, err := privacy.New(f.db, privacy.Options{Clock: f.clock, Confirmation: f.sender, Logger: logger})
+			if err != nil {
+				t.Fatal(err)
+			}
+			report, err := svc.CompleteDeletion(context.Background(), "admin1", identity.UserID(7))
+			if err == nil || !report.ConfirmationSent || report.ConfirmationError != nil {
+				t.Fatalf("confirmation = %+v, cleanup error = %v", report, err)
+			}
+			if got := f.count(t, `SELECT COUNT(*) FROM users WHERE id=7`); got != 0 {
+				t.Fatalf("deleted users remaining = %d", got)
+			}
+			if got := f.count(t, `SELECT COUNT(*) FROM audit_log WHERE action='user.deletion.confirm' AND outcome='sent'`); got != 1 {
+				t.Fatalf("confirmation audit records = %d", got)
+			}
+		})
 	}
 }
 

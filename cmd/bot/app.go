@@ -125,11 +125,12 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		boot.Emit(bootstrapStageConfig, bootstrapClassOf(err), bootstrapFieldOf(err))
 		return err
 	}
-	log, err := logging.New(stdout, cfg.LogLevel)
+	log, err := logging.New(stdout, cfg.LogLevel, cfg.LogFormat)
 	if err != nil {
 		boot.Emit(bootstrapStageLogging, bootstrapClassOf(err), "")
 		return err
 	}
+	ctx = logging.WithLogger(ctx, log)
 	health := logging.NewHealth()
 
 	runtime := deps.Pipeline
@@ -153,7 +154,7 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		return fmt.Errorf("start service: runtime has no database")
 	}
 
-	readiness, err := newReadiness(ctx, db, health, stdout)
+	readiness, err := newReadiness(ctx, db, health, log)
 	if err != nil {
 		return fmt.Errorf("start service: %w", err)
 	}
@@ -202,6 +203,7 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 	}
 	server := &http.Server{
 		Handler:           handler,
+		ErrorLog:          logging.HTTPServerErrorLog(log),
 		ReadHeaderTimeout: 10 * time.Second,
 		ReadTimeout:       15 * time.Second,
 		WriteTimeout:      30 * time.Second,
@@ -304,7 +306,10 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 	select {
 	case <-pipelinesDone:
 	case <-time.After(shutdownTimeout):
-		log.Warn("pipeline shutdown timed out")
+		logPipelineShutdownTimeout(log)
+		if runErr == nil {
+			runErr = fmt.Errorf("shutdown pipelines: timed out")
+		}
 	}
 
 	stopMu.Lock()
@@ -364,6 +369,17 @@ func logPipelineStop(log *slog.Logger, level slog.Level, component string, err e
 	)
 }
 
+// logPipelineShutdownTimeout records pipeline workers that did not stop within
+// the shutdown window. The process did not stop cleanly, so the run fails.
+func logPipelineShutdownTimeout(log *slog.Logger) {
+	logging.Emit(log, slog.LevelError, logging.MsgServiceFailed,
+		logging.Component("app"),
+		logging.Stage("shutdown"),
+		logging.Operation("shutdown"),
+		logging.ErrorClass("internal"),
+	)
+}
+
 func logHTTPShutdownFailure(log *slog.Logger, err error) {
 	logging.Emit(log, slog.LevelWarn, logging.MsgCleanupFailed,
 		logging.Component(logging.ComponentHTTP),
@@ -415,10 +431,9 @@ type readiness struct {
 	log        *slog.Logger
 }
 
-func newReadiness(ctx context.Context, db *sql.DB, health *logging.Health, stdout io.Writer) (*readiness, error) {
-	log, err := logging.New(stdout, "info")
-	if err != nil {
-		return nil, err
+func newReadiness(ctx context.Context, db *sql.DB, health *logging.Health, log *slog.Logger) (*readiness, error) {
+	if log == nil {
+		log = slog.New(slog.DiscardHandler)
 	}
 	if health == nil {
 		health = logging.NewHealth()

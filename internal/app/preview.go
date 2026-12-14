@@ -63,6 +63,28 @@ type PreviewRequest struct {
 	Thresholds ranok.Thresholds
 }
 
+// PreviewRejection reports a fail-closed preview refusal together with a
+// bounded, operator-safe description. Error retains the internal detail for
+// tests and diagnostics; Reason is fixed catalogue text and never repeats scope
+// identifiers, dates, arguments, or raw store error text.
+type PreviewRejection struct {
+	reason string
+	err    error
+}
+
+// Error returns the internal diagnostic text, never the operator-facing reason.
+func (e *PreviewRejection) Error() string { return e.err.Error() }
+
+// Unwrap exposes the underlying failure for errors.Is and errors.As.
+func (e *PreviewRejection) Unwrap() error { return e.err }
+
+// Reason returns the bounded description an operator boundary may print.
+func (e *PreviewRejection) Reason() string { return e.reason }
+
+func previewRejection(reason string, err error) error {
+	return &PreviewRejection{reason: reason, err: err}
+}
+
 // PreviewData carries everything the shared view builders and production
 // renderers need for one scope: the snapshots the bot's own loader returns for
 // the scope, the resolved trust inputs, the publishable region label, the
@@ -150,7 +172,10 @@ func LoadPreviewData(ctx context.Context, conn *sql.Conn, req PreviewRequest) (P
 	// schedule; only the alert kind fails closed, before any view or part is
 	// built and before the CLI can make a network call.
 	if req.Message == PreviewTomorrowPublication && !scheduleAlertApplicable(*primary) {
-		return PreviewData{}, fmt.Errorf("app: preview has no usable %s snapshot: the schedule applicability is unknown", label)
+		return PreviewData{}, previewRejection(
+			"the schedule applicability is unknown",
+			fmt.Errorf("app: preview has no usable %s snapshot: the schedule applicability is unknown", label),
+		)
 	}
 	// The digest's primary and previous-day snapshots follow the production
 	// pre-send reads on this dedicated connection, not the day resolver's
@@ -210,7 +235,10 @@ func digestPrimarySnapshot(ctx context.Context, reader appSQLReader, scope store
 		return model.Snapshot{}, err
 	}
 	if !ok {
-		return model.Snapshot{}, fmt.Errorf("app: preview has no usable %s authoritative snapshot for digest", scope.DateLabel)
+		return model.Snapshot{}, previewRejection(
+			"no authoritative snapshot for digest",
+			fmt.Errorf("app: preview has no usable %s authoritative snapshot for digest", scope.DateLabel),
+		)
 	}
 	return snapshot, nil
 }
@@ -232,7 +260,10 @@ func selectPrimarySnapshot(snapshots []model.Snapshot, region model.RegionID, op
 		}
 	}
 	if !found {
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: no snapshot for the primary day", label)
+		return nil, previewRejection(
+			"no snapshot for the primary day",
+			fmt.Errorf("app: preview has no usable %s snapshot: no snapshot for the primary day", label),
+		)
 	}
 	return &selected, nil
 }
@@ -252,18 +283,36 @@ func validatePrimarySnapshot(snapshots []model.Snapshot, region model.RegionID, 
 		return nil, err
 	}
 	if selected.Stale {
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: the latest snapshot is stale", label)
+		return nil, previewRejection(
+			"the latest snapshot is stale",
+			fmt.Errorf("app: preview has no usable %s snapshot: the latest snapshot is stale", label),
+		)
 	}
 	switch {
 	case selected.State == model.StateUnpublished:
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: the day is unpublished", label)
+		return nil, previewRejection(
+			"the day is unpublished",
+			fmt.Errorf("app: preview has no usable %s snapshot: the day is unpublished", label),
+		)
 	case selected.State != model.StateScheduled && selected.State != model.StateNoScheduledOutages:
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: the publication state is unknown", label)
+		return nil, previewRejection(
+			"the publication state is unknown",
+			fmt.Errorf("app: preview has no usable %s snapshot: the publication state is unknown", label),
+		)
 	case selected.State == model.StateScheduled && len(selected.Intervals) == 0:
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: the scheduled publication carries no intervals", label)
+		return nil, previewRejection(
+			"the scheduled publication carries no intervals",
+			fmt.Errorf("app: preview has no usable %s snapshot: the scheduled publication carries no intervals", label),
+		)
 	}
 	if reason := selected.UnavailableReason; reason != "" && reason != "schedule_may_not_apply" {
-		return nil, fmt.Errorf("app: preview has no usable %s snapshot: %s", label, reason)
+		// Unknown reasons are never repeated: only the catalogue's own
+		// "suspended" token gets a specific bounded description.
+		description := "the snapshot is unavailable"
+		if reason == "suspended" {
+			description = "the source suspended the day"
+		}
+		return nil, previewRejection(description, fmt.Errorf("app: preview has no usable %s snapshot: %s", label, reason))
 	}
 	return selected, nil
 }

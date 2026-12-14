@@ -451,6 +451,43 @@ func TestPreviewPrintOnlyMakesNoNetworkCallAndNeedsNoToken(t *testing.T) {
 	}
 }
 
+// TestPreviewCloseFailureKeepsResultAndHidesRawError proves a read-only
+// database close failure is reported with one fixed diagnostic while the
+// printed preview and exit status stay unchanged and the raw close error is
+// never written.
+func TestPreviewCloseFailureKeepsResultAndHidesRawError(t *testing.T) {
+	const rawClose = "close failed: operator=SECRET"
+	configPath := writePreviewConfig(t, dayConfigBody(previewFixtureDB(t), 0))
+	closeCalls := 0
+	var stdout, stderr strings.Builder
+	code := run(context.Background(), []string{"preview", "-config", configPath}, envLookup(nil),
+		strings.NewReader(""), &stdout, &stderr, Dependencies{
+			Now: func() time.Time { return previewNow },
+			CloseDB: func(closer io.Closer) error {
+				closeCalls++
+				if err := closer.Close(); err != nil {
+					return errors.Join(err, errors.New(rawClose))
+				}
+				return errors.New(rawClose)
+			},
+		})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0 (stderr = %q)", code, stderr.String())
+	}
+	if !strings.Contains(stdout.String(), "сьогодні") {
+		t.Fatalf("stdout lacks the rendered preview: %q", stdout.String())
+	}
+	if !strings.Contains(stderr.String(), "adminctl: cannot close read-only database") {
+		t.Fatalf("stderr = %q, want the close diagnostic", stderr.String())
+	}
+	if strings.Contains(stderr.String(), rawClose) || strings.Contains(stderr.String(), "SECRET") {
+		t.Fatalf("stderr leaked the raw close error: %q", stderr.String())
+	}
+	if closeCalls != 1 {
+		t.Fatalf("close calls = %d, want 1", closeCalls)
+	}
+}
+
 // TestPreviewFailuresDoNotLeakScopeIdentifiersOrToken pins task 7.2 at the
 // CLI boundary: stale, missing and unusable failures must still explain why
 // they failed, but stderr must not carry the queue, region, operator, source,
@@ -1450,7 +1487,6 @@ func TestPreviewTomorrowPublicationRejectsApplicabilityWarning(t *testing.T) {
 		}
 	})
 
-
 	eligible := previewFixtureDB(t)
 	t.Run("eligible publication still prints", func(t *testing.T) {
 		configPath := writePreviewConfig(t, publicationConfigBody(eligible, 0))
@@ -1520,8 +1556,7 @@ func TestWarningQualifiedPreviewMatchesProductionRenderer(t *testing.T) {
 			var stdout, stderr strings.Builder
 			if code := run(ctx, []string{"preview", "-config", configPath},
 				envLookup(map[string]string{"ENERGYMK_FETCH_RECENCY": "3h"}),
-				strings.NewReader(""), &stdout, &stderr, Dependencies{Now: func() time.Time { return previewNow }});
-				code != 0 {
+				strings.NewReader(""), &stdout, &stderr, Dependencies{Now: func() time.Time { return previewNow }}); code != 0 {
 				t.Fatalf("%s warning preview exit %d: %s", kind, code, stderr.String())
 			}
 			got := parsePrintedParts(stdout.String())

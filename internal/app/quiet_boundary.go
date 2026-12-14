@@ -9,12 +9,14 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"log/slog"
 	"strings"
 	"time"
 
 	"energy-mk/internal/alert"
 	"energy-mk/internal/alert/quiettime"
 	"energy-mk/internal/delivery"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/profile"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/schedule/status"
@@ -426,21 +428,76 @@ func (m *quietBoundaryMaterializer) Materialize(ctx context.Context, view alert.
 }
 
 func retryBoundaryTransaction(ctx context.Context, transaction func() error) error {
-	for attempt := 0; ; attempt++ {
-		err := transaction()
+	const maxRetries = 7
+	log := logging.PersistenceLogger(ctx, nil)
+	debug := logging.DiagnosticEnabled(ctx, log, slog.LevelDebug)
+	trace := debug && logging.DiagnosticEnabled(ctx, log, logging.LevelTrace)
+	var start time.Time
+	if debug {
+		start = time.Now()
+	}
+	// Flush only after replay is over, never between a busy result and its timer.
+	var steps [maxRetries]struct {
+		class   string
+		elapsed time.Duration
+	}
+	var err error
+	var retries int
+	exhausted := false
+	for {
+		err = transaction()
+		// Existing stale-snapshot replay policy only. Diagnostics never infer
+		// busy from this text or from the fact that replay was permitted.
 		retryable := errors.Is(err, tursogo.ErrTursoBusy) ||
 			(errors.Is(err, tursogo.ErrTursoGeneric) && strings.Contains(err.Error(), "database snapshot is stale, rollback and retry the transaction"))
-		if !retryable || attempt == 7 {
-			return err
+		if !retryable || retries == maxRetries {
+			if retries == 0 {
+				return err
+			}
+			exhausted = retryable
+			break
+		}
+		var waitStart time.Time
+		if trace {
+			waitStart = time.Now()
 		}
 		timer := time.NewTimer(time.Millisecond)
+		interrupted := false
 		select {
 		case <-ctx.Done():
 			timer.Stop()
-			return fmt.Errorf("retry quiet boundary transaction: %w", ctx.Err())
+			interrupted = true
 		case <-timer.C:
 		}
+		if trace {
+			steps[retries].elapsed = time.Since(waitStart)
+			steps[retries].class = store.StorageClass(err)
+		}
+		if interrupted {
+			err = fmt.Errorf("retry quiet boundary transaction: %w", ctx.Err())
+			break
+		}
+		retries++
 	}
+	if debug {
+		summary := logging.PersistenceEvent{Operation: "quiet_boundary", Stage: "retry", Attempt: retries + 1, Duration: time.Since(start), Outcome: "recovered"}
+		if err != nil {
+			summary.Outcome, summary.Class = "failed", store.StorageClass(err)
+			if exhausted {
+				summary.Outcome = "exhausted"
+			}
+		}
+		if trace {
+			for i, step := range steps {
+				if step.class == "" {
+					break
+				}
+				logging.PersistenceEvent{Operation: "quiet_boundary", Stage: "backoff", Attempt: i + 1, Duration: step.elapsed, Outcome: "retrying", Class: step.class}.Emit(ctx, log, logging.MsgDatabaseStep)
+			}
+		}
+		summary.Emit(ctx, log, logging.MsgDatabaseTransaction)
+	}
+	return err
 }
 
 type quietBoundaryGuard struct{ pipeline *Pipeline }

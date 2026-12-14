@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"net"
@@ -13,6 +14,37 @@ import (
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/config"
 )
+
+// bootstrapRecord is the decoded fixed-schema startup failure event.
+type bootstrapRecord struct {
+	Time       string `json:"time"`
+	Level      string `json:"level"`
+	Msg        string `json:"msg"`
+	Component  string `json:"component"`
+	Stage      string `json:"stage"`
+	ErrorClass string `json:"error_class"`
+	Field      string `json:"field"`
+}
+
+// decodeBootstrap asserts exactly one JSON line and returns its bounded fields.
+func decodeBootstrap(t *testing.T, raw string) bootstrapRecord {
+	t.Helper()
+	lines := strings.Split(strings.TrimSuffix(raw, "\n"), "\n")
+	if len(lines) != 1 {
+		t.Fatalf("bootstrap output = %q, want exactly one line", raw)
+	}
+	var rec bootstrapRecord
+	if err := json.Unmarshal([]byte(lines[0]), &rec); err != nil {
+		t.Fatalf("bootstrap output is not JSON: %v (%q)", err, raw)
+	}
+	if rec.Level != "ERROR" || rec.Msg != "startup failed" || rec.Component != "bot" {
+		t.Fatalf("bootstrap envelope = %+v", rec)
+	}
+	if _, err := time.Parse(time.RFC3339Nano, rec.Time); err != nil {
+		t.Fatalf("bootstrap time %q is not RFC3339: %v", rec.Time, err)
+	}
+	return rec
+}
 
 // TestBootstrapEmitterWritesFixedSchemaWithoutRawError proves the emitter's
 // whole surface: it accepts only bounded values, writes one JSON line, and has
@@ -28,9 +60,9 @@ func TestBootstrapEmitterWritesFixedSchemaWithoutRawError(t *testing.T) {
 	}
 	boot.Emit(bootstrapStageConfig, bootstrapClassOf(err), bootstrapFieldOf(err))
 
-	want := `{"stage":"config","error_class":"validation","field":"` + config.EnvTelegramBotToken + `"}` + "\n"
-	if out.String() != want {
-		t.Fatalf("event = %q, want %q", out.String(), want)
+	rec := decodeBootstrap(t, out.String())
+	if rec.Stage != "config" || rec.ErrorClass != "validation" || rec.Field != config.EnvTelegramBotToken {
+		t.Fatalf("event = %+v", rec)
 	}
 	if !boot.Reported() {
 		t.Fatal("emitter did not record the written event")
@@ -46,35 +78,36 @@ func TestBootstrapEmitterBoundsUntrustedValues(t *testing.T) {
 		stage string
 		class string
 		field string
-		want  string
+		want  bootstrapRecord
 	}{
 		{
 			name:  "unknown stage and class use fixed values",
 			stage: "whatever",
 			class: "boom",
-			want:  `{"stage":"startup","error_class":"unknown"}` + "\n",
+			want:  bootstrapRecord{Stage: "startup", ErrorClass: "unknown"},
 		},
 		{
 			name:  "value-shaped field is dropped",
 			stage: bootstrapStageLogging,
 			class: bootstrapClassUnknown,
 			field: "token=" + "secret",
-			want:  `{"stage":"logging","error_class":"unknown"}` + "\n",
+			want:  bootstrapRecord{Stage: "logging", ErrorClass: "unknown"},
 		},
 		{
 			name:  "bounded env name is kept",
 			stage: bootstrapStageConfig,
 			class: bootstrapClassValidation,
 			field: config.EnvTelegramBotToken,
-			want:  `{"stage":"config","error_class":"validation","field":"` + config.EnvTelegramBotToken + `"}` + "\n",
+			want:  bootstrapRecord{Stage: "config", ErrorClass: "validation", Field: config.EnvTelegramBotToken},
 		},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
 			var out strings.Builder
 			newBootstrapEmitter(&out).Emit(tc.stage, tc.class, tc.field)
-			if out.String() != tc.want {
-				t.Fatalf("event = %q, want %q", out.String(), tc.want)
+			rec := decodeBootstrap(t, out.String())
+			if rec.Stage != tc.want.Stage || rec.ErrorClass != tc.want.ErrorClass || rec.Field != tc.want.Field {
+				t.Fatalf("event = %+v, want %+v", rec, tc.want)
 			}
 		})
 	}
@@ -103,12 +136,29 @@ func TestRunConfigFailureEmitsOneBootstrapEvent(t *testing.T) {
 		t.Fatalf("returned error does not name the invalid variable: %v", err)
 	}
 
-	want := `{"stage":"config","error_class":"validation","field":"` + config.EnvSessionKey + `"}` + "\n"
-	if out.String() != want {
-		t.Fatalf("bootstrap output = %q, want exactly %q", out.String(), want)
+	rec := decodeBootstrap(t, out.String())
+	if rec.Stage != "config" || rec.ErrorClass != "validation" || rec.Field != config.EnvSessionKey {
+		t.Fatalf("bootstrap event = %+v", rec)
 	}
 	if strings.Contains(out.String(), secret) {
 		t.Fatalf("bootstrap output leaked the secret: %q", out.String())
+	}
+}
+
+// TestRunInvalidLogFormatEmitsBootstrapBeforeWork proves an unsupported format
+// fails at the entry point with one bounded event naming only the setting.
+func TestRunInvalidLogFormatEmitsBootstrapBeforeWork(t *testing.T) {
+	env := baseEnv(t)
+	env[config.EnvLogFormat] = "yaml"
+
+	var stderr strings.Builder
+	code := run(context.Background(), envLookup(env), io.Discard, &stderr, Dependencies{Pipeline: nil})
+	if code != 1 {
+		t.Fatalf("exit = %d, want 1", code)
+	}
+	rec := decodeBootstrap(t, stderr.String())
+	if rec.Stage != "config" || rec.ErrorClass != "validation" || rec.Field != config.EnvLogFormat {
+		t.Fatalf("bootstrap event = %+v", rec)
 	}
 }
 
@@ -159,6 +209,50 @@ func TestRunCleanShutdownEmitsNoBootstrapEvent(t *testing.T) {
 	}
 }
 
+// TestRunAppliesConfiguredEncoding proves the shared logging configuration is
+// read once and applied to the process logger: text format produces text
+// records, not the default JSON encoding.
+func TestRunAppliesConfiguredEncoding(t *testing.T) {
+	env := baseEnv(t)
+	env[config.EnvLogFormat] = "text"
+	runtime := newFakeRuntime(t, http.NotFoundHandler())
+
+	listenerCh := make(chan net.Listener, 1)
+	deps := Dependencies{
+		Pipeline: runtime,
+		Listen: func(network, _ string) (net.Listener, error) {
+			ln, err := net.Listen(network, "127.0.0.1:0")
+			if err != nil {
+				return nil, err
+			}
+			listenerCh <- ln
+			return ln, nil
+		},
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr strings.Builder
+	code := make(chan int, 1)
+	go func() { code <- run(ctx, envLookup(env), &stdout, &stderr, deps) }()
+	select {
+	case <-listenerCh:
+	case got := <-code:
+		t.Fatalf("run exited early with code %d: %s", got, stderr.String())
+	case <-time.After(10 * time.Second):
+		t.Fatal("listener was not created")
+	}
+	cancel()
+	select {
+	case <-code:
+	case <-time.After(15 * time.Second):
+		t.Fatal("run did not stop after cancellation")
+	}
+	if !strings.Contains(stdout.String(), "level=INFO") || !strings.Contains(stdout.String(), `msg="service started"`) {
+		t.Fatalf("configured text encoding was not applied: %q", stdout.String())
+	}
+}
+
 // TestRunExitCodeIsNonZeroOnConfigFailure verifies the main-entry exit code
 // without calling os.Exit.
 func TestRunExitCodeIsNonZeroOnConfigFailure(t *testing.T) {
@@ -172,9 +266,9 @@ func TestRunExitCodeIsNonZeroOnConfigFailure(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit code = %d, want 1", code)
 	}
-	want := `{"stage":"config","error_class":"validation","field":"` + config.EnvSessionKey + `"}` + "\n"
-	if stderr.String() != want {
-		t.Fatalf("bootstrap output = %q, want exactly %q", stderr.String(), want)
+	rec := decodeBootstrap(t, stderr.String())
+	if rec.Stage != "config" || rec.ErrorClass != "validation" || rec.Field != config.EnvSessionKey {
+		t.Fatalf("bootstrap event = %+v", rec)
 	}
 	if strings.Contains(stderr.String(), secret) {
 		t.Fatalf("bootstrap output leaked the secret: %q", stderr.String())

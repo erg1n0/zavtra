@@ -23,8 +23,7 @@ type expectedMenuLog struct {
 	level      string
 	msg        string
 	stage      string
-	result     string
-	updateID   int64
+	result     string // empty means the field must be absent
 	errorClass string // empty means the field must be absent
 	attempt    int    // zero means the field must be absent
 }
@@ -105,7 +104,7 @@ func TestMenuTerminalCallbackFailureLogContract(t *testing.T) {
 			want: []expectedMenuLog{
 				{
 					level: "INFO", msg: "telegram callback applied",
-					stage: "callback", result: "ok", updateID: 26,
+					stage: "callback", result: "ok",
 				},
 			},
 			assertRun: func(t *testing.T, store *fakeMenuStore, transport *fakeMenuTransport, profiles *fakeMenuProfiles) {
@@ -187,16 +186,16 @@ func TestMenuReturnedFailureLoggingIsPollerOwned(t *testing.T) {
 	if len(attempts) != 0 {
 		t.Fatalf("handler attempt records = %d, want none: the API exchange owns the attempt: %s", len(attempts), logs.String())
 	}
-	dropped := menuLogRecordsWithMessage(records, "telegram update dropped after repeated failures")
+	dropped := menuLogRecordsWithMessage(records, "service failed")
 	if len(dropped) != 1 {
 		t.Fatalf("terminal dropped records = %d, want exactly 1: %s", len(dropped), logs.String())
 	}
 	assertMenuLogRecord(t, 0, dropped[0], expectedMenuLog{
-		level: "ERROR", msg: "telegram update dropped after repeated failures",
-		stage: "drain", result: "dropped", updateID: updateID, errorClass: "internal",
+		level: "ERROR", msg: "service failed",
+		stage: "dispatch", errorClass: "internal", attempt: 2,
 	})
-	if got, ok := dropped[0]["attempts"].(float64); !ok || int(got) != 2 {
-		t.Fatalf("terminal attempts = %v, want 2: %v", dropped[0]["attempts"], dropped[0])
+	if _, exists := dropped[0]["update_id"]; exists {
+		t.Fatalf("terminal record carries an update id: %v", dropped[0])
 	}
 	if reason := inbox.failed[updateID]; reason != "handler failed: internal" {
 		t.Fatalf("failure reason = %q, want the bounded handler class", reason)
@@ -261,7 +260,8 @@ func TestMenuLocalEditFailureLoggingThroughPoller(t *testing.T) {
 			}
 			for _, message := range []string{
 				"telegram update handling failed",
-				"telegram update dropped after repeated failures",
+				"service failed",
+				"internal storage failure",
 			} {
 				if got := menuLogRecordsWithMessage(records, message); len(got) != 0 {
 					t.Fatalf("poller logged %q %d times for a locally handled failure: %s", message, len(got), logs.String())
@@ -359,12 +359,13 @@ func assertMenuLogRecord(t *testing.T, index int, record map[string]any, want ex
 	if got := menuLogString(t, record, "stage"); got != want.stage {
 		t.Fatalf("record %d stage = %q, want %q: %v", index, got, want.stage, record)
 	}
-	if got := menuLogString(t, record, "result"); got != want.result {
-		t.Fatalf("record %d result = %q, want %q: %v", index, got, want.result, record)
+	if want.result != "" {
+		if got := menuLogString(t, record, "result"); got != want.result {
+			t.Fatalf("record %d result = %q, want %q: %v", index, got, want.result, record)
+		}
 	}
-	gotUpdateID, ok := record["update_id"].(float64)
-	if !ok || int64(gotUpdateID) != want.updateID {
-		t.Fatalf("record %d update_id = %v, want %d: %v", index, record["update_id"], want.updateID, record)
+	if _, exists := record["update_id"]; exists {
+		t.Fatalf("record %d carries an update id: %v", index, record)
 	}
 	if want.errorClass == "" {
 		if _, exists := record["error_class"]; exists {

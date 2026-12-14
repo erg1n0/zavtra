@@ -29,10 +29,39 @@ offending variable; secret values are never echoed.
 | `ENERGYMK_MIN_AGGREGATE_GROUP` | no | `5` | Smallest group size reported in analytics; minimum `2`. |
 | `ENERGYMK_GLOBAL_SEND_PER_SEC` | no | `25` | Global Telegram send ceiling, `1`–`30` (Telegram's documented maximum). |
 | `ENERGYMK_CHAT_SEND_PER_SEC` | no | `1` | Per-chat send ceiling, `1`–`30`, and never above the global limit. |
-| `ENERGYMK_LOG_LEVEL` | no | `info` | `debug`, `info`, `warn`, or `error`; trimmed and lower-cased, with absent or empty meaning `info`. Read once at startup, so a change needs a restart; any other value fails startup naming this variable. JSON output on stdout. This is the only verbosity control; see [source-evidence diagnostics](#source-evidence-diagnostics) for the `debug`-only records. |
+| `ENERGYMK_LOG_LEVEL` | no | `info` | `trace`, `debug`, `info`, `warn`, or `error`; trimmed and lower-cased, with absent or empty meaning `info`. Read once at startup, so a change needs a restart; any other value fails startup naming this variable without echoing the value. This is the only verbosity control; see [logging streams and profiles](#logging-streams-and-profiles) and [source-evidence diagnostics](#source-evidence-diagnostics). |
+| `ENERGYMK_LOG_FORMAT` | no | `json` | `json` or `text`; trimmed and lower-cased, with absent or empty meaning `json`. Encoding only: it never changes which records are written. Invalid values fail startup before storage or dependencies are opened, with one fixed bootstrap event naming this variable and never the value. |
 
 Durations use Go syntax (`30s`, `5m`, `24h`). Integer bounds are enforced at
 startup; out-of-range values are rejected rather than clamped.
+
+## Logging streams and profiles
+
+Both commands read `ENERGYMK_LOG_LEVEL` and `ENERGYMK_LOG_FORMAT` once at entry,
+before any storage or dependency call. `trace` adds only bounded orchestration
+steps and is not a supported operating profile. Choose one of:
+
+| Profile | Settings | Use |
+| --- | --- | --- |
+| Production | `ENERGYMK_LOG_LEVEL=info`, `ENERGYMK_LOG_FORMAT=json` (defaults) | The deployed service; routine work stays quiet. |
+| Private trial | `ENERGYMK_LOG_LEVEL=debug`, `ENERGYMK_LOG_FORMAT=json` | Temporary diagnostic trial under its own authorization. |
+| Local development | `ENERGYMK_LOG_LEVEL=debug`, `ENERGYMK_LOG_FORMAT=text` | Readable local runs. |
+
+Streams are fixed per command:
+
+- `bot`: diagnostic records on standard output; the pre-logger bootstrap event
+  (configuration or logger-construction failure) on standard error. Help text,
+  prompts, and exit codes are unchanged and are not log records.
+- `adminctl`: diagnostics on standard error. Standard output is reserved for
+  command results, such as the rendered `preview` parts; `preview -send`
+  performs no database write and never retries a part. Help, prompts, fixed
+  failure messages, and safe part counts are separate from log records.
+
+A configuration load or logger construction failure writes exactly one
+fixed-schema JSON `startup failed` event with the common timestamp, `ERROR`
+severity, `component`, bounded `stage`, `error_class`, and an optional bounded
+setting name. It never contains the raw error, a secret, or the supplied value,
+and it does not change the returned error or non-zero exit.
 
 ## Schedule source
 

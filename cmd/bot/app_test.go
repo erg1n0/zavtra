@@ -68,6 +68,7 @@ type fakeRuntime struct {
 	evals       int
 	started     []string
 	finished    []string
+	contexts    map[string]context.Context
 	telegramErr error
 }
 
@@ -94,23 +95,25 @@ func newFakeRuntime(t *testing.T, admin http.Handler) *fakeRuntime {
 		t.Fatalf("open runtime database: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	return &fakeRuntime{db: db, admin: admin}
+	return &fakeRuntime{db: db, admin: admin, contexts: make(map[string]context.Context)}
 }
 
 func (f *fakeRuntime) DB() *sql.DB { return f.db }
 
 func (f *fakeRuntime) Admin() http.Handler { return f.admin }
 
-func (f *fakeRuntime) PollRound(context.Context) error {
+func (f *fakeRuntime) PollRound(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.contexts["poll"] = ctx
 	f.polls++
 	return nil
 }
 
-func (f *fakeRuntime) Evaluate(context.Context) error {
+func (f *fakeRuntime) Evaluate(ctx context.Context) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.contexts["evaluate"] = ctx
 	f.evals++
 	return nil
 }
@@ -118,6 +121,7 @@ func (f *fakeRuntime) Evaluate(context.Context) error {
 func (f *fakeRuntime) RunTelegram(ctx context.Context) error {
 	f.mu.Lock()
 	f.started = append(f.started, "telegram")
+	f.contexts["telegram"] = ctx
 	err := f.telegramErr
 	f.mu.Unlock()
 	if err != nil {
@@ -129,23 +133,30 @@ func (f *fakeRuntime) RunTelegram(ctx context.Context) error {
 }
 
 func (f *fakeRuntime) RunDelivery(ctx context.Context) error {
-	f.recordStarted("delivery")
+	f.recordStarted("delivery", ctx)
 	<-ctx.Done()
 	f.recordFinished("delivery")
 	return nil
 }
 
 func (f *fakeRuntime) RunScheduledJobs(ctx context.Context) error {
-	f.recordStarted("scheduled_jobs")
+	f.recordStarted("scheduled_jobs", ctx)
 	<-ctx.Done()
 	f.recordFinished("scheduled_jobs")
 	return nil
 }
 
-func (f *fakeRuntime) recordStarted(name string) {
+func (f *fakeRuntime) recordStarted(name string, ctx context.Context) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.started = append(f.started, name)
+	f.contexts[name] = ctx
+}
+
+func (f *fakeRuntime) contextFor(name string) context.Context {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.contexts[name]
 }
 
 func (f *fakeRuntime) recordFinished(name string) {
@@ -524,7 +535,7 @@ func TestReadinessReportsDatabaseMigrationAndComponentState(t *testing.T) {
 		t.Fatal(err)
 	}
 	health := logging.NewHealth()
-	readiness, err := newReadiness(ctx, db, health, io.Discard)
+	readiness, err := newReadiness(ctx, db, health, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

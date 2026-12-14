@@ -137,7 +137,8 @@ func (p *Poller) Run(ctx context.Context) error {
 		if err := ctx.Err(); err != nil {
 			return nil
 		}
-		err := p.PollOnce(ctx)
+		roundCtx := p.pollRoundContext(ctx)
+		err := p.PollOnce(roundCtx)
 		if ctx.Err() != nil {
 			return nil
 		}
@@ -150,17 +151,33 @@ func (p *Poller) Run(ctx context.Context) error {
 		// API boundary. The loop records only failures it owns itself: offset,
 		// commit, inbox, acknowledgement, or a non-exchange handler failure.
 		if !isExchangeFailure(err) {
-			failure := []any{"stage", errorStage(err), "result", "error"}
-			if updateID, ok := errorUpdateID(err); ok {
-				failure = append(failure, "update_id", updateID)
-			}
-			failure = append(failure, logErrorAttrs(err)...)
-			p.logger.Error("telegram poll failed", failure...)
+			p.recordLoopFailure(roundCtx, err)
 		}
-		if !p.wait(ctx, p.backoff(failures, err)) {
+		if !p.wait(roundCtx, p.backoff(failures, err)) {
 			return nil
 		}
 	}
+}
+
+// pollRoundContext derives one trusted trace scope per poll round. The trace id
+// is server-generated and shared by the round's drain, fetch/commit and nested
+// dispatch; update, user, payload and external header values never enter the
+// scope. Replacing any inherited scope keeps exactly one trace id on the
+// derived logger.
+func (p *Poller) pollRoundContext(ctx context.Context) context.Context {
+	scope := logging.Scope{TraceID: logging.NewID()}
+	base := p.logger
+	if base == nil {
+		base = slog.New(slog.DiscardHandler)
+	}
+	return logging.WithLogger(logging.WithScope(ctx, scope), scope.Logger(base))
+}
+
+// loggerFor returns the logger correlated with ctx, falling back to the
+// component logger. Nested poll work rederives from the round scope instead of
+// stacking correlation attributes.
+func (p *Poller) loggerFor(ctx context.Context) *slog.Logger {
+	return logging.FromContext(ctx, p.logger)
 }
 
 // PollOnce drains the durable inbox, fetches one batch, commits it with the
@@ -178,6 +195,7 @@ func (p *Poller) PollOnce(ctx context.Context) error {
 // FetchAndCommit stores one getUpdates batch and advances the offset in the
 // same transaction. Nothing is processed until that commit succeeds.
 func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
+	log := p.loggerFor(ctx)
 	offset, err := p.inbox.Offset(ctx)
 	if err != nil {
 		return 0, withStage("offset", err)
@@ -186,8 +204,8 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 	if err != nil {
 		return 0, withStage("poll", err)
 	}
-	if p.logger.Enabled(ctx, slog.LevelDebug) {
-		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgTelegramPollCompleted,
+	if log.Enabled(ctx, slog.LevelDebug) {
+		logging.EmitContext(ctx, log, slog.LevelDebug, logging.MsgTelegramPollCompleted,
 			logging.Component("telegram"), logging.Stage("poll"), logging.Count(int64(len(updates))))
 	}
 	if len(updates) == 0 {
@@ -202,8 +220,8 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 	if err := p.inbox.Commit(ctx, updates, next); err != nil {
 		return 0, withStage("commit", err)
 	}
-	if p.logger.Enabled(ctx, slog.LevelDebug) {
-		logging.EmitContext(ctx, p.logger, slog.LevelDebug, logging.MsgTelegramPollCompleted,
+	if log.Enabled(ctx, slog.LevelDebug) {
+		logging.EmitContext(ctx, log, slog.LevelDebug, logging.MsgTelegramPollCompleted,
 			logging.Component("telegram"), logging.Stage("commit"), logging.Count(int64(len(updates))))
 	}
 	return len(updates), nil
@@ -233,6 +251,7 @@ func (p *Poller) ProcessPending(ctx context.Context) error {
 // handler or commits first, after which this reload sees the redacted payload
 // and acknowledges it without dispatch.
 func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
+	log := p.loggerFor(ctx)
 	p.lockDispatch()
 	defer p.unlockDispatch()
 	current, found, err := p.inbox.PendingEntry(ctx, entry.UpdateID)
@@ -246,12 +265,14 @@ func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
 	var update Update
 	if err := json.Unmarshal(entry.Payload, &update); err != nil {
 		// A corrupt payload can never succeed; acknowledge it and keep the
-		// failure visible instead of blocking the whole inbox.
-		p.logger.Error("telegram update unreadable",
-			"stage", "drain",
-			"result", "unreadable",
-			"update_id", entry.UpdateID,
-			"error_class", "invalid_payload")
+		// failure visible instead of blocking the whole inbox. The record is
+		// a bounded stored-payload fault: no update id or raw payload.
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgInternalStorageFault,
+			logging.Component("telegram"),
+			logging.Stage("read"),
+			logging.Operation("decode"),
+			logging.Reason("malformed_payload"),
+			logging.ErrorClass("invalid_response"))
 		reason := "corrupt payload"
 		if err := p.acknowledgeFailure(ctx, entry.UpdateID, reason); err != nil {
 			return err
@@ -265,8 +286,8 @@ func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
 		delete(p.attempts, entry.UpdateID)
 		return nil
 	}
-	if p.logger.Enabled(ctx, slog.LevelDebug) {
-		p.logger.DebugContext(ctx, "telegram update draining", "stage", "drain", "result", "start")
+	if log.Enabled(ctx, slog.LevelDebug) {
+		log.DebugContext(ctx, "telegram update draining", "stage", "drain", "result", "start")
 	}
 	if err := p.handler.Handle(ctx, update); err != nil {
 		p.attempts[entry.UpdateID]++
@@ -276,14 +297,12 @@ func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
 		if attempt < p.maxAttempts {
 			return withStage("drain", err)
 		}
-		dropped := []any{
-			"stage", "drain",
-			"result", "dropped",
-			"update_id", entry.UpdateID,
-			"attempts", attempt,
-		}
-		dropped = append(dropped, logErrorAttrs(err)...)
-		p.logger.Error("telegram update dropped after repeated failures", dropped...)
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgServiceFailed,
+			logging.Component("telegram"),
+			logging.Stage("dispatch"),
+			logging.Operation("dispatch"),
+			logging.ErrorClass(ErrorClass(err)),
+			logging.Attempt(attempt))
 		delete(p.attempts, entry.UpdateID)
 		if err := p.acknowledgeFailure(ctx, entry.UpdateID, "handler failed: "+errorClass(err)); err != nil {
 			return err
@@ -294,10 +313,38 @@ func (p *Poller) processEntry(ctx context.Context, entry InboxEntry) error {
 	if err := p.inbox.MarkProcessed(ctx, entry.UpdateID); err != nil {
 		return withUpdateStage(ackStage, entry.UpdateID, err)
 	}
-	if p.logger.Enabled(ctx, slog.LevelDebug) {
-		p.logger.DebugContext(ctx, "telegram update processed", "stage", "drain", "result", "ok")
+	if log.Enabled(ctx, slog.LevelDebug) {
+		log.DebugContext(ctx, "telegram update processed", "stage", "drain", "result", "ok")
 	}
 	return nil
+}
+
+// recordLoopFailure writes one bounded record for a poll-loop failure the loop
+// owns. Inbox and offset storage stages are reported as internal storage
+// faults; a dispatch failure is reported as a service failure. The update id,
+// raw error text, and unbounded stage strings never reach the record.
+func (p *Poller) recordLoopFailure(ctx context.Context, err error) {
+	log := p.loggerFor(ctx)
+	stage := errorStage(err)
+	closedStage, closedOperation := "poll", "poll"
+	switch stage {
+	case "commit", "ack":
+		closedStage, closedOperation = "commit", "commit"
+	case "inbox", "offset":
+		closedStage, closedOperation = "query", "query"
+	case "drain":
+		logging.EmitContext(ctx, log, slog.LevelWarn, logging.MsgServiceFailed,
+			logging.Component("telegram"),
+			logging.Stage("dispatch"),
+			logging.Operation("dispatch"),
+			logging.ErrorClass(ErrorClass(err)))
+		return
+	}
+	logging.EmitContext(ctx, log, slog.LevelError, logging.MsgInternalStorageFault,
+		logging.Component("telegram"),
+		logging.Stage(closedStage),
+		logging.Operation(closedOperation),
+		logging.ErrorClass(ErrorClass(err)))
 }
 
 // lockDispatch takes the shared deletion lock when one is configured.

@@ -40,6 +40,7 @@ const (
 	EnvGlobalSendPerSec   = "ENERGYMK_GLOBAL_SEND_PER_SEC"
 	EnvChatSendPerSec     = "ENERGYMK_CHAT_SEND_PER_SEC"
 	EnvLogLevel           = "ENERGYMK_LOG_LEVEL"
+	EnvLogFormat          = "ENERGYMK_LOG_FORMAT"
 )
 
 // AdminTransport selects how the administration console is reached.
@@ -88,6 +89,14 @@ type Config struct {
 	GlobalSendPerSec   int
 	ChatSendPerSec     int
 	LogLevel           string
+	LogFormat          string
+}
+
+// Logging is the shared logging-only configuration. It never requires bot
+// secrets, so the operator CLI and the service normalize the same settings.
+type Logging struct {
+	Level  string
+	Format string
 }
 
 // Defaults applied when a variable is unset.
@@ -106,6 +115,7 @@ const (
 	defaultGlobalSendPerSec   = 25
 	defaultChatSendPerSec     = 1
 	defaultLogLevel           = "info"
+	defaultLogFormat          = "json"
 	defaultOfficialBaseURL    = "https://off.energy.mk.ua"
 	defaultMiyinvertorBaseURL = "https://miyinvertor.com.ua"
 	// Telegram's documented global ceiling is 30 messages per second.
@@ -147,6 +157,7 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 		AggregateRetention: loader.duration(EnvAggregateRetention, defaultAggregateRetention),
 		MinAggregateGroup:  loader.integer(EnvMinAggregateGroup, defaultMinAggregateGroup, 2, 1_000_000),
 		LogLevel:           loader.logLevel(),
+		LogFormat:          loader.logFormat(),
 	}
 
 	cfg.AdminTransport = loader.adminTransport()
@@ -175,6 +186,24 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 type Freshness struct {
 	FetchRecency      time.Duration
 	MaxPublicationAge time.Duration
+}
+
+// LoadLogging reads the shared logging settings from the process environment.
+func LoadLogging() (Logging, error) { return LoadLoggingFrom(os.LookupEnv) }
+
+// LoadLoggingFrom reads the logging settings used by both the service and the
+// operator CLI. It reads only ENERGYMK_LOG_LEVEL and ENERGYMK_LOG_FORMAT, so
+// it never requires bot secrets. Unset or blank values mean info and json.
+func LoadLoggingFrom(lookup LookupFunc) (Logging, error) {
+	if lookup == nil {
+		lookup = func(string) (string, bool) { return "", false }
+	}
+	loader := &loader{lookup: lookup}
+	out := Logging{Level: loader.logLevel(), Format: loader.logFormat()}
+	if len(loader.errs) > 0 {
+		return Logging{}, errors.Join(loader.errs...)
+	}
+	return out, nil
 }
 
 // LoadFreshness reads the deployment freshness thresholds from the process
@@ -287,10 +316,26 @@ func (l *loader) logLevel() string {
 		return defaultLogLevel
 	}
 	switch raw {
-	case "debug", "info", "warn", "error":
+	case "trace", "debug", "info", "warn", "error":
 		return raw
 	default:
-		l.add(EnvLogLevel, "must be one of debug, info, warn, error")
+		l.add(EnvLogLevel, "must be one of trace, debug, info, warn, error")
+		return ""
+	}
+}
+
+// logFormat accepts only the two standard slog encodings. Format controls
+// encoding only; it never changes record visibility.
+func (l *loader) logFormat() string {
+	raw := strings.ToLower(strings.TrimSpace(l.raw(EnvLogFormat)))
+	if raw == "" {
+		return defaultLogFormat
+	}
+	switch raw {
+	case "json", "text":
+		return raw
+	default:
+		l.add(EnvLogFormat, "must be one of json, text")
 		return ""
 	}
 }

@@ -89,36 +89,86 @@ VALUES ('sup-snapshot','miyinvertor','mykolaiv','mykolaivoblenergo','1.1','2026-
 	}
 
 	records := decodeDiagnosticRecords(t, &buf)
-	if len(records) != 2 {
-		t.Fatalf("production log records = %d, want only the two diagnostics: %v", len(records), records)
+	// One cancellation per decision: the superseded predecessor plus each of
+	// the two cancelled frozen successors. The partial-group summary is the
+	// fourth record.
+	if len(records) != 4 {
+		t.Fatalf("production log records = %d, want predecessor, two successor cancellations and one partial-group record: %v", len(records), records)
 	}
-	byMessage := map[string]map[string]any{}
+	wantIDs := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		wantIDs[store.NotificationDeliveryCorrelation(part.DeliveryID)] = struct{}{}
+	}
+	seenIDs := make(map[string]struct{}, len(parts))
+	var (
+		cancellations []map[string]any
+		origin        map[string]any
+		successors    map[string]any
+	)
 	for _, record := range records {
-		message, ok := record["msg"].(string)
-		if !ok {
-			t.Fatalf("record without message: %v", record)
-		}
-		if _, duplicate := byMessage[message]; duplicate {
-			t.Fatalf("duplicate diagnostic %q: %v", message, record)
-		}
 		if record["level"] != "INFO" {
-			t.Fatalf("diagnostic %q level = %v, want INFO", message, record["level"])
+			t.Fatalf("diagnostic level = %v, want INFO: %v", record["level"], record)
 		}
-		byMessage[message] = record
+		switch record["msg"] {
+		case logging.MsgDeliveryCancellation:
+			cancellations = append(cancellations, record)
+			deliveryID, ok := record["delivery_id"].(string)
+			if !ok || !deliveryIDPattern.MatchString(deliveryID) {
+				t.Fatalf("cancellation delivery_id = %v, want opaque 32-hex identifier", record["delivery_id"])
+			}
+			if _, duplicate := seenIDs[deliveryID]; duplicate {
+				t.Fatalf("duplicate cancellation delivery_id %s: %v", deliveryID, record)
+			}
+			seenIDs[deliveryID] = struct{}{}
+		case logging.MsgFrozenSuccessorsCancelled:
+			if successors != nil {
+				t.Fatalf("duplicate partial-group record: %v", record)
+			}
+			successors = record
+		default:
+			t.Fatalf("unexpected diagnostic %q: %v", record["msg"], record)
+		}
 	}
-	cancellation := byMessage[logging.MsgDeliveryCancellation]
-	if cancellation == nil {
+	if len(cancellations) != 3 {
+		t.Fatalf("cancellations = %d, want predecessor plus two successors: %v", len(cancellations), cancellations)
+	}
+	successorCancellations := 0
+	for _, record := range cancellations {
+		if record["delivery_state"] != "cancelled" || record["kind"] != "tomorrow_publication" {
+			t.Fatalf("cancellation record = %v", record)
+		}
+		switch record["reason"] {
+		case "publication_superseded":
+			if origin != nil {
+				t.Fatalf("duplicate supersession record: %v", record)
+			}
+			origin = record
+		case "predecessor_terminal":
+			if record["reason_code"] != "predecessor_terminal" {
+				t.Fatalf("successor record = %v", record)
+			}
+			successorCancellations++
+		default:
+			t.Fatalf("unexpected cancellation reason: %v", record)
+		}
+	}
+	if origin == nil {
 		t.Fatalf("missing supersession record: %v", records)
 	}
-	if cancellation["reason"] != "publication_superseded" ||
-		cancellation["delivery_state"] != "cancelled" || cancellation["kind"] != "tomorrow_publication" {
-		t.Fatalf("supersession record = %v", cancellation)
+	if origin["delivery_id"] != store.NotificationDeliveryCorrelation(parts[0].DeliveryID) {
+		t.Fatalf("supersession record delivery_id = %v, want the frozen predecessor", origin["delivery_id"])
 	}
-	deliveryID, ok := cancellation["delivery_id"].(string)
-	if !ok || !deliveryIDPattern.MatchString(deliveryID) {
-		t.Fatalf("supersession record delivery_id = %v, want opaque 32-hex identifier", cancellation["delivery_id"])
+	if successorCancellations != 2 {
+		t.Fatalf("successor cancellations = %d, want 2: %v", successorCancellations, cancellations)
 	}
-	successors := byMessage[logging.MsgFrozenSuccessorsCancelled]
+	if len(seenIDs) != len(wantIDs) {
+		t.Fatalf("cancellation identities = %d, want %d: %v", len(seenIDs), len(wantIDs), records)
+	}
+	for id := range wantIDs {
+		if _, ok := seenIDs[id]; !ok {
+			t.Fatalf("missing cancellation for frozen part %s: %v", id, records)
+		}
+	}
 	if successors == nil {
 		t.Fatalf("missing partial-group record: %v", records)
 	}
@@ -126,7 +176,7 @@ VALUES ('sup-snapshot','miyinvertor','mykolaiv','mykolaivoblenergo','1.1','2026-
 		successors["kind"] != "tomorrow_publication" || successors["cancelled"] != float64(2) {
 		t.Fatalf("partial-group record = %v", successors)
 	}
-	for _, record := range []map[string]any{cancellation, successors} {
+	for _, record := range append(cancellations, successors) {
 		for _, key := range []string{"group", "intent_key", "text", "profile_id", "user_id", "chat_id"} {
 			if _, present := record[key]; present {
 				t.Fatalf("diagnostic exposes %q: %v", key, record)

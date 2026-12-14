@@ -158,8 +158,9 @@ func validForwardedID(raw string) bool {
 	for _, r := range raw {
 		switch {
 		case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
-		case r == '-' || r == '_':
 		default:
+			// Separators belong to dedup and frozen group keys, never to an
+			// opaque delivery identity.
 			return false
 		}
 	}
@@ -373,7 +374,7 @@ func (h *deliveryDiagnosticsHandler) Handle(ctx context.Context, record slog.Rec
 		)
 		decision.appendTo(&forward)
 	case logging.MsgCleanupFailed:
-		if !idOK ||
+		if !idOK || !validForwardedID(deliveryID) ||
 			!(deliveryBool(deliveryTerminalClasses, class) || deliveryBool(deliveryCleanupClasses, class)) ||
 			reason != "cleanup_failed" {
 			return nil

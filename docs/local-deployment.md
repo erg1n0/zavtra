@@ -445,6 +445,66 @@ start the services only after the cause is understood and the operator approves.
 Never write passwords, hashes, tokens, TOTP secrets, or recovery codes into
 this file, logs, shell history, or reports.
 
+## Persistent private-trial logging profile (separately authorized)
+
+This profile keeps the bot at DEBUG/JSON in durable configuration while
+routing its diagnostics to journald. It is prepared offline only:
+`deploy/trial-logging.env.example` supplies the two entries to merge privately
+into `/opt/deploy/energy-mk/.env`, and `deploy/trial-logging.override.yml`
+supplies the bot-only journald driver. Do not export the settings from a shell,
+add application log files, or replace unrelated entries. Production remains
+INFO/JSON.
+
+Every bot create, recreate, update or recovery while the profile is active must
+name both Compose files; never use the base-only `deploy/update-bot.sh` or its
+printed rollback command during the trial:
+
+```sh
+cd deploy
+podman compose --env-file /opt/deploy/energy-mk/.env \
+  -f docker-compose.yml -f trial-logging.override.yml \
+  up -d --no-build --no-deps --force-recreate bot
+```
+
+Then refresh the proxy so nginx resolves the recreated bot. Admission of the
+profile, every live activation/recreation/restart and any reversal require
+separate explicit authorization; documenting or preparing it is not an apply
+action.
+
+Before activation, and again after each creation, verify an approved-only
+reader roster for current and rotated records, including groups, ACLs, runtime
+access and forwarding destinations: only the dedicated deployment account,
+explicitly approved Energy-MK operations staff and trusted host administrators
+may read them. Unknown or excessive access blocks acceptance without changing
+host permissions. Verify finite effective journal policy too:
+`SystemMaxUse` at most 256 MiB, `SystemMaxFileSize` at most 16 MiB,
+`MaxRetentionSec` positive and at most seven days, plus a verified finite
+equivalent production policy. Missing or incompatible evidence blocks
+activation; do not tune the host automatically. Privately save the exact prior
+environment entries, including absence, modes, ownership and the prior Compose
+selection.
+
+For fresh-instance evidence, record an opaque instance ID and start time,
+assemble the private evidence directory, and run
+`deploy/tools/verify-persistent-trial.sh --evidence DIR`. It rejects
+unauthorized readers, missing/ineffective journald, unbounded or excessive
+limits, stale or malformed records, TRACE, missing DEBUG or an approved
+poll/decision event, failed probes and incomplete restoration, and prints only
+sanitized aggregates. Require an approved JSON DEBUG poll/decision record
+within ten minutes of each start, healthy readiness and certificate-verified
+HTTPS. Do not send test messages. Missing evidence is failure, not permission
+to restart.
+
+An authorized update or recovery retains the trial override until deliberate
+reversal, as shown above, and is followed by the same verification. Deliberate
+reversal restores the exact saved environment entries and prior Compose
+selection, recreates from the pinned compatible definition, and verifies the
+normalized effective settings against the prior policy plus health, readiness,
+HTTPS and fresh evidence. Do not restore data, apply an ad-hoc migration,
+delete volumes or replace data as a reversal step. On failure, keep the
+protected recovery state and stop. Offline checks:
+`deploy/tools/persistent-trial-test.sh`.
+
 ## Guarded debug trial script
 
 `deploy/debug-trial.sh` performs an operator-controlled debug-log trial. It

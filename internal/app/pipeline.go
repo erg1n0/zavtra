@@ -49,11 +49,11 @@ const (
 // delivery, and Telegram surfaces.
 type PipelineDeps struct {
 	DispatchLock sync.Locker
-	Config     config.Config
-	DB         *sql.DB
-	Clock      clock.Clock
-	HTTPClient *http.Client
-	Logger     *slog.Logger
+	Config       config.Config
+	DB           *sql.DB
+	Clock        clock.Clock
+	HTTPClient   *http.Client
+	Logger       *slog.Logger
 }
 
 // Pipeline owns the wired dependencies for one running bot process.
@@ -341,10 +341,11 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 			log:         logger,
 			diagnostics: diagnostics,
 		},
-		Logger: deliveryLogger,
-		Config: deliveryConfig,
-		Pacer:  pacer,
-		Owner:  "energy-mk",
+		Logger:      deliveryLogger,
+		Diagnostics: logger,
+		Config:      deliveryConfig,
+		Pacer:       pacer,
+		Owner:       "energy-mk",
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build delivery outbox: %w", err)
@@ -364,10 +365,10 @@ func NewPipeline(ctx context.Context, d PipelineDeps) (*Pipeline, error) {
 
 	updates, err := telegram.NewPoller(telegram.PollerOptions{
 		DispatchLock: d.DispatchLock,
-		API:     api,
-		Inbox:   inbox,
-		Handler: router,
-		Logger:  logger,
+		API:          api,
+		Inbox:        inbox,
+		Handler:      router,
+		Logger:       logger,
 	})
 	if err != nil {
 		return nil, fmt.Errorf("app: build telegram poller: %w", err)
@@ -2640,10 +2641,10 @@ func deliveryScheduleStatusIcon(view status.NowView, trust status.Trust) string 
 // --- Telegram adapters -------------------------------------------------------
 
 type telegramProfiles struct {
-	service *profile.Service
-	privacy *privacy.Service
-	db      *sql.DB
-	tx      *sql.Tx
+	service  *profile.Service
+	privacy  *privacy.Service
+	db       *sql.DB
+	tx       *sql.Tx
 	reengage func(context.Context, identity.UserID) error
 }
 

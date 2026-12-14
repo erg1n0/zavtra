@@ -160,7 +160,7 @@ func (c *Client) Fetch(ctx context.Context, region model.RegionID) (Payload, err
 	var lastErr error
 	attempts := 2
 	for attempt := 1; attempt <= attempts; attempt++ {
-		payload, err, retryable := c.attempt(ctx, endpoint, region)
+		payload, err, retryable := c.attempt(ctx, endpoint, region, attempt == attempts)
 		if err == nil {
 			return payload, nil
 		}
@@ -176,7 +176,11 @@ func (c *Client) Fetch(ctx context.Context, region model.RegionID) (Payload, err
 	return Payload{}, apperr.WrapSource(string(SourceID), string(region), "fetch", lastErr)
 }
 
-func (c *Client) attempt(ctx context.Context, endpoint string, region model.RegionID) (Payload, error, bool) {
+// attempt performs one HTTP attempt. terminal marks the last attempt of a
+// fetch round: a retryable failure is a degraded WARN while a retry remains,
+// but the same failure on the final attempt is a confirmed ERROR because no
+// retry will follow.
+func (c *Client) attempt(ctx context.Context, endpoint string, region model.RegionID, terminal bool) (Payload, error, bool) {
 	observation := source.NewAttemptObservation()
 	attemptCtx, cancel := context.WithTimeout(ctx, c.timeout)
 	defer cancel()
@@ -218,7 +222,7 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 			retryable = false
 		}
 		if !source.CallerCanceled(ctx) {
-			source.EmitOutboundFailure(c.logger, retryable, observation, http.MethodGet, "transport", 0, cause, c.attemptFields(region)...)
+			source.EmitOutboundFailure(c.logger, retryable && !terminal, observation, http.MethodGet, "transport", 0, cause, c.attemptFields(region)...)
 		}
 		if ctxErr := ctx.Err(); ctxErr != nil {
 			return Payload{}, ctxErr, false
@@ -235,7 +239,7 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 		facts.Class = "status"
 		facts.Bytes, _ = io.Copy(io.Discard, io.LimitReader(response.Body, c.maxBody))
 		statusErr := fmt.Errorf("%w: http status %d", apperr.ErrSourceUnavailable, response.StatusCode)
-		source.EmitOutboundFailure(c.logger, true, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields(region)...)
+		source.EmitOutboundFailure(c.logger, !terminal, observation, http.MethodGet, "status", response.StatusCode, statusErr, c.attemptFields(region)...)
 		return Payload{}, statusErr, true
 	}
 	if response.StatusCode < 200 || response.StatusCode >= 300 {
@@ -254,7 +258,7 @@ func (c *Client) attempt(ctx context.Context, endpoint string, region model.Regi
 			facts.Class = "cancelled"
 		}
 		if !source.CallerCanceled(ctx) {
-			source.EmitOutboundFailure(c.logger, true, observation, http.MethodGet, "read", response.StatusCode, err, c.attemptFields(region)...)
+			source.EmitOutboundFailure(c.logger, !terminal, observation, http.MethodGet, "read", response.StatusCode, err, c.attemptFields(region)...)
 		}
 		return Payload{}, err, true
 	}

@@ -1,15 +1,19 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"io"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
+
+	"energy-mk/internal/logging"
 
 	turso "turso.tech/database/tursogo"
 )
@@ -180,9 +184,14 @@ func (c *auditConn) Prepare(query string) (driver.Stmt, error) {
 // connection-scoped PRAGMA query_only=1; no write probe, WAL pragma, or
 // migration statement may appear on the preview connection.
 func TestOpenReadOnlyConnectionStatementAudit(t *testing.T) {
-	ctx := context.Background()
+	var buf bytes.Buffer
+	logWriter, err := logging.New(&buf, "debug")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := logging.WithLogger(context.Background(), logWriter)
 	path := filepath.Join(t.TempDir(), "audited.db")
-	db, err := Open(ctx, path)
+	db, err := Open(ctx, path, WithLogger(logWriter))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -193,6 +202,10 @@ func TestOpenReadOnlyConnectionStatementAudit(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	if !strings.Contains(buf.String(), `"operation":"open"`) {
+		t.Fatal("no writer initialization")
+	}
+	buf.Reset()
 	var log []string
 	base, err := turso.NewConnector(path + "?_busy_timeout=5000")
 	if err != nil {
@@ -220,9 +233,13 @@ func TestOpenReadOnlyConnectionStatementAudit(t *testing.T) {
 		t.Fatalf("post-read check: %v", err)
 	}
 
+	var event map[string]any
+	if err := json.Unmarshal(buf.Bytes(), &event); err != nil || event["operation"] != "preview" || event["stage"] != "verify" || event["duration_ms"] == nil || event["wait_ms"] == nil || event["scanned"] != nil {
+		t.Fatalf("preview summary: %v, %v", event, err)
+	}
 	pragmaCount := 0
-	if len(log) < 4 {
-		t.Fatalf("audit recorded only %d statements: %q", len(log), log)
+	if len(log) != 5 {
+		t.Fatalf("audit recorded %d statements, want 5", len(log))
 	}
 	for _, query := range log {
 		lower := strings.ToLower(strings.TrimSpace(query))

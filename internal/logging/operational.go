@@ -85,7 +85,11 @@ const (
 	MsgSchedulerLeaseFailed = "scheduler lease failed"
 	// MsgServiceFailed reports a failing service runtime boundary such as the
 	// HTTP server or a stopped pipeline component.
-	MsgServiceFailed                 = "service failed"
+	MsgServiceFailed = "service failed"
+	// MsgHTTPServerError reports one standard library HTTP server error. The
+	// adapter records it at DEBUG because net/http reports benign second
+	// response writes and TLS noise there as well as genuine faults.
+	MsgHTTPServerError               = "http server error"
 	MsgServiceStarted                = "service started"
 	MsgServiceStopped                = "service stopped"
 	MsgSourceDecision                = "source decision"
@@ -133,7 +137,7 @@ var operationalMessages = stringSet(
 var routineDebugMessages = stringSet(
 	MsgSourceDecision, MsgScheduleRevision, MsgTelegramPollCompleted,
 	MsgJobRoundCompleted, MsgAlertEvaluationSummary, MsgRetentionSummary,
-	MsgStoreOpenSummary,
+	MsgStoreOpenSummary, MsgHTTPServerError,
 )
 
 // Attribute keys of the operational allowlist.
@@ -200,7 +204,7 @@ var errorClassValues = stringSet(
 	"payload_incompatible", "unmapped_queue", "region_unsupported",
 	"lookup_unsupported", "unauthorized", "rate_limited", "recipient_blocked",
 	"expired_intent", "refresh_conflict", "lease_lost", "source", "delivery",
-	"internal",
+	"internal", "busy",
 	// internal/telegram diagnostics vocabulary.
 	"dns", "connect", "tls", "timeout", "read_write", "invalid_response",
 	"telegram_api", "other",

@@ -281,13 +281,19 @@ type LeaseOwner interface {
 
 // runJob runs one round of spec and logs its outcome once.
 func (s *Scheduler) runJob(ctx context.Context, spec jobSpec) {
-	defer logging.Recover(s.log, s.health, spec.component)
-
 	cycle := Cycle{
 		JobID:     spec.lease + "-" + logging.NewID(),
 		Lease:     spec.lease,
 		StartedAt: s.clk.Now().UTC(),
 	}
+	// One trusted scope per scheduled round: the scheduler-generated job id is
+	// reused by nested work, and one trace id covers the multi-step round
+	// regardless of threshold. Recovery uses the same derived logger.
+	scope := logging.Scope{JobID: cycle.JobID, TraceID: logging.NewID()}
+	jobLog := scope.Logger(s.log)
+	ctx = logging.WithLogger(logging.WithScope(ctx, scope), jobLog)
+	defer logging.Recover(jobLog, s.health, spec.component)
+
 	log := logging.WithJob(s.log, cycle.JobID)
 	started := time.Now()
 

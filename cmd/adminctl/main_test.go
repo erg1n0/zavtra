@@ -13,6 +13,7 @@ import (
 	"energy-mk/internal/auth"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/config"
+	"energy-mk/internal/logging"
 	"energy-mk/internal/store"
 )
 
@@ -73,6 +74,70 @@ func TestBootstrapOpensMigratedDatabaseAndCallsHook(t *testing.T) {
 	}
 	if migrations == 0 {
 		t.Fatal("hook received an unmigrated database")
+	}
+}
+
+func TestBootstrapContextAndStoreOpenCarryConfiguredLogger(t *testing.T) {
+	env := map[string]string{
+		config.EnvDBPath:   filepath.Join(t.TempDir(), "admin.db"),
+		config.EnvLogLevel: "debug",
+	}
+	var hookCtx context.Context
+	hook := func(ctx context.Context, _ *sql.DB, _ string) error {
+		hookCtx = ctx
+		return nil
+	}
+	var stderr strings.Builder
+	code := run(context.Background(), []string{"bootstrap", "-username", "operator"}, lookup(env),
+		strings.NewReader(""), &strings.Builder{}, &stderr, Dependencies{Bootstrap: hook})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	if hookCtx == nil {
+		t.Fatal("bootstrap hook did not receive a context")
+	}
+	log := logging.PersistenceLogger(hookCtx, nil)
+	if log == nil {
+		t.Fatal("bootstrap context lacks the configured logger")
+	}
+	log.DebugContext(hookCtx, "admin-context-logger-canary", "component", "test")
+	if !strings.Contains(stderr.String(), "admin-context-logger-canary") {
+		t.Fatalf("hook logger does not target the configured stream: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "database initialization") {
+		t.Fatalf("store.Open was not wired with the configured logger: %q", stderr.String())
+	}
+}
+
+func TestPasswordContextCarriesConfiguredLogger(t *testing.T) {
+	env := map[string]string{
+		config.EnvDBPath:   filepath.Join(t.TempDir(), "admin.db"),
+		config.EnvLogLevel: "debug",
+	}
+	var hookCtx context.Context
+	hook := func(ctx context.Context, _ *sql.DB, _ string, _ io.Reader, _ io.Writer) error {
+		hookCtx = ctx
+		return nil
+	}
+	var stderr strings.Builder
+	code := run(context.Background(), []string{"password", "-username", "operator"}, lookup(env),
+		strings.NewReader(""), &strings.Builder{}, &stderr, Dependencies{ResetPassword: hook})
+	if code != 0 {
+		t.Fatalf("exit = %d, want 0; stderr = %q", code, stderr.String())
+	}
+	if hookCtx == nil {
+		t.Fatal("password hook did not receive a context")
+	}
+	log := logging.PersistenceLogger(hookCtx, nil)
+	if log == nil {
+		t.Fatal("password context lacks the configured logger")
+	}
+	log.DebugContext(hookCtx, "admin-context-logger-canary", "component", "test")
+	if !strings.Contains(stderr.String(), "admin-context-logger-canary") {
+		t.Fatalf("hook logger does not target the configured stream: %q", stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "database initialization") {
+		t.Fatalf("store.Open was not wired with the configured logger: %q", stderr.String())
 	}
 }
 
@@ -267,8 +332,11 @@ func TestPasswordPreconditionFailureLeavesStateUntouched(t *testing.T) {
 	if code != 1 {
 		t.Fatalf("exit = %d, want 1", code)
 	}
-	if !strings.Contains(stderr.String(), "backup verification failed") {
-		t.Fatalf("stderr = %q, want the redacted precondition failure", stderr.String())
+	if !strings.Contains(stderr.String(), "password reset failed") {
+		t.Fatalf("stderr = %q, want the fixed failure message", stderr.String())
+	}
+	if strings.Contains(stderr.String(), "backup verification failed") {
+		t.Fatalf("stderr echoed the raw precondition error: %q", stderr.String())
 	}
 	if strings.Contains(stdout.String()+stderr.String(), cliNewPassword) {
 		t.Fatal("output leaks the new password")

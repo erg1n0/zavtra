@@ -12,6 +12,12 @@ import (
 	"energy-mk/internal/logging"
 )
 
+// Upgrade fixtures apply individual units to reproduce historical schemas.
+func applyMigration(ctx context.Context, db *sql.DB, version, body string) error {
+	var pass migrationPass
+	return pass.applyMigration(ctx, db, version, body)
+}
+
 func TestOpenReportsEmbeddedMigrationScanAtDebug(t *testing.T) {
 	entries, err := migrations.ReadDir("migrations")
 	if err != nil {
@@ -24,12 +30,47 @@ func TestOpenReportsEmbeddedMigrationScanAtDebug(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
-	var record map[string]any
-	if err := json.Unmarshal(output.Bytes(), &record); err != nil {
-		t.Fatalf("summary: %q: %v", output.String(), err)
+	if err := Migrate(context.Background(), db, WithLogger(log)); err != nil {
+		t.Fatal(err)
 	}
-	if record["msg"] != "storage open summary" || record["level"] != "DEBUG" || record["component"] != "storage" || record["count"] != float64(len(entries)) {
-		t.Fatalf("unexpected summary: %s", output.String())
+	n := float64(len(entries))
+	var passes, committed, skipped int
+	dec := json.NewDecoder(&output)
+	for dec.More() {
+		var record map[string]any
+		if err := dec.Decode(&record); err != nil {
+			t.Fatal(err)
+		}
+		if record["msg"] == "database transaction" {
+			if record["operation"] != "migration" || record["duration_ms"] == nil || record["wait_ms"] != nil {
+				t.Fatalf("migration observation %v", record)
+			}
+			switch record["outcome"] {
+			case "committed":
+				if record["affected_rows"] != nil || passes != 0 {
+					t.Fatalf("unproven migration count or repeated commit: %v", record)
+				}
+				committed++
+			case "skipped":
+				if record["affected_rows"] != float64(0) || record["rollback"] != "rolled_back" || passes != 1 {
+					t.Fatalf("bad migration skip: %v", record)
+				}
+				skipped++
+			}
+		}
+		if record["msg"] != logging.MsgStoreOpenSummary {
+			continue
+		}
+		if passes > 1 || record["scanned"] != n || record["applied"] != n*float64(1-passes) || record["skipped"] != n*float64(passes) || record["duration_ms"] == nil || record["outcome"] != "success" || record["component"] != "storage" {
+			t.Fatalf("unexpected pass %d: %v", passes, record)
+		}
+		passes++
+	}
+	if committed != len(entries) || skipped != len(entries) {
+		t.Fatalf("migration units committed=%d skipped=%d", committed, skipped)
+	}
+	if passes != 2 {
+		t.Fatalf("migration passes: %d", passes)
 	}
 }
 
@@ -57,15 +98,31 @@ func TestOpenMigrationFailureDoesNotReportSuccess(t *testing.T) {
 
 	decoder := json.NewDecoder(&output)
 	var records []map[string]any
+	var summaries, failed int
 	for decoder.More() {
 		var record map[string]any
 		if err := decoder.Decode(&record); err != nil {
 			t.Fatal(err)
 		}
 		if record["msg"] == logging.MsgStoreOpenSummary {
-			t.Fatal("failed migration emitted a success summary")
+			summaries++
+			if record["outcome"] != "failed" || record["applied"] != float64(0) || record["scanned"] != float64(1) {
+				t.Fatalf("unexpected failure summary %v", record)
+			}
+		} else if record["msg"] == "database transaction" {
+			if record["stage"] != "migrate" || record["outcome"] != "failed" || record["rollback"] != "rolled_back" {
+				t.Fatalf("bad failed unit: %v", record)
+			}
+			failed++
+		} else if record["level"] != "DEBUG" {
+			records = append(records, record)
 		}
-		records = append(records, record)
+	}
+	if failed != 1 {
+		t.Fatalf("failed unit count %d", failed)
+	}
+	if summaries != 1 {
+		t.Fatalf("failure summaries: %d", summaries)
 	}
 	if len(records) != 1 || records[0]["msg"] != logging.MsgInternalStorageFault ||
 		records[0]["level"] != "ERROR" || records[0]["stage"] != "migrate" ||

@@ -338,6 +338,90 @@ func TestSchedulerRecoversPanicAndKeepsRunning(t *testing.T) {
 	}
 }
 
+// panicOnceJob panics on its first round and succeeds afterwards, so a later
+// healthy round can be checked against the sticky degradation contract.
+type panicOnceJob struct {
+	inner    *recorder
+	mu       sync.Mutex
+	panicked bool
+}
+
+func (j *panicOnceJob) Run(ctx context.Context, cycle scheduler.Cycle) error {
+	j.mu.Lock()
+	first := !j.panicked
+	j.panicked = true
+	j.mu.Unlock()
+	if first {
+		panic("sticky probe with SECRET-WORKER-VALUE")
+	}
+	return j.inner.Run(ctx, cycle)
+}
+
+func TestSchedulerRecoveredPanicStaysDegradedAcrossHealthyRounds(t *testing.T) {
+	fake := clock.NewFakeClock(time.Now().UTC().Truncate(time.Second))
+	inner := newRecorder()
+	job := &panicOnceJob{inner: inner}
+	buf, logger := newLogger(t)
+	health := logging.NewHealth()
+	sched, err := scheduler.New(scheduler.Options{
+		DB:           openDB(t),
+		Poller:       job,
+		PollInterval: 5 * time.Minute,
+		Owner:        "sticky-owner",
+		Logger:       logger,
+		Health:       health,
+		Clock:        fake,
+		Timers:       fake,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- sched.Run(ctx) }()
+
+	deadline := time.After(5 * time.Second)
+	for health.Healthy() {
+		select {
+		case <-deadline:
+			t.Fatal("poller stayed healthy after recovered panic")
+		case <-time.After(5 * time.Millisecond):
+		}
+	}
+
+	// The next cadence runs a successful round. Degradation must remain sticky.
+	fake.Advance(5 * time.Minute)
+	inner.wait(t, 1)
+	if health.Healthy() {
+		t.Fatal("a later successful round cleared the sticky degradation")
+	}
+	states := health.Degraded()
+	if len(states) != 1 || states[0].Component != logging.ComponentPoller || states[0].Reason != "panic:string" {
+		t.Fatalf("degraded states = %+v, want sticky poller panic:string", states)
+	}
+
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatalf("Run returned error: %v", err)
+	}
+
+	var panics int
+	for _, entry := range decodeLog(t, buf) {
+		if entry["msg"] == logging.MsgPanicRecovered {
+			panics++
+			if entry[logging.AttrComponent] != logging.ComponentPoller {
+				t.Fatalf("panic entry component = %v", entry[logging.AttrComponent])
+			}
+		}
+	}
+	if panics != 1 {
+		t.Fatalf("panic log entries = %d, want exactly one", panics)
+	}
+	if strings.Contains(buf.String(), "SECRET-WORKER-VALUE") {
+		t.Fatalf("raw panic value leaked: %s", buf.String())
+	}
+}
+
 func TestSchedulerShutdownIsGracefulAndNotLoggedAsError(t *testing.T) {
 	fake := clock.NewFakeClock(time.Now().UTC().Truncate(time.Second))
 	poller, evaluator := newRecorder(), newRecorder()
@@ -381,7 +465,7 @@ func TestSchedulerShutdownIsGracefulAndNotLoggedAsError(t *testing.T) {
 	}
 }
 
-func decodeLog(t *testing.T, buf *bytes.Buffer) []map[string]any {
+func decodeLog(t *testing.T, buf interface{ String() string }) []map[string]any {
 	t.Helper()
 	trimmed := strings.TrimSpace(buf.String())
 	if trimmed == "" {

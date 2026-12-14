@@ -1,0 +1,16 @@
+# Persistent private-trial logging override: route bot diagnostics to journald.
+#
+# This file is not a standalone Compose definition. While the trial profile is
+# active, every bot create, recreate, update or recovery must pass it together
+# with the base file:
+#
+#   podman compose --env-file /opt/deploy/energy-mk/.env \
+#     -f docker-compose.yml -f trial-logging.override.yml ...
+#
+# A deliberate, separately authorized reversal restores the saved Compose
+# selection (the base-only definition) instead of using this file. Do not add
+# other settings here; unrelated configuration must remain in the base file.
+services:
+  bot:
+    logging:
+      driver: journald

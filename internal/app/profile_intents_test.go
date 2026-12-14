@@ -365,7 +365,7 @@ func TestProfileCancellationReachesSafeProductionLog(t *testing.T) {
 			f := newIntentFixture(t, nil)
 			logger, logs := captureDeliveryForwarding(t)
 			f.invalidator.log = logger
-			const id = "delivery-private-id"
+			const id = "0123456789abcdef0123456789abcdef"
 			f.insertIntent(t, storedIntent{id: "private-intent", dedupKey: "private-intent", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
 			f.insertDelivery(t, id, "private-intent", 42, "pending")
 			if err := f.invalidator.Invalidate(context.Background(), 42, tc.change); err != nil {
@@ -402,7 +402,7 @@ func TestCatalogueReasonsReachSafeProductionLog(t *testing.T) {
 		}
 		reasons = append(reasons, reason)
 		delivery.EmitCommittedDecisions(context.Background(), logger, nil, []store.TerminalChange{{
-			DeliveryID: "safe-delivery-id", State: "cancelled", Reason: store.ReasonCode(reason),
+			DeliveryID: "fedcba9876543210fedcba9876543210", State: "cancelled", Reason: store.ReasonCode(reason),
 			DescriptionVersion: 1, At: intentTestNow,
 		}}, string(alert.KindStart), 0, "", "")
 	}
@@ -454,7 +454,7 @@ func TestProfileOuterTransactionCommitRollbackAndDispatch(t *testing.T) {
 					kind = string(alert.KindStart)
 				}
 				f.insertIntent(t, storedIntent{id: id, dedupKey: id, profileID: f.profileID, kind: kind, payload: prewarningPayload(f.profileID, intentTestNow.Add(time.Hour), intentTestNow.Add(2*time.Hour)), state: "pending", notBefore: intentTestNow.Add(-time.Minute), expiresAt: intentTestNow.Add(2 * time.Hour)})
-				f.insertDelivery(t, "delivery-"+id, id, 42, "pending")
+				f.insertDelivery(t, fmt.Sprintf("%032x", i+1), id, 42, "pending")
 			}
 			ctx := context.Background()
 			tx, err := f.db.BeginTx(ctx, nil)
@@ -484,7 +484,7 @@ func TestProfileOuterTransactionCommitRollbackAndDispatch(t *testing.T) {
 					t.Fatalf("start records=%d, want 50", got)
 				}
 				for i := range 101 {
-					id := fmt.Sprintf("delivery-outer-%03d", i)
+					id := fmt.Sprintf("%032x", i+1)
 					kind := "prewarning"
 					if i%2 == 1 {
 						kind = "start"
@@ -533,18 +533,18 @@ func TestProfileStandaloneClaimedAndExpiredDecisions(t *testing.T) {
 	var logs bytes.Buffer
 	f.invalidator.log = newDeliveryDiagnostics(slog.New(slog.NewTextHandler(&logs, nil)))
 	f.insertIntent(t, storedIntent{id: "quiet", dedupKey: "quiet", profileID: f.profileID, kind: string(alert.KindQuietPrewindow), payload: map[string]string{}, state: "processing", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
-	f.insertDelivery(t, "delivery-quiet", "quiet", 42, "in_flight")
+	f.insertDelivery(t, "5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", "quiet", 42, "in_flight")
 	if err := f.invalidator.Invalidate(context.Background(), 42, profile.ReasonScopeChange); err != nil {
 		t.Fatal(err)
 	}
 	f.insertIntent(t, storedIntent{id: "expired", dedupKey: "expired", profileID: f.profileID, kind: string(alert.KindPrewarning), payload: prewarningPayload(f.profileID, intentTestNow.Add(-time.Minute), intentTestNow.Add(time.Hour)), state: "pending", notBefore: intentTestNow, expiresAt: intentTestNow.Add(time.Hour)})
-	f.insertDelivery(t, "delivery-expired", "expired", 42, "pending")
+	f.insertDelivery(t, "6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b", "expired", 42, "pending")
 	if err := f.invalidator.RescheduleLead(context.Background(), 42, 10, "lead_change"); err != nil {
 		t.Fatal(err)
 	}
 	for _, want := range []struct{ id, kind, reason string }{
-		{"delivery-quiet", "quiet_prewindow", "scope_changed"},
-		{"delivery-expired", "prewarning", "expired"},
+		{"5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a5a", "quiet_prewindow", "scope_changed"},
+		{"6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b6b", "prewarning", "expired"},
 	} {
 		matches := 0
 		for _, line := range strings.Split(logs.String(), "\n") {

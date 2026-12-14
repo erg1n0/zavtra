@@ -22,13 +22,19 @@ import (
 // capture logger so tests can assert the exact operational record surface.
 func newFaultService(t *testing.T) (*auth.Service, *sql.DB, *clock.FakeClock, *bytes.Buffer) {
 	t.Helper()
+	var logs bytes.Buffer
+	service, db, fake := newFaultServiceWithLogger(t, slog.New(slog.NewJSONHandler(&logs, nil)))
+	return service, db, fake, &logs
+}
+
+func newFaultServiceWithLogger(t *testing.T, logger *slog.Logger) (*auth.Service, *sql.DB, *clock.FakeClock) {
+	t.Helper()
 	db, err := store.Open(context.Background(), filepath.Join(t.TempDir(), "auth-faults.db"))
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
 	t.Cleanup(func() { _ = db.Close() })
 	fake := clock.NewFakeClock(testNow)
-	var logs bytes.Buffer
 	service, err := auth.New(auth.Config{
 		DB:                db,
 		Clock:             fake,
@@ -37,12 +43,12 @@ func newFaultService(t *testing.T) (*auth.Service, *sql.DB, *clock.FakeClock, *b
 		Params:            testParams,
 		LockoutThreshold:  3,
 		LockoutDuration:   10 * time.Minute,
-		Logger:            slog.New(slog.NewJSONHandler(&logs, nil)),
+		Logger:            logger,
 	})
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
-	return service, db, fake, &logs
+	return service, db, fake
 }
 
 func provisionAndLogin(t *testing.T, service *auth.Service, fake *clock.FakeClock) auth.LoginResult {
@@ -141,6 +147,44 @@ func TestLogoutAuditFaultLogsOnce(t *testing.T) {
 	requireRecordField(t, record, "error_class", "internal")
 	if strings.Contains(raw, "no such table") {
 		t.Fatalf("raw storage error leaked into the record: %q", raw)
+	}
+}
+
+type failedLogHandler struct{}
+
+func (failedLogHandler) Enabled(context.Context, slog.Level) bool  { return true }
+func (failedLogHandler) Handle(context.Context, slog.Record) error { return errors.New("sink failure") }
+func (h failedLogHandler) WithAttrs([]slog.Attr) slog.Handler      { return h }
+func (h failedLogHandler) WithGroup(string) slog.Handler           { return h }
+
+// Security audit writes and logout rollback must not depend on diagnostic output.
+func TestAuthenticationAuditIndependentOfDiagnosticSink(t *testing.T) {
+	for name, logger := range map[string]*slog.Logger{
+		"normal":     slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil)),
+		"error-only": slog.New(slog.NewJSONHandler(&bytes.Buffer{}, &slog.HandlerOptions{Level: slog.LevelError})),
+		"broken":     slog.New(failedLogHandler{}),
+	} {
+		t.Run(name, func(t *testing.T) {
+			service, db, fake := newFaultServiceWithLogger(t, logger)
+			session := provisionAndLogin(t, service, fake)
+			_, err := service.Authenticate(context.Background(), auth.Credentials{Username: "unknown", Password: []byte("wrong")})
+			if !errors.Is(err, auth.ErrInvalidCredentials) {
+				t.Fatalf("rejection = %v", err)
+			}
+			var count int
+			if err := db.QueryRow(`SELECT COUNT(*) FROM audit_log WHERE action = 'auth.login_failure' AND outcome = 'invalid'`).Scan(&count); err != nil || count != 1 {
+				t.Fatalf("required rejection audit count = %d, error = %v", count, err)
+			}
+			if _, err := db.Exec(`DROP TABLE audit_log`); err != nil {
+				t.Fatal(err)
+			}
+			if err := service.Logout(context.Background(), session.SessionToken); !errors.Is(err, auth.ErrInternalFault) {
+				t.Fatalf("logout audit failure = %v", err)
+			}
+			if _, err := service.ValidateSession(context.Background(), session.SessionToken); err != nil {
+				t.Fatalf("logout audit failure did not preserve session: %v", err)
+			}
+		})
 	}
 }
 

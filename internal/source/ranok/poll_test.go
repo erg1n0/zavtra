@@ -180,6 +180,50 @@ func TestPollRoundIsolatesOneRegionFailure(t *testing.T) {
 	}
 }
 
+// TestPollRoundOwnsEachFailedRegionOnce proves the silent Ranok poller reports
+// a shared source outage once per enabled region at the round boundary: one
+// failure and one degraded health row each, no successful snapshot writes, and
+// no merged cross-region failure. Ranok has no production registry wiring, so
+// this round is the owning boundary.
+func TestPollRoundOwnsEachFailedRegionOnce(t *testing.T) {
+	fixed := time.Date(2026, 11, 17, 8, 10, 0, 0, time.UTC)
+	src := &fakeSource{
+		errs: map[model.RegionID]error{
+			"mykolaiv": apperr.ErrSourceUnavailable,
+			"dnipro":   apperr.ErrSourceUnavailable,
+		},
+		fixed: fixed,
+	}
+	health := newFakeHealthStore()
+	sink := newFakeSink()
+	poller := pollerFor(t, src, trialRegistry(t), health, sink,
+		ranok.WithPollerClock(clock.NewFakeClock(fixed)),
+		ranok.WithObservations(newFakeObservations()),
+	)
+
+	round := poller.Poll(context.Background())
+	if len(round.Results) != 0 || len(round.Failures) != 2 {
+		t.Fatalf("results/failures = %d/%d, want 0/2", len(round.Results), len(round.Failures))
+	}
+	if !errors.Is(round.Err, apperr.ErrSourceUnavailable) {
+		t.Fatalf("round error = %v, want ErrSourceUnavailable", round.Err)
+	}
+	if len(src.fetched) != 2 {
+		t.Fatalf("fetches = %v, want one per enabled region", src.fetched)
+	}
+	for _, failure := range round.Failures {
+		if failure.ErrorClass != "source_unavailable" {
+			t.Fatalf("region %s class = %q, want source_unavailable", failure.Region, failure.ErrorClass)
+		}
+		if _, saved := sink.saved(failure.Region); saved {
+			t.Fatalf("region %s stored a successful refresh on failure", failure.Region)
+		}
+		if got := health.get(failure.Region); got.ConsecutiveFailures != 1 || !got.Stale {
+			t.Fatalf("region %s health = %+v, want one stale failure", failure.Region, got)
+		}
+	}
+}
+
 func TestPollRoundRejectsIncompatiblePayloadAndKeepsHealthDegraded(t *testing.T) {
 	fixed := time.Date(2026, 11, 17, 8, 10, 0, 0, time.UTC)
 	src := &fakeSource{

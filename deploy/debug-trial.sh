@@ -109,6 +109,8 @@ S_PRIOR_LEVEL=
 S_HAS_KEY=0
 RUNNING_LEVEL=
 ENVFILE_LEVEL=
+RUNNING_FORMAT=
+ENVFILE_FORMAT=
 
 log() { printf '%s\n' "$*"; }
 warn() { printf 'WARN: %s\n' "$*" >&2; }
@@ -292,6 +294,14 @@ check_state_file_trust() {
     fail "could not inspect the state file mode: $STATE_FILE"
   [ "$mode" = 600 ] || fail "the state file permissions must be 0600: $STATE_FILE"
 }
+
+# A prior trial that has not been restored is a recovery boundary. Never start
+# a second trial or reinterpret its debug level as an already-debug baseline.
+check_no_pending_trial_state() {
+  if [ -e "$STATE_DIR" ] || [ -L "$STATE_DIR_INPUT" ]; then
+    fail "pending trial restore state exists at $STATE_DIR; use restore or status to preserve recovery access"
+  fi
+}
 # COMPOSE is either a single executable (a test mock) or a command plus
 # arguments such as the default "podman compose". Word splitting is intentional.
 compose() {
@@ -310,10 +320,11 @@ compose_do() {
 }
 
 # --- Resolved configuration parsing (never printed) --------------------------
-# Extract only services.bot.environment.ENERGYMK_LOG_LEVEL from the provider's
-# resolved configuration. Handles both mapping and list environment forms.
-awk_env_level() {
-  "$AWK" -v key=ENERGYMK_LOG_LEVEL '
+# Extract one services.bot.environment key from the provider's resolved
+# configuration. Handles both mapping and list environment forms.
+awk_env_value() {
+  local key=$1
+  "$AWK" -v key="$key" '
     BEGIN { q=sprintf("%c",39); inserv=0; inbot=0; inenv=0; found=0; val="" }
     { line=$0; sub(/\r$/, "", line) }
     line == "services:" { inserv=1; inbot=0; inenv=0; next }
@@ -343,6 +354,9 @@ awk_env_level() {
     END { if (found) printf "1\t%s\n", val }
   '
 }
+
+awk_env_level() { awk_env_value ENERGYMK_LOG_LEVEL; }
+awk_env_format() { awk_env_value ENERGYMK_LOG_FORMAT; }
 
 # Extract the bot service env_file paths from the provider's resolved
 # configuration. podman-compose leaves env_file entries unexpanded, so the
@@ -378,7 +392,8 @@ awk_bot_env_files() {
 # Read one key from an env_file, last occurrence wins. Prints "1<TAB>value"
 # when the key is present (including an empty value) and nothing otherwise.
 env_file_key_value() {
-  "$AWK" -v key=ENERGYMK_LOG_LEVEL '
+  local file=$1 key=$2
+  "$AWK" -v key="$key" '
     BEGIN { q=sprintf("%c",39); seen=0; val="" }
     { line=$0; sub(/\r$/, "", line) }
     line ~ ("^[ \t]*" key "[ \t]*=") {
@@ -389,11 +404,11 @@ env_file_key_value() {
       val=v; seen=1
     }
     END { if (seen) printf "1\t%s\n", val }
-  ' "$1"
+  ' "$file"
 }
 
-env_file_level_from_config() {
-  local config=$1 paths path out raw=
+env_file_key_from_config() {
+  local config=$1 key=$2 paths path out raw=
   paths=$(printf '%s\n' "$config" | awk_bot_env_files) ||
     fail "could not extract the bot env_file entries"
   while IFS= read -r path; do
@@ -403,13 +418,21 @@ env_file_level_from_config() {
       *) path=$DEPLOY_DIR/$path ;;
     esac
     [ -r "$path" ] || fail "compose bot env_file is unreadable: $path"
-    out=$(env_file_key_value "$path") ||
+    out=$(env_file_key_value "$path" "$key") ||
       fail "could not read the compose bot env_file: $path"
     if [ -n "$out" ]; then
       raw=${out#*$'\t'}
     fi
   done <<<"$paths"
   printf '%s\n' "$raw"
+}
+
+env_file_level_from_config() {
+  env_file_key_from_config "$1" ENERGYMK_LOG_LEVEL
+}
+
+env_file_format_from_config() {
+  env_file_key_from_config "$1" ENERGYMK_LOG_FORMAT
 }
 
 awk_bot_image() {
@@ -461,6 +484,22 @@ normalize_level() {
   v=${v%"${v##*[![:space:]]}"}
   v=${v,,}
   printf '%s\n' "${v:-info}"
+}
+
+normalize_format() {
+  local v=${1:-}
+  v=${v#"${v%%[![:space:]]*}"}
+  v=${v%"${v##*[![:space:]]}"}
+  v=${v,,}
+  printf '%s\n' "${v:-json}"
+}
+
+require_valid_format() {
+  local value=${1:-} where=${2:-log format}
+  case $value in
+    json|text) return 0;;
+  esac
+  fail "$where is not one of json or text; the value is withheld"
 }
 
 require_valid_level() {
@@ -527,8 +566,31 @@ read_running_level() {
   printf '%s\n' "$raw"
 }
 
+read_running_format() {
+  local raw=
+  if ! raw=$("$PODMAN" exec "$BOT" printenv ENERGYMK_LOG_FORMAT 2>/dev/null); then
+    raw=
+  fi
+  printf '%s\n' "$raw"
+}
+
+read_running_log_driver() {
+  "$PODMAN" inspect --format '{{.HostConfig.LogConfig.Type}}' "$BOT" 2>/dev/null || true
+}
+
+# The temporary helper is only for its existing JSON-only, non-journald mode.
+# A persistent trial profile uses DEBUG/JSON plus journald and must be operated
+# with the separate durable procedure; a non-JSON sink makes filtered record
+# counting invalid.
+require_temporary_sink() {
+  local driver
+  driver=$(read_running_log_driver)
+  [ "$driver" != journald ] ||
+    fail "the bot uses the persistent trial journald sink; use the persistent profile procedure instead of the temporary helper"
+}
+
 determine_levels() {
-  local config inline raw
+  local config inline raw inline_format raw_format
   config=$(compose_do -f "$COMPOSE_FILE" config) ||
     fail "could not resolve the env-file effective level through the Compose provider"
   inline=$(printf '%s\n' "$config" | awk_env_level) ||
@@ -538,10 +600,25 @@ determine_levels() {
   else
     raw=$(env_file_level_from_config "$config")
   fi
+  inline_format=$(printf '%s\n' "$config" | awk_env_format) ||
+    fail "could not extract the bot log format"
+  if [ -n "$inline_format" ]; then
+    raw_format=${inline_format#*$'\t'}
+  else
+    raw_format=$(env_file_format_from_config "$config")
+  fi
   RUNNING_LEVEL=$(normalize_level "$(read_running_level)")
   ENVFILE_LEVEL=$(normalize_level "$raw")
+  RUNNING_FORMAT=$(normalize_format "$(read_running_format)")
+  ENVFILE_FORMAT=$(normalize_format "$raw_format")
   require_valid_level "$RUNNING_LEVEL" "the running effective log level"
   require_valid_level "$ENVFILE_LEVEL" "the env-file effective log level"
+  require_valid_format "$RUNNING_FORMAT" "the running effective log format"
+  require_valid_format "$ENVFILE_FORMAT" "the env-file effective log format"
+  [ "$RUNNING_FORMAT" = "$ENVFILE_FORMAT" ] ||
+    fail "format drift: running effective format is '$RUNNING_FORMAT' but the env-file effective format is '$ENVFILE_FORMAT'; no mutation performed"
+  [ "$RUNNING_FORMAT" = json ] ||
+    fail "the temporary debug trial requires effective JSON logging (observed '$RUNNING_FORMAT'); no mutation performed"
 }
 
 # --- Container and image helpers --------------------------------------------
@@ -828,6 +905,8 @@ preflight() {
   local config base_config merged_config base_sig merged_sig help count latest_id
 
   require_tools
+  check_no_pending_trial_state
+  require_temporary_sink
   [ -f "$ENV_FILE" ] && [ -r "$ENV_FILE" ] ||
     fail "env file is missing or unreadable: $ENV_FILE"
   [ -n "$TLS_CA" ] && [ -r "$TLS_CA" ] ||
@@ -849,9 +928,6 @@ preflight() {
   [ "$count" -le 1 ] ||
     fail "duplicate ENERGYMK_LOG_LEVEL entries ($count); fix the env file before a trial"
 
-  [ ! -L "$STATE_DIR_INPUT" ] ||
-    fail "the state directory path must not be a symbolic link: $STATE_DIR"
-  [ ! -e "$STATE_DIR" ] || fail "trial state already exists: $STATE_DIR; run restore or status"
   [ ! -e "$OVERRIDE" ] || fail "unexpected Compose override already exists: $OVERRIDE"
 
   step "preflight: container identities"
@@ -932,6 +1008,7 @@ enable() {
   load_state
   [ "$S_STAGE" = ready ] || fail "enable requires stage 'ready' (current: '${S_STAGE:-none}')"
   require_tools
+  require_temporary_sink
   [ -r "$S_SAVED" ] || fail "the saved env-file copy is missing: $S_SAVED"
 
   step "enable: recheck drift and the frozen image"
@@ -1131,6 +1208,8 @@ action_run() {
   fi
 
   require_tools
+  check_no_pending_trial_state
+  require_temporary_sink
   LEVEL_ONLY=1
   determine_levels
   [ "$RUNNING_LEVEL" = "$ENVFILE_LEVEL" ] ||

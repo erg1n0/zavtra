@@ -63,7 +63,7 @@ func assertBoundedProfileFailureLogClass(t *testing.T, h *harness, command, prof
 			t.Fatalf("failure log leaks %q: %q", leaked, line)
 		}
 	}
-	if strings.Contains(h.logs.String(), "telegram command failed") {
+	if strings.Contains(h.logs.String(), "service failed") {
 		t.Fatalf("an isolated profile failure reached the command failure log:\n%s", h.logs.String())
 	}
 }
@@ -212,7 +212,7 @@ func TestMemberLevelProfileFailuresKeepTheExistingErrorReply(t *testing.T) {
 			if len(parts) != 1 || parts[0] != want {
 				t.Fatalf("%s reply = %q, want %q", command, parts, want)
 			}
-			if count := strings.Count(h.logs.String(), "telegram command failed"); count != 1 {
+			if count := strings.Count(h.logs.String(), "service failed"); count != 1 {
 				t.Fatalf("%s logged %d command failures, want 1:\n%s", command, count, h.logs.String())
 			}
 			if _, count := profileFailureLog(t, h.logs.String()); count != 0 {

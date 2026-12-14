@@ -11,6 +11,7 @@ import (
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
 )
 
 const defaultCommandTimeout = 30 * time.Second
@@ -168,12 +169,7 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 			"stage", "dispatch", "result", "accepted", "command", command)
 		parts, err := multi(ctx, *message, args)
 		if err != nil {
-			r.logger.Error("telegram command failed",
-				"stage", "dispatch",
-				"result", "error",
-				"update_id", update.UpdateID,
-				"command", command,
-				"error_class", apperr.Class(err))
+			r.recordCommandFailure(ctx, err)
 			parts = []string{userErrorText(err)}
 		}
 		return r.replyParts(ctx, update.UpdateID, command, message.Chat.ID, parts)
@@ -188,23 +184,28 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 		"stage", "dispatch", "result", "accepted", "command", command)
 	reply, err := handler(ctx, *message, args)
 	if err != nil {
-		r.logger.Error("telegram command failed",
-			"stage", "dispatch",
-			"result", "error",
-			"update_id", update.UpdateID,
-			"command", command,
-			"error_class", apperr.Class(err))
+		r.recordCommandFailure(ctx, err)
 		reply = userErrorText(err)
 	}
 	if strings.TrimSpace(reply) == "" {
 		r.logger.Debug("telegram reply skipped",
 			"stage", "send",
 			"result", "skipped",
-			"update_id", update.UpdateID,
 			"command", command)
 		return nil
 	}
 	return r.reply(ctx, update.UpdateID, command, "", message.Chat.ID, reply)
+}
+
+// recordCommandFailure writes the single bounded record for a command handler
+// failure. The reply stays the existing user-facing text; the record carries
+// the classified error only, never the update id, raw error, or arguments.
+func (r *Router) recordCommandFailure(ctx context.Context, err error) {
+	logging.EmitContext(ctx, r.logger, slog.LevelError, logging.MsgServiceFailed,
+		logging.Component("telegram"),
+		logging.Stage("dispatch"),
+		logging.Operation("dispatch"),
+		logging.ErrorClass(apperr.Class(err)))
 }
 
 func isPrivateProfileCommand(command string) bool {
@@ -254,7 +255,6 @@ func (r *Router) replyParts(ctx context.Context, updateID int64, command string,
 		r.logger.Debug("telegram reply skipped",
 			"stage", "send",
 			"result", "skipped",
-			"update_id", updateID,
 			"command", command)
 	}
 	return nil
@@ -268,11 +268,7 @@ func (r *Router) replyTooLongFallback(ctx context.Context, updateID int64, comma
 		// The Bot API exchange already recorded this failed attempt.
 		return err
 	}
-	attrs := []any{
-		"stage", "send",
-		"result", "fallback_sent",
-		"update_id", updateID,
-	}
+	attrs := []any{"stage", "send", "result", "fallback_sent"}
 	attrs = append(attrs, commandAttrs(command, category)...)
 	r.logger.Info("telegram reply sent", attrs...)
 	return nil

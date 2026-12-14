@@ -210,6 +210,31 @@ func TestEmitRejectsUnknownMessageLevelAndNoOp(t *testing.T) {
 	}
 }
 
+func TestEmitHTTPServerErrorIsDebugOnly(t *testing.T) {
+	var buf bytes.Buffer
+	log, err := logging.New(&buf, "debug")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	logging.Emit(log, slog.LevelDebug, logging.MsgHTTPServerError,
+		logging.Component(logging.ComponentHTTP),
+		logging.Stage("serve"),
+	)
+	entries := decode(t, &buf, 1)
+	if entries[0]["level"] != "DEBUG" || entries[0]["msg"] != logging.MsgHTTPServerError {
+		t.Fatalf("entry = %v", entries[0])
+	}
+
+	size := buf.Len()
+	logging.Emit(log, slog.LevelInfo, logging.MsgHTTPServerError)
+	logging.Emit(log, slog.LevelWarn, logging.MsgHTTPServerError)
+	logging.Emit(log, slog.LevelError, logging.MsgHTTPServerError)
+	if buf.Len() != size {
+		t.Fatalf("non-debug http server error written: %q", buf.String()[size:])
+	}
+}
+
 func TestEmitNoFieldsStillWritesMessage(t *testing.T) {
 	var buf bytes.Buffer
 	log, err := logging.New(&buf, "info")

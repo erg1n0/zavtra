@@ -7,6 +7,8 @@ import (
 	"time"
 
 	"energy-mk/internal/identity"
+	"energy-mk/internal/logging"
+	"energy-mk/internal/store"
 )
 
 // Policy history kinds. A row records one effective quiet-hours state. Every
@@ -51,18 +53,27 @@ func (s *Service) transactPolicy(ctx context.Context, fn func(*Service) error) e
 	if _, bound := s.db.(txDB); bound {
 		return fn(s)
 	}
+	// No deferred observation: callback panic has no evidenced cleanup here.
+	obs := logging.ObserveTransaction(ctx, nil, "profile_policy", "begin", store.StorageClass)
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
+		obs.Finish(ctx, &err)
 		return fmt.Errorf("begin profile policy transaction: %w", translate(err))
 	}
 	bound := s.WithTx(tx)
+	obs.Stage = "callback"
 	if err := fn(bound); err != nil {
-		_ = tx.Rollback()
+		obs.RecordRollback(tx.Rollback())
+		obs.Finish(ctx, &err)
 		return err
 	}
+	obs.Stage = "commit"
 	if err := tx.Commit(); err != nil {
+		obs.Finish(ctx, &err)
 		return fmt.Errorf("commit profile policy transaction: %w", translate(err))
 	}
+	obs.Outcome = "committed"
+	obs.Finish(ctx, &err)
 	bound.EmitCommitted(ctx)
 	return nil
 }

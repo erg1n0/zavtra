@@ -266,6 +266,80 @@ func TestRecoverRedactsPanicValue(t *testing.T) {
 	}
 }
 
+// countingResponseWriter records each response write so a recovered panic can
+// be proven not to attempt a second status or body after the first response.
+type countingResponseWriter struct {
+	header           http.Header
+	writeHeaderCalls int
+	writeCalls       int
+	status           int
+	body             bytes.Buffer
+}
+
+func (w *countingResponseWriter) Header() http.Header { return w.header }
+
+func (w *countingResponseWriter) WriteHeader(status int) {
+	w.writeHeaderCalls++
+	if w.status == 0 {
+		w.status = status
+	}
+}
+
+func (w *countingResponseWriter) Write(body []byte) (int, error) {
+	w.writeCalls++
+	return w.body.Write(body)
+}
+
+func TestMiddlewarePanicAfterResponseDoesNotWriteSecondResponse(t *testing.T) {
+	const secret = "chat-body:SECRET-AFTER-WRITE"
+	var buf bytes.Buffer
+	log, err := logging.New(&buf, "info")
+	if err != nil {
+		t.Fatal(err)
+	}
+	health := logging.NewHealth()
+	handler := logging.Middleware(log, health, logging.ComponentHTTP, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusAccepted)
+		_, _ = w.Write([]byte("already accepted"))
+		panic(errors.New("handler exploded after write: " + secret))
+	}))
+
+	resp := &countingResponseWriter{header: make(http.Header)}
+	handler.ServeHTTP(resp, httptest.NewRequest(http.MethodPost, "/admin/", nil))
+
+	if resp.writeHeaderCalls != 1 || resp.status != http.StatusAccepted {
+		t.Fatalf("status writes = %d status = %d, want exactly one %d", resp.writeHeaderCalls, resp.status, http.StatusAccepted)
+	}
+	if resp.writeCalls != 1 || resp.body.String() != "already accepted" {
+		t.Fatalf("body writes = %d body = %q, want the original response only", resp.writeCalls, resp.body.String())
+	}
+	entries := decode(t, &buf, 1)
+	if entries[0]["level"] != "ERROR" || entries[0]["msg"] != logging.MsgPanicRecovered {
+		t.Fatalf("entry = %v", entries[0])
+	}
+	if strings.Contains(buf.String(), secret) || strings.Contains(buf.String(), "handler exploded") {
+		t.Fatalf("panic detail leaked: %s", buf.String())
+	}
+	if health.Healthy() {
+		t.Fatal("HTTP component stayed healthy after recovered panic")
+	}
+
+	// A later successful request neither clears the sticky degradation nor
+	// adds an operational record.
+	healthy := logging.Middleware(log, health, logging.ComponentHTTP, http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusNoContent)
+	}))
+	healthy.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz", nil))
+	decode(t, &buf, 1)
+	if health.Healthy() {
+		t.Fatal("a healthy request cleared the sticky degradation")
+	}
+	states := health.Degraded()
+	if len(states) != 1 || states[0].Component != logging.ComponentHTTP || states[0].Reason != "panic:error" {
+		t.Fatalf("degraded states = %+v, want sticky http panic:error", states)
+	}
+}
+
 func TestMiddlewareRedactsPanicValue(t *testing.T) {
 	const secret = "chat-body:SECRET-CONTENT"
 	var buf bytes.Buffer
