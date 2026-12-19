@@ -429,7 +429,7 @@ func newDayReply(view DayView, header string) dayReply {
 	case view.State == model.StateUnpublished:
 		return singleDayReply(header+": ще не опубліковано.", suffix)
 	case view.State == model.StateNoScheduledOutages && len(view.Segments) == 0:
-		return singleDayReply(header+": відключень не заплановано.", suffix)
+		return singleDayReply(header+": 🟢 відключень не заплановано.", suffix)
 	case view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages:
 		if len(view.Segments) == 0 {
 			return singleDayReply(header+": відключень не заплановано.", suffix)

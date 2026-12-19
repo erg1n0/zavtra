@@ -183,14 +183,14 @@ func TestDayUntrustedPreviousNonScheduledStatesKeepExplicitSentence(t *testing.T
 			name:          "day no scheduled outages",
 			render:        todayMessages,
 			view:          DayView{Queue: "1.1", Label: "2026-11-23", State: model.StateNoScheduledOutages},
-			want:          "Черга <b>1.1</b> розклад на сьогодні (2026-11-23): відключень не заплановано.",
+			want:          "Черга <b>1.1</b> розклад на сьогодні (2026-11-23): 🟢 відключень не заплановано.",
 			saysNoOutages: true,
 		},
 		{
 			name:          "tomorrow no scheduled outages",
 			render:        tomorrowMessages,
 			view:          DayView{Queue: "1.1", Label: "2026-11-24", State: model.StateNoScheduledOutages},
-			want:          "Черга <b>1.1</b> розклад на завтра (2026-11-24): відключень не заплановано.",
+			want:          "Черга <b>1.1</b> розклад на завтра (2026-11-24): 🟢 відключень не заплановано.",
 			saysNoOutages: true,
 		},
 	}
@@ -201,7 +201,11 @@ func TestDayUntrustedPreviousNonScheduledStatesKeepExplicitSentence(t *testing.T
 			if got != testCase.want {
 				t.Fatalf("reply = %q, want %q", got, testCase.want)
 			}
-			if strings.Contains(got, "🟢") || strings.Contains(got, "🔴") || strings.Contains(got, "🟡") {
+			if testCase.saysNoOutages {
+				if strings.Contains(got, "🔴") || strings.Contains(got, "🟡") {
+					t.Fatalf("no-outage day reply carries an outage color: %q", got)
+				}
+			} else if strings.Contains(got, "🟢") || strings.Contains(got, "🔴") || strings.Contains(got, "🟡") {
 				t.Fatalf("unavailable day reply carries a timeline bullet: %q", got)
 			}
 			if !testCase.saysNoOutages && strings.Contains(got, "не заплановано") {
@@ -265,7 +269,7 @@ func TestDayPublishedEmptyWithCrossingRendersTimeline(t *testing.T) {
 
 	empty := DayView{Queue: "1.1", Label: "2026-11-18", State: model.StateNoScheduledOutages, FetchedAt: renderFetchedAt}
 	got = singleDayMessage(t, todayMessages(empty))
-	want = "Черга <b>1.1</b> розклад на сьогодні (2026-11-18): відключень не заплановано.\n\nОновлено: 14:20"
+	want = "Черга <b>1.1</b> розклад на сьогодні (2026-11-18): 🟢 відключень не заплановано.\n\nОновлено: 14:20"
 	if got != want {
 		t.Fatalf("empty day reply:\n%s\nwant:\n%s", got, want)
 	}

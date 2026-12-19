@@ -99,7 +99,7 @@ all-clear message is produced.
 
 The miyinvertor HTML parser covers `mykolaiv` (one `Миколаївобленерго` page)
 and `dnipro` (independent `ДнЕМ (ДТЕК)` and `ЦЕК` pages). Supported payload
-structure version is `miyinvertor-html-v3`; see
+structure version is `miyinvertor-html-v5`; see
 [`internal/source/README.md`](../internal/source/README.md) for the observed
 HTML structure, validation precedence, date anchoring, suspension behavior, and
 source-local watermark rules. ДнЕМ identity is accepted only when the complete
@@ -137,13 +137,13 @@ whole operator scope unavailable with no intervals until the first usable
 publication after recovery, which re-seeds the baseline without replaying the
 suspended period.
 
-Published no-outage support is deferred by explicit user approval (2026-11-23):
-the service never emits `no_scheduled_outages` and never presents or alerts an
-all-clear from a no-outage-like marker. Absence, an empty block, an unpublished
-marker, a missing day, or an unestablished marker resolves to
+The only trusted explicit scheduled-clear is the exact standalone `Відключень
+немає` marker, which maps to `no_scheduled_outages` (no scheduled outages, not
+a guarantee of power or measured supply). The qualified `Відключень немає ·
+<em>можливо <intervals></em>` shape yields possible intervals only, never
+`no_scheduled_outages` or an all-clear. Absence, an empty block, an
+unpublished marker, a missing day, or an unestablished marker resolves to
 `unknown`/`unpublished`; unclassifiable no-outage wording rejects the payload.
-Supporting the deferred state requires a separate evidence-backed change with a
-committed target-compatible fixture plus the publisher's published wording.
 
 Batch baselines and watermarks are source-local
 (`profile, source, region, operator, queue, date_label`). Ranok history is

@@ -20,7 +20,7 @@ const (
 	SourceID model.SourceID = "official"
 	// PayloadVersion names the observed JSON payload structure this adapter
 	// supports. It must change together with the parser, README, and fixtures.
-	PayloadVersion = "official-json-v2"
+	PayloadVersion = "official-json-v3"
 	// Region is the only region this source covers.
 	Region model.RegionID = "mykolaiv"
 	// Operator is the operator scope of the official Mykolaiv payload.

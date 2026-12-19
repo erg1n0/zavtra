@@ -117,7 +117,7 @@ func TestDayMultiProfilePacksWholeBlockThenIsolatesOversizedSibling(t *testing.T
 	if len(parts) < 3 {
 		t.Fatalf("/day sent %d messages, want the packed Home block plus split Work chunks", len(parts))
 	}
-	wantHome := "<b>Home</b>\n" + "Черга <b>1.1</b> розклад на сьогодні (2026-11-21): відключень не заплановано."
+	wantHome := "<b>Home</b>\n" + "Черга <b>1.1</b> розклад на сьогодні (2026-11-21): 🟢 відключень не заплановано."
 	if parts[0] != wantHome {
 		t.Fatalf("home block = %q, want %q", parts[0], wantHome)
 	}

@@ -215,7 +215,7 @@ func TestNormalizeProvenance(t *testing.T) {
 	snapshot := snapshotFor(t, result, "1.1", "2026-11-30")
 	provenance := snapshot.Provenance
 	if provenance.Source != string(SourceID) || provenance.PayloadVersion != PayloadVersion {
-		t.Fatalf("provenance = %+v, want official/official-json-v2", provenance)
+		t.Fatalf("provenance = %+v, want official/official-json-v3", provenance)
 	}
 	if provenance.HasPublishedAt || !provenance.PublishedAt.IsZero() {
 		t.Fatalf("publication time = %v/%v, want unavailable", provenance.HasPublishedAt, provenance.PublishedAt)

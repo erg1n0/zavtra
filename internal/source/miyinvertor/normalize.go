@@ -202,6 +202,8 @@ func resolveDay(suspended bool, observed QueueDays, label string) (model.Publica
 		return model.StateUnpublished, nil, nil
 	case DayUnknown:
 		return model.StateUnknown, nil, nil
+	case DayNoScheduledOutages:
+		return model.StateNoScheduledOutages, nil, nil
 	case DayScheduled:
 		intervals, err := buildIntervals(observed.External, label, day)
 		if err != nil {

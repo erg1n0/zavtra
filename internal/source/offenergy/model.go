@@ -34,6 +34,9 @@ const (
 	CellOFF CellType = "OFF"
 	// CellProbablyOFF is a possible outage cell.
 	CellProbablyOFF CellType = "PROBABLY_OFF"
+	// CellPossibleOutage is a possible outage cell published by the official
+	// schedule endpoint alongside PROBABLY_OFF.
+	CellPossibleOutage CellType = "POSSIBLE_OUTAGE"
 	// CellSureOFF is a definite outage for that single scheduled cell only. It
 	// never implies a suspension, emergency, or region-wide state.
 	CellSureOFF CellType = "SURE_OFF"
@@ -44,7 +47,7 @@ func (t CellType) Certainty() (model.Certainty, bool) {
 	switch t {
 	case CellOFF, CellSureOFF:
 		return model.CertaintyDefinite, true
-	case CellProbablyOFF:
+	case CellProbablyOFF, CellPossibleOutage:
 		return model.CertaintyPossible, true
 	default:
 		return "", false

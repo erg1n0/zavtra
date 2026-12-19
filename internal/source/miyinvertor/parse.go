@@ -24,6 +24,8 @@ const (
 	DayUnpublished DayState = "unpublished"
 	// DayUnknown is a present block without windows; it is never an all-clear.
 	DayUnknown DayState = "unknown"
+	// DayNoScheduledOutages is the source's exact published no-outage marker.
+	DayNoScheduledOutages DayState = "no_scheduled_outages"
 )
 
 // Window is one parsed outage window as minutes from midnight of its day.
@@ -66,6 +68,11 @@ type Publication struct {
 	Queues             []QueueDays
 	Diagnostics        []string
 }
+
+// noScheduledOutagesMarker is the only verified explicit no-outage day
+// wording. Any wrapped, qualified, hidden or differently worded variant is
+// rejected instead of being inferred as an all-clear.
+const noScheduledOutagesMarker = "Відключень немає"
 
 const (
 	suspensionStatement = "Графік погодинних відключень зараз не діє"
@@ -121,6 +128,15 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 	// Identity and document structure come only from rendered content, not
 	// comments, scripts, styles or templates.
 	identity := nonContentPattern.ReplaceAllString(text, "")
+
+	if strings.Contains(identity, noScheduledOutagesMarker) && containsHiddenNoOutagesMarker(identity) {
+		return nil, incompatible("hidden no-outage marker")
+	}
+	// The explicit no-outage marker is only evidence from rendered content:
+	// comments, scripts, styles and templates cannot supply it on any page.
+	if strings.Contains(text, noScheduledOutagesMarker) {
+		text = identity
+	}
 
 	titleMatch := titlePattern.FindStringSubmatch(identity)
 	if titleMatch == nil {
@@ -679,6 +695,16 @@ func findTags(text string) [][2]int {
 // regardless of tag name, together with its content. A hidden ancestor cannot
 // supply visible advisory evidence.
 func removeHiddenDescendants(fragment string) string {
+	merged := hiddenDescendantRanges(fragment)
+	for index := len(merged) - 1; index >= 0; index-- {
+		fragment = fragment[:merged[index][0]] + fragment[merged[index][1]:]
+	}
+	return fragment
+}
+
+// hiddenDescendantRanges returns the merged byte ranges of every element
+// carrying a hidden marker together with its content.
+func hiddenDescendantRanges(fragment string) [][2]int {
 	namePattern := regexp.MustCompile(`(?is)^<\s*/?\s*([a-zA-Z][a-zA-Z0-9:-]*)`)
 	stack := make([]hiddenFrame, 0, 16)
 	ranges := make([][2]int, 0, 2)
@@ -714,7 +740,7 @@ func removeHiddenDescendants(fragment string) string {
 		}
 	}
 	if len(ranges) == 0 {
-		return fragment
+		return nil
 	}
 	sort.Slice(ranges, func(i, j int) bool { return ranges[i][0] < ranges[j][0] })
 	merged := ranges[:0]
@@ -727,10 +753,19 @@ func removeHiddenDescendants(fragment string) string {
 			merged[len(merged)-1][1] = current[1]
 		}
 	}
-	for index := len(merged) - 1; index >= 0; index-- {
-		fragment = fragment[:merged[index][0]] + fragment[merged[index][1]:]
+	return merged
+}
+
+// containsHiddenNoOutagesMarker reports whether a hidden element or hidden
+// ancestor contains the explicit no-outage marker. Hidden markup is never
+// evidence and is rejected rather than treated as an unknown day.
+func containsHiddenNoOutagesMarker(fragment string) bool {
+	for _, span := range hiddenDescendantRanges(fragment) {
+		if strings.Contains(visibleText(fragment[span[0]:span[1]]), noScheduledOutagesMarker) {
+			return true
+		}
 	}
-	return fragment
+	return false
 }
 
 // advisorySentences splits one advisory container into visible sentences.
@@ -882,7 +917,14 @@ func parseDay(fragment string, fetchedAt time.Time) (Day, error) {
 	day := Day{Label: label, Relative: relative, Dated: dated}
 
 	waitMatch := waitPattern.FindStringSubmatch(fragment)
-	timesMatch := timesPattern.FindStringSubmatch(fragment)
+	timesMatches := timesPattern.FindAllStringSubmatch(fragment, -1)
+	if len(timesMatches) > 1 {
+		return Day{}, incompatible("multiple times blocks in one day")
+	}
+	var timesMatch []string
+	if len(timesMatches) == 1 {
+		timesMatch = timesMatches[0]
+	}
 	switch {
 	case waitMatch != nil:
 		if strings.TrimSpace(waitMatch[1]) != "Графік ще не опублікований" {
@@ -894,15 +936,18 @@ func parseDay(fragment string, fetchedAt time.Time) (Day, error) {
 		day.State = DayUnpublished
 		return day, nil
 	case timesMatch != nil:
-		definite, possible, err := parseWindows(timesMatch[1])
+		definite, possible, noOutages, err := parseWindows(timesMatch[1])
 		if err != nil {
 			return Day{}, err
 		}
 		day.Definite = definite
 		day.Possible = possible
-		if len(definite)+len(possible) == 0 {
+		switch {
+		case noOutages:
+			day.State = DayNoScheduledOutages
+		case len(definite)+len(possible) == 0:
 			day.State = DayUnknown
-		} else {
+		default:
 			day.State = DayScheduled
 		}
 		return day, nil
@@ -911,7 +956,18 @@ func parseDay(fragment string, fetchedAt time.Time) (Day, error) {
 	}
 }
 
-func parseWindows(content string) ([]Window, []Window, error) {
+func parseWindows(content string) ([]Window, []Window, bool, error) {
+	trimmed := strings.TrimSpace(content)
+	if trimmed == noScheduledOutagesMarker {
+		return nil, nil, true, nil
+	}
+	if strings.Contains(content, noScheduledOutagesMarker) {
+		possible, err := parsePossibleOnlyNoOutages(content)
+		if err != nil {
+			return nil, nil, false, err
+		}
+		return nil, possible, false, nil
+	}
 	definiteText := content
 	possibleText := ""
 	if index := strings.Index(content, "<em>"); index >= 0 {
@@ -920,13 +976,28 @@ func parseWindows(content string) ([]Window, []Window, error) {
 	}
 	definite, err := windowsIn(definiteText)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
 	possible, err := windowsIn(possibleText)
 	if err != nil {
-		return nil, nil, err
+		return nil, nil, false, err
 	}
-	return definite, possible, nil
+	return definite, possible, false, nil
+}
+
+// possibleOnlyNoOutagesPattern is the exact verified no-outage marker with
+// possible windows carried by the standard em/span schema.
+var possibleOnlyNoOutagesPattern = regexp.MustCompile(`^` + regexp.QuoteMeta(noScheduledOutagesMarker) + ` · <em>можливо (<span>[0-9]{2}:[0-9]{2}[–-][0-9]{2}:[0-9]{2}</span>(?:, <span>[0-9]{2}:[0-9]{2}[–-][0-9]{2}:[0-9]{2}</span>)*)</em>$`)
+
+// parsePossibleOnlyNoOutages accepts only the verified no-outage marker with
+// possible windows carried by the standard em/span schema and delegates clock
+// validation to windowsIn.
+func parsePossibleOnlyNoOutages(content string) ([]Window, error) {
+	match := possibleOnlyNoOutagesPattern.FindStringSubmatch(strings.TrimSpace(content))
+	if match == nil {
+		return nil, incompatible("malformed no-outage possible windows")
+	}
+	return windowsIn(match[1])
 }
 
 func windowsIn(text string) ([]Window, error) {

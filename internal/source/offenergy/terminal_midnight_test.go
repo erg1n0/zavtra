@@ -196,8 +196,8 @@ func TestNormalizeTerminalMidnightBothSpellings(t *testing.T) {
 				t.Fatalf("interval validation: %v", err)
 			}
 			provenance := snapshot.Provenance
-			if provenance.Source != string(SourceID) || provenance.PayloadVersion != "official-json-v2" {
-				t.Fatalf("provenance = %+v, want official/official-json-v2", provenance)
+			if provenance.Source != string(SourceID) || provenance.PayloadVersion != "official-json-v3" {
+				t.Fatalf("provenance = %+v, want official/official-json-v3", provenance)
 			}
 		})
 	}

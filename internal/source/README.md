@@ -68,15 +68,15 @@ round boundary rather than failing the region.
 
 Source identity **`official`** (constant `SourceID`), region `mykolaiv`,
 operator scope `mykolaivoblenergo` (Миколаївобленерго), payload version
-**`official-json-v2`** (constant `PayloadVersion`). In the composite policy it
+**`official-json-v3`** (constant `PayloadVersion`). In the composite policy it
 is the Mykolaiv primary. The base URL defaults to
 `https://off.energy.mk.ua` and is configured only through
 `ENERGYMK_OFFICIAL_BASE_URL`; there is no implicit source default elsewhere.
 
-`official-json-v2` accepts the terminal half-hour in either spelling observed
+`official-json-v3` accepts the terminal half-hour in either spelling observed
 in the payload (`24:00:00`, and `00:00:00` only on the `23:30:00` row). The
 version distinguishes snapshots and source health produced by the current
-parser from earlier `official-json-v1` records. Untouched historical `v1`
+parser from earlier `official-json-v1`/`v2` records. Untouched historical
 rows are not relabelled and no migration rewrites them. Snapshot identity
 stays per source/region/operator/queue/date, so a later normal observation of
 a current row replaces it under the same snapshot ID through the existing
@@ -136,8 +136,9 @@ failure, or oversized body as a source failure.
   or non-advancing windows all reject the payload. `00:00:00` remains a valid
   start.
 - Only frontend-validated markers are classified: `OFF` is a definite planned
-  outage, `PROBABLY_OFF` is a possible outage, and `SURE_OFF` is a definite
-  outage for that single `(outage_queue_id,time_series_id)` cell only. Unknown
+  outage, `PROBABLY_OFF` and `POSSIBLE_OUTAGE` are possible outages, and
+  `SURE_OFF` is a definite outage for that single
+  `(outage_queue_id,time_series_id)` cell only. Unknown
   markers, conflicting duplicate cells, malformed times, and duplicate or
   reversed days reject the payload.
 - An empty published queue/day resolves to `unknown`; it is never
@@ -224,7 +225,7 @@ Changing the supported structure or semantics requires updating
 
 ## Supported miyinvertor structure
 
-Supported structure version: **`miyinvertor-html-v4`** (constant
+Supported structure version: **`miyinvertor-html-v5`** (constant
 `PayloadStructureVersion`).
 
 The parser targets the observed public HTML pages under `/grafik/<page>`. Each
@@ -239,7 +240,10 @@ or documented data contract. Observed elements are:
   heading;
 - `<p class="times">` windows for a published day, with definite outage
   windows under `Без світла:` and possible windows under `можливо` (rendered
-  with `<em>`);
+  with `<em>`); the exact standalone `Відключень немає` marker maps to
+  `no_scheduled_outages` (no scheduled outages, not a guarantee of power), and
+  `Відключень немає · <em>можливо <intervals></em>` yields possible intervals
+  only;
 - `<p class="wait">Графік ще не опублікований</p>` for a not-yet-published
   day;
 - a page-level `Оновлено …` value retained only as bounded diagnostics;
@@ -329,30 +333,24 @@ page-level timestamp is not an anchor.
 - An undated `Завтра` unpublished block derives its date from the anchor and is
   stored as `unpublished` with no intervals.
 
-## States, no all-clear, and deferred no-outage support
+## States and no all-clear
 
 Recognized outcomes are:
 
 - `scheduled` — a published day with at least one definite or possible window;
+- `no_scheduled_outages` — the exact standalone `Відключень немає` marker (no
+  scheduled outages, not a guarantee of power);
 - `unpublished` — the source's explicit `Графік ще не опублікований` marker;
 - `unknown` — a present block without windows, an absent day block, or a
   suspended/unusable scope.
 
-The `no_scheduled_outages` state is **deferred by explicit user approval
-(2026-11-23, D13)** and is never produced by this change. No all-clear is
-presented or alerted from any no-outage-like marker. Absence of windows, an
-empty block, an unpublished marker, a missing day, or a marker whose meaning is
-not established resolves to `unknown`/`unpublished`. Wording that might be an
-explicit no-outage statement but lacks established meaning is treated as
-unclassifiable and rejects the operator payload (fail closed).
-
-Supporting a genuinely published no-outage day requires later evidence-backed
-work in a separate change: a committed, reproducible, target-compatible fixture
-plus the publisher's own wording or documentation establishing the published
-all-clear meaning and distinguishing it from "not yet published". The observed
-Донецька область combined no-outage-flag-plus-`awaited` page is outside the
-enabled scopes and remains `unpublished`; it is not evidence of a published
-all-clear. This deferral must not be silently reversed.
+No all-clear is presented or alerted from any other no-outage-like marker.
+Absence of windows, an empty block, an unpublished marker, a missing day, or a
+marker whose meaning is not established resolves to `unknown`/`unpublished`.
+Wording that might be an explicit no-outage statement but lacks established
+meaning is treated as unclassifiable and rejects the operator payload (fail
+closed). The observed Донецька область combined no-outage-flag-plus-`awaited`
+page is outside the enabled scopes and remains `unpublished`.
 
 ## Emergency suspension
 

@@ -57,7 +57,7 @@ address or network.
 publication host (default `https://miyinvertor.com.ua`). The repository ships
 no credentials; tests point it at a local fixture server.
 
-The ДнЕМ parser supports structure version `miyinvertor-html-v3`
+The ДнЕМ parser supports structure version `miyinvertor-html-v5`
 (`internal/source/miyinvertor.PayloadStructureVersion`) and fails closed on any
 other shape. It accepts identity only when the complete document, the page
 `<title>`, and the heading all identify ДнЕМ; wording inside comments, scripts,
@@ -81,7 +81,7 @@ conflicting warning, suspension, or cancellation wording rejects the payload.
 Encoding is not decoded before every conflict check, so entity-encoded variants
 are not guaranteed to be recognized. See
 [`internal/source/README.md`](internal/source/README.md) for validation, date,
-suspension, deferred no-outage, and watermark details.
+suspension, explicit no-outage marker, and watermark details.
 
 Response sizes are bounded before parsing. Each miyinvertor page (both
 operators) is limited to 8 MiB; a larger HTTP 200 page is a non-retryable size
