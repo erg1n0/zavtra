@@ -3,10 +3,15 @@ package delivery
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
+	"energy-mk/internal/alert"
 	"energy-mk/internal/alert/quiettime"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/schedule/presentation"
+	"energy-mk/internal/schedule/status"
+	"energy-mk/internal/store"
 )
 
 // QuietAction declares how an intent behaves when quiet hours or a manual
@@ -164,6 +169,12 @@ const (
 	ScheduleFailureLeaseLost ScheduleFailure = "refresh_lease_lost"
 	// ScheduleFailureCancelled means work was cancelled while refreshing.
 	ScheduleFailureCancelled ScheduleFailure = "cancelled"
+	// ScheduleFailureQualification is a deterministic policy refusal mapped to
+	// the existing bounded applicability-unknown catalogue code.
+	ScheduleFailureQualification ScheduleFailure = "applicability_unknown"
+	// ScheduleFailureEmergency reports active or retained-active emergency
+	// evidence winning over schedule delivery.
+	ScheduleFailureEmergency ScheduleFailure = "emergency_active"
 )
 
 // Final schedule-derived sends are strictly younger than this limit.
@@ -184,6 +195,49 @@ type ScheduleValidation struct {
 	Usable                                              bool
 	Reason                                              ScheduleFailure
 	StatusIcon                                          string
+	PolicyMode                                          status.Mode
+	PolicyReason                                        status.QualificationReason
+	QualificationFrame                                  string
+	// Coverage carries the explicit Svitlo day partition for the validated
+	// publication. It is empty for every other source and for legacy snapshots.
+	Coverage  store.SvitloCoverage
+	DateLabel string
+}
+
+// Decision returns the structured live applicability/presentation decision.
+// An absent legacy PolicyMode is the pre-policy trusted value; malformed policy
+// fields are evaluation failures and remain errors, never an unavailable or
+// qualified business value.
+func (v ScheduleValidation) Decision() (status.Decision, error) {
+	mode, reason, frame := v.PolicyMode, v.PolicyReason, v.QualificationFrame
+	if mode == "" {
+		if reason != "" && reason != status.QualificationNone || frame != "" {
+			return status.Decision{}, fmt.Errorf("delivery: policy fields without mode")
+		}
+		return status.Decision{Mode: status.ModeTrusted, Reason: status.QualificationNone}, nil
+	}
+	switch mode {
+	case status.ModeQualified:
+		switch reason {
+		case status.QualificationUnresolvedRegionalEvidence, status.QualificationApplicabilityAdvisory:
+		default:
+			return status.Decision{}, fmt.Errorf("delivery: unapproved qualification reason")
+		}
+		if frame != presentation.QualificationFrameID {
+			return status.Decision{}, fmt.Errorf("delivery: incompatible qualification frame")
+		}
+		return status.Decision{Mode: mode, Reason: reason}, nil
+	case status.ModeTrusted, status.ModeHistorical, status.ModeEmergency, status.ModeUnavailable:
+		if reason != "" && reason != status.QualificationNone || frame != "" {
+			return status.Decision{}, fmt.Errorf("delivery: non-qualified decision carries qualification fields")
+		}
+		if reason == "" {
+			reason = status.QualificationNone
+		}
+		return status.Decision{Mode: mode, Reason: reason}, nil
+	default:
+		return status.Decision{}, fmt.Errorf("delivery: unknown policy mode")
+	}
 }
 
 // ValidStatusCircle reports whether circle is an approved current-status icon.
@@ -227,6 +281,27 @@ func (v ScheduleValidation) FreshFor(profileID, sourceID string, now time.Time) 
 type StrictScheduleValidity interface {
 	ValidateSchedule(context.Context, *sql.Tx, string, string, time.Time) (ScheduleValidation, error)
 	RefreshSchedule(context.Context, string, string) error
+}
+
+// DateScheduleValidity optionally re-decides exact intent-date evidence. The
+// legacy StrictScheduleValidity method remains the fallback for callers and
+// test doubles that do not know an intent date.
+type DateScheduleValidity interface {
+	ValidateScheduleDate(context.Context, *sql.Tx, string, string, string, time.Time) (ScheduleValidation, error)
+}
+
+// ApproachingScheduleRequest is the persisted semantic identity of one
+// approaching warning as decoded by delivery.
+type ApproachingScheduleRequest struct {
+	DateLabel, Region, Operator, Queue string
+	Primary                            *alert.Item
+}
+
+// ApproachingValidity optionally proves inside the caller's send-start
+// transaction that an approaching warning still describes the authoritative
+// fresh interval in scope. A false result suppresses without transport.
+type ApproachingValidity interface {
+	ValidateApproaching(context.Context, *sql.Tx, string, string, ApproachingScheduleRequest, time.Time) (bool, error)
 }
 
 // AttemptStatusRenderer replaces only the prewarning or restoration event icon

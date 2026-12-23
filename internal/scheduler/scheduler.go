@@ -17,6 +17,7 @@ import (
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
+	"energy-mk/internal/degradation"
 	"energy-mk/internal/logging"
 	"energy-mk/internal/store"
 )
@@ -279,6 +280,14 @@ type LeaseOwner interface {
 	OwnsLease() bool
 }
 
+// roundSignal maps one scheduled round to its bounded degradation signal.
+func roundSignal(spec jobSpec) degradation.Signal {
+	if spec.lease == LeaseAlertEval {
+		return degradation.SignalEvaluation
+	}
+	return degradation.SignalIngestion
+}
+
 // runJob runs one round of spec and logs its outcome once.
 func (s *Scheduler) runJob(ctx context.Context, spec jobSpec) {
 	cycle := Cycle{
@@ -296,8 +305,13 @@ func (s *Scheduler) runJob(ctx context.Context, spec jobSpec) {
 
 	log := logging.WithJob(s.log, cycle.JobID)
 	started := time.Now()
+	observer := degradation.ObserverFrom(ctx)
 
-	if err := spec.job.Run(ctx, cycle); err != nil {
+	err := spec.job.Run(ctx, cycle)
+	if observer != nil {
+		observer.Observe(roundSignal(spec), time.Since(started), err)
+	}
+	if err != nil {
 		if isExpectedShutdown(ctx, err) {
 			log.Debug("scheduler round interrupted by shutdown", logging.AttrLease, spec.lease)
 			return

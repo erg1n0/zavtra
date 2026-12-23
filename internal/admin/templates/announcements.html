@@ -16,4 +16,12 @@
 </tbody>
 </table>
 {{else}}<p class="muted">Оголошень ще немає.</p>{{end}}
+<h2>Шаблони оголошень</h2>
+{{range .Announcements.Templates}}
+<form method="post" action="/admin/announcements/templates/{{.ID}}/delete">
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<strong>{{.Name}}</strong>
+<button type="submit" class="danger" aria-label="Видалити шаблон «{{.Name}}»">Видалити шаблон</button>
+</form>
+{{else}}<p class="muted">Активних шаблонів немає.</p>{{end}}
 {{end}}

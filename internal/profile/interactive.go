@@ -394,6 +394,11 @@ func (s *Service) ApplyInteractive(ctx context.Context, userID identity.UserID, 
 		if err != nil {
 			return MenuView{}, err
 		}
+		// A queue button rendered before an administrator disabled its region
+		// must be revalidated at write time like a fresh region choice.
+		if _, err := s.enabledRegion(ctx, region); err != nil {
+			return MenuView{}, err
+		}
 		if err := s.queueMapped(ctx, region, operator, change.Queue); err != nil {
 			return MenuView{}, err
 		}

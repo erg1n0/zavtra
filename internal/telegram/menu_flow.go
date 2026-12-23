@@ -57,6 +57,11 @@ const (
 	leadMaxMinutes    = 120
 )
 
+// quietMinuteChoices is the ordered quarter-hour list offered by both quiet
+// picker minute screens. Stored windows and still-current older callbacks
+// continue to accept every minute from 0 to 59.
+var quietMinuteChoices = [...]int{0, 15, 30, 45}
+
 // menuEntryState derives the visible entry screen from the durable profile or
 // setup draft on every open, so an expired or cancelled menu resumes at the
 // first missing step.
@@ -290,19 +295,14 @@ func menuButtons(view ProfileView, state MenuState) []MenuButton {
 			MenuButton{Action: "clear_quiet", Target: "off"},
 		)
 		buttons = append(buttons, menuBack(state)...)
-	case "quiet_start_minute":
-		for minute := range 60 {
+	case "quiet_start_minute", "quiet_end_minute":
+		for _, minute := range quietMinuteChoices {
 			buttons = append(buttons, MenuButton{Action: "set_quiet_minute", Target: fmt.Sprintf("minute:%02d", minute)})
 		}
 		buttons = append(buttons, menuBack(state)...)
 	case "quiet_end_hour":
 		for hour := range 24 {
 			buttons = append(buttons, MenuButton{Action: "set_quiet_hour", Target: fmt.Sprintf("hour:%02d", hour)})
-		}
-		buttons = append(buttons, menuBack(state)...)
-	case "quiet_end_minute":
-		for minute := range 60 {
-			buttons = append(buttons, MenuButton{Action: "set_quiet_minute", Target: fmt.Sprintf("minute:%02d", minute)})
 		}
 		buttons = append(buttons, menuBack(state)...)
 	case "silence":

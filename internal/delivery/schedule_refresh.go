@@ -44,6 +44,12 @@ func failureOf(err error) ScheduleFailure {
 		return typed.failure
 	}
 	switch {
+	case errors.Is(err, ErrScheduleRefreshDenied), errors.Is(err, store.ErrSvitloBudget):
+		return ScheduleFailureStaleFetch
+	case errors.Is(err, ErrScheduleRefreshActivationChanged):
+		return ScheduleFailure("activation_changed")
+	case errors.Is(err, ErrScheduleRefreshAuthorityChanged), errors.Is(err, store.ErrSvitloFence), errors.Is(err, store.ErrSvitloScope), errors.Is(err, store.ErrSvitloAuthorization):
+		return ScheduleFailureSourceEpochChanged
 	case errors.Is(err, ErrScheduleRefreshConflict), errors.Is(err, apperr.ErrRefreshConflict):
 		return ScheduleFailureRefreshConflict
 	case errors.Is(err, apperr.ErrLeaseLost):

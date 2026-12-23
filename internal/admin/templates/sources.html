@@ -1,52 +1,120 @@
 {{define "content"}}
 <h1>Джерела</h1>
-<p class="muted">Перевірено {{.Sources.CheckedAt}}. Вимкнені регіони не опитуються, тому не вважаються збійними чи застарілими.</p>
-<p class="muted">Активне джерело визначається окремо для кожного регіону: спочатку береться регіональний рядок активації, а якщо його немає — загальний (legacy) рядок. Записи неактивних джерел збережено як історію.</p>
-<h2>Покриття оголошених регіонів</h2>
-<table>
-<thead><tr><th>Регіон</th><th>Увімкнено</th><th>Стан</th><th>Активне джерело</th><th>Останній успіх</th><th>Збої</th><th>Клас помилки</th><th>Версія даних</th></tr></thead>
-<tbody>
-{{range .Sources.Regions}}<tr>
-<td>{{.Name}}</td>
-<td>{{if .Enabled}}так{{else}}ні{{end}}</td>
-<td><span class="state {{.StateKey}}">{{.State}}</span></td>
-<td>{{if .ActiveSourceKnown}}{{.ActiveSource}}{{else}}не визначено{{end}}</td>
-<td>{{if .Enabled}}{{.LastSuccess}} <span class="muted">{{.Age}}</span>{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{.Failures}}{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{if .PayloadVersion}}{{.PayloadVersion}}{{else}}—{{end}}{{else}}—{{end}}</td>
-</tr>{{end}}
-</tbody>
-</table>
-<h2>Стан джерел</h2>
-{{if .Sources.Sources}}
-<table>
-<thead><tr><th>Джерело</th><th>Вибір</th><th>Регіон</th><th>Оператор</th><th>Роль</th><th>Причина переходу</th><th>Стан</th><th>Останній успіх</th><th>Збої</th><th>Клас помилки</th><th>Застаріле</th><th>Несумісні</th><th>Причина</th><th>Проблеми відображення</th><th>Екстрена ситуація</th><th>GAV</th><th>Вік GAV</th><th>SGAV</th><th>Вік SGAV</th></tr></thead>
-<tbody>
-{{range .Sources.Sources}}<tr>
-<td>{{.Source}}</td>
-<td><span class="state {{.SelectionKey}}">{{.SelectionLabel}}</span></td>
-<td>{{.RegionName}}</td>
-<td>{{if .OperatorName}}{{.OperatorName}}{{if .Operator}} <span class="muted">{{.Operator}}</span>{{end}}{{else}}—{{end}}</td>
-<td>{{if .Role}}{{.Role}}{{else}}—{{end}}</td>
-<td>{{if .FallbackReason}}{{.FallbackReason}}{{else}}—{{end}}</td>
-<td><span class="state {{.StateKey}}">{{.State}}</span></td>
-<td>{{if .Enabled}}{{.LastSuccess}}{{else}}—{{end}}</td>
-<td>{{.Failures}}</td>
-<td>{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}</td>
-<td>{{if .Stale}}так{{else}}ні{{end}}</td>
-<td>{{.IncompatibleCount}}</td>
-<td>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</td>
-<td>{{if .MappingGaps}}<ul class="gaps">{{range .MappingGaps}}<li>{{.}}</li>{{end}}</ul>{{else}}—{{end}}</td>
-<td>{{if .EmergencyState}}{{.EmergencyState}}{{else}}—{{end}}</td>
-<td>{{if .GAVState}}{{.GAVState}}{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{.GAVFetched}} <span class="muted">{{.GAVAge}}</span>{{else}}—{{end}}</td>
-<td>{{if .SGAVState}}{{.SGAVState}}{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{.SGAVFetched}} <span class="muted">{{.SGAVAge}}</span>{{else}}—{{end}}</td>
-</tr>{{end}}
-</tbody>
-</table>
-{{else}}<p class="muted">Записів про стан джерел немає.</p>{{end}}
+<p class="muted">Час перевірки сторінки: {{.Sources.CheckedAt}}. Вимкнені регіони не опитуються, тому не вважаються збійними чи застарілими.</p>
+<p class="muted">Активне джерело визначається окремо для кожного регіону й оператора. Налаштований порядок може відрізнятися від поточного вибору. Записи неактивних джерел збережено як історію.</p>
+{{range $group := .Sources.Groups}}
+{{if .Unknown}}
+<section class="region-section unknown-region-group">
+<h2>{{.Name}}</h2>
+{{else}}
+<section class="region-section" aria-labelledby="region-{{.ID}}">
+<h2 id="region-{{.ID}}">{{.Name}}</h2>
+<dl class="facts region-summary">
+<div><dt>Увімкнено</dt><dd>{{if not .Region.EnabledKnown}}не визначено{{else if .Region.Enabled}}так{{else}}ні{{end}}</dd></div>
+{{if and .Region.EnabledKnown .Region.Enabled .Region.Coverage}}
+<div><dt>Покриття</dt><dd><span class="state {{.Region.CoverageKey}}">{{.Region.Coverage}}</span></dd></div>
+{{else}}
+<div><dt>Стан</dt><dd><span class="state {{.Region.StateKey}}">{{.Region.State}}</span></dd></div>
+{{end}}
+{{if not .Region.Operators}}
+<div><dt>Активне джерело</dt><dd>{{if .Region.ActiveSourceKnown}}{{if .Region.ActiveSource}}{{.Region.ActiveSource}}{{else}}не визначено{{end}}{{else}}не визначено{{end}}</dd></div>
+{{if .Region.Role}}<div><dt>Роль</dt><dd>{{.Region.Role}}</dd></div>{{end}}
+<div><dt>Останній успіх</dt><dd>{{if .Region.HasObservations}}{{.Region.LastSuccess}} <span class="muted">({{.Region.Age}})</span>{{else}}—{{end}}</dd></div>
+<div><dt>Збої</dt><dd>{{if .Region.HasObservations}}{{.Region.Failures}}{{else}}—{{end}}</dd></div>
+<div><dt>Клас помилки</dt><dd>{{if .Region.HasObservations}}{{if .Region.ErrorClass}}{{.Region.ErrorClass}}{{else}}—{{end}}{{else}}—{{end}}</dd></div>
+<div><dt>Версія даних</dt><dd>{{if .Region.HasObservations}}{{if .Region.PayloadVersion}}{{.Region.PayloadVersion}}{{else}}—{{end}}{{else}}—{{end}}</dd></div>
+{{end}}
+</dl>
+{{if and (not .Region.Operators) .Region.Reasons}}<ul class="reasons">{{range .Region.Reasons}}<li>{{.Scope}} — {{.Explanation}}{{if .Class}} ({{.Class}}){{end}}</li>{{end}}</ul>{{end}}
+{{with $.Sources.Policy}}
+{{range $region := .Regions}}{{if eq .ID $group.ID}}
+{{if .Supported}}
+<form class="source-policy" method="post" action="/admin/sources" aria-labelledby="policy-{{.ID}}">
+<h3 id="policy-{{.ID}}">Налаштування джерел: {{.Name}}</h3>
+<input type="hidden" name="csrf_token" value="{{$.CSRFToken}}">
+<input type="hidden" name="region_id" value="{{.ID}}">
+<input type="hidden" name="revision" value="{{.Revision}}">
+<p class="muted">Поточна ревізія: {{.Revision}}</p>
+<label for="enabled-{{.ID}}">Стан регіону</label>
+<select id="enabled-{{.ID}}" name="enabled" aria-describedby="impact-{{.ID}}">
+<option value="on"{{if .Enabled}} selected{{end}}>Увімкнено</option>
+<option value="off"{{if not .Enabled}} selected{{end}}>Вимкнено</option>
+</select>
+<p id="order-{{.ID}}">Пріоритет 1 — основне джерело. Виберіть кожне доступне джерело рівно один раз для кожного оператора.</p>
+{{range $op := .Operators}}
+<fieldset aria-describedby="order-{{$region.ID}}">
+<legend>{{.Name}}</legend>
+<dl class="facts">
+<div><dt>Вибране джерело</dt><dd>{{if not $region.Enabled}}—{{else if .SelectedKnown}}{{.Selected.Label}}{{else}}не визначено{{end}}</dd></div>
+{{$role := ""}}{{$state := .State}}{{$key := .StateKey}}
+{{range $group.Region.Operators}}
+{{if and $op.SelectedKnown (eq .ID $op.ID) (eq .SelectedSource $op.Selected.Source)}}
+{{$role = .Role}}{{$state = .State}}{{$key = .StateKey}}
+{{if and $region.Enabled .Reason.Explanation}}<div><dt>Причина переходу</dt><dd>{{.Reason.Explanation}}{{if .Reason.Class}} ({{.Reason.Class}}){{end}}</dd></div>{{end}}
+{{end}}
+{{end}}
+<div><dt>Роль</dt><dd>{{if and $region.Enabled $role}}{{$role}}{{else}}—{{end}}</dd></div>
+<div><dt>Стан</dt><dd>{{if not $group.Region.EnabledKnown}}<span class="state unknown">не визначено</span>{{else if not $region.Enabled}}<span class="state disabled">вимкнено</span>{{else if $state}}<span class="state {{$key}}">{{$state}}</span>{{else}}не визначено{{end}}</dd></div>
+</dl>
+<div class="policy-order">
+{{range $saved := .Order}}
+<label>Пріоритет {{.Rank}}
+<select name="route_{{$op.ID}}_{{.Rank}}" required>
+{{range $op.Choices}}<option value="{{.Source}}:{{.Endpoint}}"{{if and (eq .Source $saved.Source) (eq .Endpoint $saved.Endpoint)}} selected{{end}}>{{.Label}}</option>{{end}}
+</select>
+</label>
+{{end}}
+</div>
+{{if .Offline}}<p class="muted">Недоступні для опитування (лише офлайн): {{range $i, $route := .Offline}}{{if $i}}, {{end}}{{$route.Label}}{{end}}</p>{{end}}
+</fieldset>
+{{end}}
+<p id="impact-{{.ID}}"><strong>Вимкнення регіону зупинить опитування, показ графіків і сповіщення.</strong> Після повторного ввімкнення потрібні свіжі дані. Збереження не запускає опитування.</p>
+<button type="submit" aria-describedby="impact-{{.ID}}">Зберегти налаштування: {{.Name}}</button>
+</form>
+{{else}}<p class="muted">Регіон не підтримується.</p>{{end}}
+{{end}}{{end}}
+{{end}}
+{{end}}
+{{template "reserved" .Region.Reserved}}
+{{if .Rows}}
+<ul class="source-list">
+{{range .Rows}}<li class="source-card"><h3><span class="source-id">{{.Source}}</span> · <span class="operator-display">{{.OperatorDisplay}}</span> · <span class="region-display">{{.RegionName}}</span></h3>
+<dl class="facts">
+<div><dt>Джерело</dt><dd>{{.Source}}</dd></div>
+<div><dt>Регіон</dt><dd>{{.RegionName}}{{if .Region}} <span class="muted">{{.Region}}</span>{{end}}</dd></div>
+<div><dt>Оператор</dt><dd>{{.OperatorDisplay}}{{if and .OperatorName .Operator}} <span class="muted">{{.Operator}}</span>{{end}}</dd></div>
+<div><dt>Вибір</dt><dd><span class="state {{.SelectionKey}}">{{.SelectionLabel}}</span></dd></div>
+<div><dt>Роль</dt><dd>{{if .Role}}{{.Role}}{{else}}—{{end}}</dd></div>
+{{if and .HasFallback (eq .SelectionKey "active")}}<div><dt>Причина переходу</dt><dd>{{.Fallback.Explanation}}{{if .Fallback.Class}} ({{.Fallback.Class}}){{end}}{{if .Fallback.Exact}} <code>{{.Fallback.Exact}}</code>{{end}}</dd></div>{{end}}
+<div><dt>Стан</dt><dd><span class="state {{.StateKey}}">{{.State}}</span></dd></div>
+<div><dt>Останній успіх</dt><dd>{{if .Enabled}}{{.LastSuccess}} <span class="muted">({{.Age}})</span>{{else}}—{{end}}</dd></div>
+<div><dt>Збої</dt><dd>{{.Failures}}</dd></div>
+<div><dt>Клас помилки</dt><dd>{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}</dd></div>
+<div><dt>Застаріле</dt><dd>{{if .Stale}}так{{else}}ні{{end}}</dd></div>
+</dl>
+<details>
+<summary>Додаткова діагностика</summary>
+<dl class="facts">
+<div><dt>Версія даних</dt><dd>{{if .PayloadVersion}}{{.PayloadVersion}}{{else}}—{{end}}</dd></div>
+<div><dt>Несумісні</dt><dd>{{.IncompatibleCount}}</dd></div>
+<div><dt>Несумісний стан</dt><dd>{{if .Incompatible}}так{{else}}ні{{end}}</dd></div>
+<div><dt>Причина</dt><dd>{{if .Reason}}{{.Reason}}{{else}}—{{end}}</dd></div>
+<div><dt>Проблеми відображення</dt><dd>{{if .MappingGaps}}{{range .MappingGaps}}<span class="gap">{{.}}</span> {{end}}{{else}}—{{end}}</dd></div>
+<div><dt>Екстрена ситуація</dt><dd>{{if .EmergencyState}}{{.EmergencyState}}{{else}}—{{end}}</dd></div>
+<div><dt>GAV</dt><dd>{{if .GAVState}}{{.GAVState}}{{else}}—{{end}}</dd></div>
+<div><dt>GAV отримано</dt><dd>{{if .Enabled}}{{.GAVFetched}} <span class="muted">({{.GAVAge}})</span>{{else}}—{{end}}</dd></div>
+<div><dt>SGAV</dt><dd>{{if .SGAVState}}{{.SGAVState}}{{else}}—{{end}}</dd></div>
+<div><dt>SGAV отримано</dt><dd>{{if .Enabled}}{{.SGAVFetched}} <span class="muted">({{.SGAVAge}})</span>{{else}}—{{end}}</dd></div>
+{{if and .HasFallback (ne .SelectionKey "active")}}<div><dt>Причина переходу (історія)</dt><dd>{{.Fallback.Explanation}}{{if .Fallback.Class}} ({{.Fallback.Class}}){{end}}{{if .Fallback.Exact}} <code>{{.Fallback.Exact}}</code>{{end}}</dd></div>{{end}}
+</dl>
+</details>
+</li>
+{{end}}
+</ul>
+{{else}}<p class="muted">Записів про стан джерел для цього регіону немає.</p>
+{{end}}
+</section>
+{{end}}
 <h2>Прогалини в мапінгу черг</h2>
 {{if .Sources.Gaps}}
 <table>

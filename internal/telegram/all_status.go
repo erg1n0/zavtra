@@ -28,6 +28,10 @@ const unknownApplicabilityNotice = "Опублікований графік мо
 // all-clear; green means only that nothing is current, and any later window
 // stays on the same row under lowercase «наступне:».
 func queueStatusText(view NowView) string {
+	if view.ExplicitCoverage && view.Current == nil && view.PossibleCurrent == nil &&
+		view.Trust != TrustEmergency && view.Trust != TrustHistorical && view.Trust != TrustSuppressed {
+		return "стан невідомий"
+	}
 	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
 		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
 		parts := []string{unknownApplicabilityLabel, unknownApplicabilityNotice}
@@ -69,6 +73,8 @@ func queueStatusText(view NowView) string {
 	case view.State == model.StateUnpublished:
 		return "розклад не опубліковано"
 	case view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages:
+		return "стан невідомий"
+	case view.ExplicitCoverage && view.Current == nil && view.PossibleCurrent == nil:
 		return "стан невідомий"
 	}
 

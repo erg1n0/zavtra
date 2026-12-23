@@ -246,12 +246,8 @@ func historicalNow(view NowView) string {
 // provably identical snapshot. Untrustworthy states keep their exact safety
 // sentence and never present an all-clear.
 func renderNow(view NowView) string {
-	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
-		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
-		text := historicalNow(view)
-		text = strings.Replace(text, historicalLabel, unknownApplicabilityLabel, 1)
-		return text + "\n" + unknownApplicabilityNotice
-	}
+	qualified := view.Trust == TrustApplicabilityUnknown && !view.Stale &&
+		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages)
 	switch view.Trust {
 	case TrustEmergency:
 		return emergencyNow(view)
@@ -274,6 +270,8 @@ func renderNow(view NowView) string {
 		return nowUnavailable(view, "Розклад на сьогодні ще не опубліковано.")
 	case view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages:
 		return nowUnavailable(view, "Стан розкладу зараз невідомий.")
+	case view.ExplicitCoverage && view.Current == nil && view.PossibleCurrent == nil:
+		return nowUnavailable(view, "Стан розкладу зараз невідомий: частина дня не має підтвердженого покриття.")
 	}
 
 	var (
@@ -288,15 +286,25 @@ func renderNow(view NowView) string {
 		headline = "Відключення за графіком"
 		emoji = allCurrentEmoji
 		detail = nowUntil(*view.Current)
+		if qualified {
+			detail = escape(intervalWindow(*view.Current))
+		}
 		refs = append(refs, view.Current.Snapshot)
 		if view.PossibleCurrent != nil {
-			clauses = append(clauses, allPossibleEmoji+" "+nowCurrentText("можливе відключення", *view.PossibleCurrent))
+			clause := nowCurrentText("можливе відключення", *view.PossibleCurrent)
+			if qualified {
+				clause = "можливе відключення " + escape(intervalWindow(*view.PossibleCurrent))
+			}
+			clauses = append(clauses, allPossibleEmoji+" "+clause)
 			refs = append(refs, view.PossibleCurrent.Snapshot)
 		}
 	case view.PossibleCurrent != nil:
 		headline = "Можливе відключення за графіком"
 		emoji = allPossibleEmoji
 		detail = nowCurrentText("можливе відключення", *view.PossibleCurrent)
+		if qualified {
+			detail = "можливе відключення " + escape(intervalWindow(*view.PossibleCurrent))
+		}
 		refs = append(refs, view.PossibleCurrent.Snapshot)
 	default:
 		// The clear state is schedule coverage, never measured supply: a
@@ -338,6 +346,9 @@ func renderNow(view NowView) string {
 		lines = append(lines, strings.Join(clauses, " · "))
 	}
 	text := strings.Join(lines, "\n")
+	if qualified {
+		text = strings.Join(presentation.QualificationFrame(), "\n") + "\n" + text
+	}
 	if publishedAt, ok := sharedSnapshotPublishedAt(refs...); ok {
 		text += publicationFooter(publishedAt)
 	}
@@ -395,11 +406,21 @@ func newDayReply(view DayView, header string) dayReply {
 	suffix := updatedLine(view.FetchedAt)
 	if view.Trust == TrustApplicabilityUnknown && !view.Stale &&
 		(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
+		frameHeader := strings.Join(presentation.QualificationFrame(), "\n") + "\n" + header + ":"
+		if len(view.Segments) == 0 {
+			sentence := "відключень не заплановано."
+			if view.ExplicitCoverage || view.CoverageUnknown {
+				sentence = "стан розкладу невідомий."
+			} else if view.State == model.StateNoScheduledOutages {
+				sentence = "🟢 відключень не заплановано."
+			}
+			return singleDayReply(frameHeader+" "+sentence, suffix)
+		}
 		lines := make([]string, 0, len(view.Segments))
 		for _, seg := range view.Segments {
 			lines = append(lines, dayBullet(seg))
 		}
-		return dayReply{header: "<b>" + unknownApplicabilityLabel + "</b>\n" + unknownApplicabilityNotice + "\n" + header + ":", lines: lines, suffix: suffix}
+		return dayReply{header: frameHeader, lines: lines, suffix: suffix}
 	}
 	switch view.Trust {
 	case TrustEmergency:
@@ -429,10 +450,28 @@ func newDayReply(view DayView, header string) dayReply {
 	case view.State == model.StateUnpublished:
 		return singleDayReply(header+": ще не опубліковано.", suffix)
 	case view.State == model.StateNoScheduledOutages && len(view.Segments) == 0:
+		if view.ExplicitCoverage || view.CoverageUnknown {
+			return singleDayReply(header+": стан розкладу невідомий.", suffix)
+		}
 		return singleDayReply(header+": 🟢 відключень не заплановано.", suffix)
 	case view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages:
 		if len(view.Segments) == 0 {
+			if view.ExplicitCoverage || view.CoverageUnknown {
+				return singleDayReply(header+": стан розкладу невідомий.", suffix)
+			}
 			return singleDayReply(header+": відключень не заплановано.", suffix)
+		}
+		if view.ExplicitCoverage || view.CoverageUnknown {
+			// Explicit coverage with known intervals and unknown gaps: show the
+			// verified outage rows and neutral unknown rows, never an all-clear.
+			bullets := make([]string, 0, len(view.Segments))
+			for _, seg := range view.Segments {
+				bullets = append(bullets, dayBullet(seg))
+			}
+			if view.CoverageUnknown {
+				bullets = append(bullets, "⚪ Невідомі періоди не є підтвердженням живлення.")
+			}
+			return dayReply{header: header + ":", lines: bullets, suffix: suffix}
 		}
 		bullets := make([]string, len(view.Segments))
 		for i, seg := range view.Segments {
@@ -577,6 +616,26 @@ func fillLineParts(lines []string, count, capacity, finalCapacity int) ([][]stri
 	return parts, next == len(lines)
 }
 
+// qualificationFrameAtStart separates an exact leading canonical qualification
+// frame from the remaining body so a split can repeat the complete frame.
+func qualificationFrameAtStart(body string) (frame, rest string) {
+	lines := strings.Split(body, "\n")
+	want := presentation.QualificationFrame()
+	if len(lines) < len(want) {
+		return "", body
+	}
+	for i := range want {
+		if lines[i] != want[i] {
+			return "", body
+		}
+	}
+	frame = strings.Join(want, "\n")
+	if len(lines) > len(want) {
+		rest = strings.Join(lines[len(want):], "\n")
+	}
+	return frame, rest
+}
+
 // dayHeader renders the shared dated header through the shared day-timeline
 // renderer. The queue number is the only bold part; the literal stored label
 // is escaped, never recomputed.
@@ -702,6 +761,9 @@ func helpText() string {
 	builder.WriteString("· 🟢 відключень за графіком не заплановано\n")
 	builder.WriteString("Наступний інтервал показує лише /all: 🔴 наступне відключення · 🟡 наступне можливе відключення; /now наступний інтервал не показує.\n")
 	builder.WriteString("У розкладі дня: " + dayLegend + "\n")
+	builder.WriteString("«Стан невідомий» і «розклад не опубліковано» означають відсутність придатних даних, а не відключення чи відсутність відключень.\n")
+	builder.WriteString("У регіонах із кількома операторами /all показує операторів окремо: недоступний оператор позначається окремо й не успадковує час чи впевненість іншого.\n")
+	builder.WriteString("Якщо вибрані для профілю регіон, оператор або черга зараз недоступні, команда радить відкрити /profiles; збережений вибір не змінюється автоматично.\n")
 	builder.WriteString("Після відключення: ⏱️ Відключення за графіком завершилося — кінець запланованого вікна, не підтвердження живлення.\n")
 	builder.WriteString("\n" + privacy.NoticeText() + "\n\n")
 	builder.WriteString(scheduleDisclaimer)

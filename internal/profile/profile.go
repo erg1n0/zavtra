@@ -165,6 +165,19 @@ const (
 	Family Name = "family"
 )
 
+// DisplayLabel returns the member-facing fixed-slot label.
+func (name Name) DisplayLabel() string {
+	switch name {
+	case Home:
+		return "Home"
+	case Work:
+		return "Work"
+	case Family:
+		return "Family"
+	}
+	return string(name)
+}
+
 // Profile is one active notification profile.
 type Profile struct {
 	ID                string           `json:"id"`

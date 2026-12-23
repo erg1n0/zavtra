@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"energy-mk/internal/identity"
@@ -19,12 +20,14 @@ const FixedBatchWindow = 20 * time.Minute
 // profile for one literal Kyiv schedule date. A different source, region,
 // operator, queue, or date is a separate batch.
 type BatchScope struct {
-	ProfileID string
-	Source    model.SourceID
-	Region    model.RegionID
-	Operator  model.OperatorID
-	Queue     model.QueueKey
-	DateLabel string
+	ProfileID  string
+	Source     model.SourceID
+	Region     model.RegionID
+	Operator   model.OperatorID
+	Queue      model.QueueKey
+	DateLabel  string
+	Epoch      int64
+	Generation int64
 }
 
 // String returns a stable key for fake stores and diagnostics.
@@ -182,6 +185,7 @@ const (
 	SuppressPause            SuppressReason = "pause"
 	SuppressNoPolicyEvidence SuppressReason = "no_policy_evidence"
 	SuppressEmergency        SuppressReason = "emergency"
+	SuppressQualified        SuppressReason = "qualified"
 )
 
 // PolicyVerdict is the persisted quiet/pause policy covering one instant. A
@@ -239,9 +243,24 @@ type BatchStore interface {
 	// current watermark (never regressing), and consumes queued events with
 	// seq <= reserved_seq — one transaction.
 	Reserve(ctx context.Context, generationID int64, intent Intent) error
-	// CloseGeneration closes a generation with its terminal reason. A second
-	// close of the same generation is a no-op.
-	CloseGeneration(ctx context.Context, generationID int64, reason CloseReason, suppressedAt time.Time, suppressReason SuppressReason) error
+	// CloseGeneration closes a generation with its terminal reason. It returns
+	// committed closure facts only when this call changed the row; a second
+	// close is a no-op with no facts.
+	CloseGeneration(ctx context.Context, generationID int64, reason CloseReason, suppressedAt time.Time, suppressReason SuppressReason) (BatchClosure, bool, error)
+}
+
+// BatchClosure is one genuinely changed digest-generation closure. It carries
+// only bounded facts needed for a post-commit decision record.
+type BatchClosure struct {
+	ID                      int64
+	Reason                  CloseReason
+	SuppressedAt, DecidedAt time.Time
+	SuppressReason          SuppressReason
+	Scope                   BatchScope
+}
+
+func (c BatchClosure) decisionKey() string {
+	return "change_batches/" + strconv.FormatInt(c.ID, 10)
 }
 
 // BatchPolicy answers quiet/pause policy as of an instant from persisted

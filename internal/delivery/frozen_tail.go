@@ -20,11 +20,26 @@ func frozenGroupPrefix(group string) string {
 	return "frozen:" + hex.EncodeToString([]byte(group)) + ":"
 }
 
-// isOrderedFrozenGroup reports whether a decoded frozen group belongs to a
-// digest or publication continuation set. Quiet groups are never touched by
-// the tail canceller, so their multipart delivery behavior is unchanged.
+const (
+	changeTimelineGroupPrefix = "change-timeline-group|"
+	tomrevTimelineGroupPrefix = "tomrev-timeline-group|"
+)
+
+// isOrderedFrozenGroup reports whether a decoded frozen group belongs to an
+// ordered continuation set. Quiet groups are never touched by the tail
+// canceller, so their multipart delivery behavior is unchanged.
 func isOrderedFrozenGroup(group string) bool {
-	return strings.HasPrefix(group, "tompub-group|") || strings.HasPrefix(group, "digest-group|")
+	return strings.HasPrefix(group, "tompub-group|") || strings.HasPrefix(group, "digest-group|") ||
+		strings.HasPrefix(group, changeTimelineGroupPrefix) || strings.HasPrefix(group, tomrevTimelineGroupPrefix)
+}
+
+// rootAcceptedFrozenGroup reports groups whose tails can only exist after
+// their root was durably accepted. Digest and both timeline groups create
+// tails inside the root's settlement transaction; publication groups freeze
+// every part at evaluation and need a committed earlier part first.
+func rootAcceptedFrozenGroup(group string) bool {
+	return strings.HasPrefix(group, "digest-group|") ||
+		strings.HasPrefix(group, changeTimelineGroupPrefix) || strings.HasPrefix(group, tomrevTimelineGroupPrefix)
 }
 
 // checkDigestFreshness runs the optional digest supersession check for one
@@ -212,7 +227,9 @@ func (o *Outbox) reconcileFrozenSuccessors(ctx context.Context) error {
 SELECT p.dedup_key, p.kind, p.state, COALESCE(pd.terminal_reason_code,'')
 FROM intents p JOIN deliveries pd ON pd.intent_id=p.id
 WHERE (p.dedup_key LIKE 'frozen:6469676573742d67726f75707c%'
-    OR p.dedup_key LIKE 'frozen:746f6d7075622d67726f75707c%')
+    OR p.dedup_key LIKE 'frozen:746f6d7075622d67726f75707c%'
+    OR p.dedup_key LIKE 'frozen:6368616e67652d74696d656c696e652d67726f75707c%'
+    OR p.dedup_key LIKE 'frozen:746f6d7265762d74696d656c696e652d67726f75707c%')
  AND p.state IN ('cancelled','failed','blocked','skipped','expired','uncertain')
  AND EXISTS (
   SELECT 1 FROM intents s JOIN deliveries sd ON sd.intent_id=s.id
@@ -307,7 +324,7 @@ ORDER BY dedup_key`)
 		}
 		// Digest tails cannot exist before their root was accepted; a
 		// publication group is only a continuation once a part started.
-		if !strings.HasPrefix(group, "digest-group|") && !progressed {
+		if !rootAcceptedFrozenGroup(group) && !progressed {
 			return nil
 		}
 		// Commit the first part with up to 99 successors, then drain the

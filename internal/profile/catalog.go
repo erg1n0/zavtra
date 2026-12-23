@@ -151,6 +151,36 @@ func (s *Service) queueMapped(ctx context.Context, region model.RegionID, operat
 	return nil
 }
 
+// ScopeAvailable reports whether a saved scope is still offered by current
+// policy: an enabled region, an existing operator route and the exact mapped
+// queue. It is read-only: an unavailable scope keeps the profile and its
+// settings intact and never substitutes a different region, operator or queue.
+func (s *Service) ScopeAvailable(ctx context.Context, region model.RegionID, operator model.OperatorID, queue model.QueueKey) (bool, error) {
+	if region == "" || operator == "" || queue == "" {
+		return false, nil
+	}
+	if _, err := s.enabledRegion(ctx, region); err != nil {
+		if errors.Is(err, apperr.ErrRegionUnsupported) {
+			return false, nil
+		}
+		return false, err
+	}
+	exists, err := s.operatorExists(ctx, region, operator)
+	if err != nil {
+		return false, err
+	}
+	if !exists {
+		return false, nil
+	}
+	if err := s.queueMapped(ctx, region, operator, queue); err != nil {
+		if errors.Is(err, apperr.ErrUnmappedQueue) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
 // Localities returns the verified list for a region. A region without a
 // verified list yields no options and no picker.
 func (s *Service) Localities(ctx context.Context, region model.RegionID) ([]LocalityOption, error) {

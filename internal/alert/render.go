@@ -9,8 +9,22 @@ import (
 	"unicode/utf16"
 
 	"energy-mk/internal/schedule/model"
+	sharedpresentation "energy-mk/internal/schedule/presentation"
 	"energy-mk/internal/schedule/status"
 )
+
+// qualifyAlertText prepends the complete canonical qualification frame to a
+// compact alert body and fails closed when the composed message exceeds the
+// escaped-HTML UTF-16 bound. It never truncates or returns a partial body.
+func qualifyAlertText(text string) (string, error) {
+	if !sharedpresentation.HasQualificationFrameText(text) {
+		text = strings.Join(sharedpresentation.QualificationFrame(), "\n") + "\n" + text
+	}
+	if digestUTF16Units(text) > maxDigestUTF16 {
+		return "", fmt.Errorf("%w: qualified compact alert", ErrDigestTooLong)
+	}
+	return text, nil
+}
 
 // This file renders the schedule-derived user copy. Every automatic alert is
 // three compact lines — a bold headline, the region and queue, the Kyiv
@@ -39,14 +53,22 @@ const (
 	headlineDigest           = "🔄 Оновлено графік відключень"
 )
 
-// RenderAttemptStatus replaces only the prewarning or restoration event icon
-// in an attempt-local copy. Other headlines, including the yellow certainty
-// downgrade, are unchanged. Frozen intent text is never modified.
+// RenderAttemptStatus replaces only the icon of an eligible approaching or
+// restoration headline in an attempt-local copy. Prewarning, combined late
+// warning and the future possible-to-definite upgrade share the approaching
+// headline; the yellow certainty downgrade and all other headlines are
+// unchanged. For late warnings and changes a non-approaching headline is left
+// untouched, because those kinds also carry neutral and compact presentations.
+// Frozen intent text is never modified.
 func RenderAttemptStatus(kind Kind, text, circle string) (string, bool) {
 	var headline, icon string
+	lenient := false
 	switch kind {
 	case KindPrewarning:
 		headline, icon = headlineWarning, "🔔"
+	case KindLateWarning, KindChange:
+		headline, icon = headlineWarning, "🔔"
+		lenient = true
 	case KindRestoration:
 		headline, icon = headlineRestoration, "⏱️"
 	default:
@@ -55,11 +77,56 @@ func RenderAttemptStatus(kind Kind, text, circle string) (string, bool) {
 	if circle != "🔴" && circle != "🟡" && circle != "🟢" {
 		return "", false
 	}
-	prefix := "<b>" + headline + "</b>"
-	if !strings.HasPrefix(text, prefix) {
+	frame := qualificationTextPrefix()
+	framed := strings.HasPrefix(text, frame)
+	if framed {
+		text = text[len(frame):]
+	} else if hasMalformedQualificationFrame(text) {
 		return "", false
 	}
-	return "<b>" + circle + strings.TrimPrefix(text[len("<b>"):], icon), true
+	prefix := "<b>" + headline + "</b>"
+	if !strings.HasPrefix(text, prefix) {
+		if lenient && !framed {
+			return text, true
+		}
+		return "", false
+	}
+	rest := text[len(prefix):]
+	if rest != "" && rest[0] != '\n' {
+		return "", false
+	}
+	rendered := "<b>" + circle + strings.TrimPrefix(text[len("<b>"):], icon)
+	if framed {
+		return frame + rendered, true
+	}
+	return rendered, true
+}
+
+func qualificationTextPrefix() string {
+	return strings.Join(sharedpresentation.QualificationFrame(), "\n") + "\n"
+}
+
+// hasMalformedQualificationFrame reports whether unframed text carries any
+// canonical qualification line or recognizable fragment of one. Exact prefixes
+// are handled separately; partial, misplaced or altered frames fail closed.
+func hasMalformedQualificationFrame(text string) bool {
+	if sharedpresentation.HasQualificationFrameText(text) {
+		return true
+	}
+	frame := sharedpresentation.QualificationFrame()
+	status := strings.TrimPrefix(sharedpresentation.QualificationStatusLabel, "🟡 ")
+	notice := strings.TrimSuffix(sharedpresentation.QualificationNotice, ".")
+	for _, line := range strings.Split(text, "\n") {
+		switch {
+		case line == frame[0], line == frame[1], line == frame[2]:
+			return true
+		case strings.Contains(line, status),
+			strings.Contains(line, notice),
+			strings.HasPrefix(line, sharedpresentation.QualificationPlannedLabel):
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Evaluator) renderPrewarning(profile Profile, item Item, observation observedInterval) string {
@@ -175,22 +242,6 @@ func (e *Evaluator) renderTomorrowRevision(profile Profile, label string, snapsh
 		}
 	}
 	return e.alertText(profile, headlineTomorrowRevision, date, window, strings.Join(details, "; "), updatedAt)
-}
-
-func (e *Evaluator) renderQuietPrewindow(profile Profile, payload Payload) string {
-	date := displayLabel(payload.DateLabel)
-	if date == "" {
-		date = e.quietDate(payload.QuietWindowStart)
-	}
-	lines := make([]string, 0, len(payload.Intervals))
-	for _, item := range payload.Intervals {
-		lines = append(lines, fmt.Sprintf("%s %s — %s", e.itemDate(item), itemRange(item), article(item)))
-	}
-	window := ""
-	if !payload.QuietWindowStart.IsZero() && !payload.QuietWindowEnd.IsZero() {
-		window = payload.QuietWindowStart.In(e.kyiv).Format("15:04") + "–" + payload.QuietWindowEnd.In(e.kyiv).Format("15:04")
-	}
-	return e.alertText(profile, headlineQuiet, date, window, strings.Join(lines, "; "), time.Time{})
 }
 
 func (e *Evaluator) renderQuietPostwindow(profile Profile, payload Payload) string {

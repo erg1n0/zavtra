@@ -1,12 +1,51 @@
 {{define "content"}}
 <h1>Панель</h1>
-<p class="muted">Стан на {{.Dashboard.CheckedAt}}. Оновлення виконується під час кожного циклу опитування.</p>
+<p class="muted">Час перевірки сторінки: {{.Dashboard.CheckedAt}}. Оновлення виконується під час кожного циклу опитування.</p>
 <ul class="stats">
 <li><strong>{{.Dashboard.Healthy}}</strong>здорові регіони</li>
 <li class="degraded"><strong>{{.Dashboard.Degraded}}</strong>деградовано</li>
 <li><strong>{{.Dashboard.Disabled}}</strong>вимкнено</li>
 <li><strong>{{.Dashboard.PendingDeletions}}</strong>запитів на видалення</li>
 </ul>
+<p><a href="/admin/deletions">Черга видалення</a> · <a href="/admin/analytics">Аналітика</a></p>
+<h2>Джерела за регіонами</h2>
+{{range $region := .Dashboard.Regions}}
+<article class="region-card" id="dashboard-region-{{.ID}}">
+<h3><a href="/admin/sources#region-{{.ID}}">{{.Name}}</a></h3>
+<dl class="facts">
+<div><dt>Увімкнено</dt><dd>{{if not .EnabledKnown}}не визначено{{else if .Enabled}}так{{else}}ні{{end}}</dd></div>
+{{if and .EnabledKnown .Enabled .Coverage}}
+<div><dt>Покриття</dt><dd><span class="state {{.CoverageKey}}">{{.Coverage}}</span></dd></div>
+{{else}}
+<div><dt>Стан</dt><dd><span class="state {{.StateKey}}">{{.State}}</span></dd></div>
+{{end}}
+{{if .Operators}}
+</dl>
+{{range .Operators}}
+<h4>{{.Name}}</h4>
+<dl class="facts">
+<div><dt>Активне джерело</dt><dd>{{if not $region.Enabled}}—{{else if .SelectionKnown}}{{.SelectedSource}}{{else}}не визначено{{end}}</dd></div>
+<div><dt>Роль</dt><dd>{{if and $region.Enabled .Role}}{{.Role}}{{else}}—{{end}}</dd></div>
+<div><dt>Стан</dt><dd>{{if not $region.EnabledKnown}}<span class="state unknown">не визначено</span>{{else if $region.Enabled}}<span class="state {{.StateKey}}">{{.State}}</span>{{else}}<span class="state disabled">вимкнено</span>{{end}}</dd></div>
+{{$observed := and $region.Enabled .HasObservations}}
+<div><dt>Останній успіх</dt><dd>{{if and $observed .LastSuccess}}{{.LastSuccess}}{{if .Age}} <span class="muted">({{.Age}})</span>{{end}}{{else}}—{{end}}</dd></div>
+<div><dt>Збої</dt><dd>{{if $observed}}{{.Failures}}{{else}}—{{end}}</dd></div>
+<div><dt>Клас помилки</dt><dd>{{if and $observed .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}</dd></div>
+</dl>
+{{if and $observed .Reason.Explanation}}<p>Причина переходу: {{.Reason.Explanation}}{{if .Reason.Class}} ({{.Reason.Class}}){{end}}</p>{{end}}
+{{end}}
+{{else}}
+<div><dt>Активне джерело</dt><dd>{{if .ActiveSourceKnown}}{{if .ActiveSource}}{{.ActiveSource}}{{else}}не визначено{{end}}{{else}}не визначено{{end}}</dd></div>
+{{if .Role}}<div><dt>Роль</dt><dd>{{.Role}}</dd></div>{{end}}
+<div><dt>Останній успіх</dt><dd>{{if .HasObservations}}{{.LastSuccess}} <span class="muted">({{.Age}})</span>{{else}}—{{end}}</dd></div>
+<div><dt>Збої</dt><dd>{{if .HasObservations}}{{.Failures}}{{else}}—{{end}}</dd></div>
+<div><dt>Клас помилки</dt><dd>{{if .HasObservations}}{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}{{else}}—{{end}}</dd></div>
+</dl>
+{{if .Reasons}}<ul class="reasons">{{range .Reasons}}<li>{{.Scope}} — {{.Explanation}}{{if .Class}} ({{.Class}}){{end}}</li>{{end}}</ul>{{end}}
+{{end}}
+{{template "reserved" .Reserved}}
+</article>
+{{else}}<p class="muted">Оголошених регіонів немає.</p>{{end}}
 {{if .Dashboard.RefreshAvailable}}
 <form method="post" action="/admin/refresh">
 <input type="hidden" name="csrf_token" value="{{.CSRFToken}}">
@@ -19,23 +58,10 @@
 </form>
 <p class="muted">Позачергове оновлення не змінює частоту звичайного опитування.</p>
 {{end}}
-<h2>Джерела за регіонами</h2>
-<table>
-<thead><tr><th>Регіон</th><th>Стан</th><th>Останній успіх</th><th>Збої</th><th>Клас помилки</th></tr></thead>
-<tbody>
-{{range .Dashboard.Regions}}<tr>
-<td>{{.Name}}{{if not .Enabled}} <span class="muted">(вимкнено)</span>{{end}}</td>
-<td><span class="state {{.StateKey}}">{{.State}}</span></td>
-<td>{{if .Enabled}}{{.LastSuccess}} <span class="muted">{{.Age}}</span>{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{.Failures}}{{else}}—{{end}}</td>
-<td>{{if .Enabled}}{{if .ErrorClass}}{{.ErrorClass}}{{else}}—{{end}}{{else}}—{{end}}</td>
-</tr>{{end}}
-</tbody>
-</table>
-<h2>Останні оголошення</h2>
+<h2>Останні оголошення (прогрес оголошень)</h2>
 {{if .Dashboard.Announcements}}
 <table>
-<thead><tr><th>Текст</th><th>Аудиторія</th><th>Стан</th><th>Прогрес</th></tr></thead>
+<thead><tr><th>Текст</th><th>Аудиторія</th><th>Стан</th><th>Прогрес оголошень</th></tr></thead>
 <tbody>
 {{range .Dashboard.Announcements}}<tr>
 <td><a href="/admin/announcements/{{.ID}}">{{.Body}}</a></td>
@@ -46,5 +72,4 @@
 </tbody>
 </table>
 {{else}}<p class="muted">Оголошень ще немає.</p>{{end}}
-<p><a href="/admin/deletions">Черга видалення</a> · <a href="/admin/analytics">Аналітика</a></p>
 {{end}}

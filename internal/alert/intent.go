@@ -47,7 +47,9 @@ const (
 	KindTomorrowPublication Kind = "tomorrow_publication"
 	// KindTomorrowRevision reports a change to tomorrow's published schedule.
 	KindTomorrowRevision Kind = "tomorrow_revision"
-	// KindQuietPrewindow is the summary sent five minutes before quiet hours.
+	// KindQuietPrewindow is the retired pre-window summary kind, retained so
+	// persisted legacy work still decodes and is identified for retirement. No
+	// current producer emits it.
 	KindQuietPrewindow Kind = "quiet_prewindow"
 	// KindQuietPostwindow is the summary sent when quiet hours end.
 	KindQuietPostwindow Kind = "quiet_postwindow"
@@ -228,6 +230,10 @@ type Intent struct {
 	// cross-source gate. It is derived from normalized fields, never an
 	// adapter interval id.
 	SemanticSubject string
+	// Presentation carries evaluation-time policy provenance that app
+	// preparation embeds in the stored presentation evidence. It is not part
+	// of the semantic payload JSON and stays zero for legacy/trusted intents.
+	Presentation PresentationEvidence
 }
 
 // Decode unmarshals the structured payload.

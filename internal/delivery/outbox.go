@@ -23,6 +23,7 @@ import (
 	"syscall"
 	"time"
 
+	"energy-mk/internal/alert"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
 	"energy-mk/internal/logging"
@@ -212,6 +213,7 @@ type Options struct {
 	Boundary       BoundaryGuard
 	Digests        DigestFreshness
 	Publications   PublicationFreshness
+	Timelines      TimelineHook
 	Logger         *slog.Logger
 	// Diagnostics carries worker-loop faults that are not delivery lifecycle
 	// records. Delivery lifecycle logs may be routed through a filtering sink,
@@ -236,6 +238,7 @@ type Outbox struct {
 	boundary       BoundaryGuard
 	digests        DigestFreshness
 	publications   PublicationFreshness
+	timelines      TimelineHook
 	log            *slog.Logger
 	diag           *slog.Logger
 	cfg            Config
@@ -243,6 +246,8 @@ type Outbox struct {
 	owner          string
 	jitter         func() float64
 	refreshes      *scheduleRefreshCoordinator
+	owners         *ownerGuard
+	ownerOnce      sync.Once
 }
 
 // NewOutbox validates collaborators and returns an outbox.
@@ -297,6 +302,7 @@ func NewOutbox(db DB, opts Options) (*Outbox, error) {
 		boundary:       opts.Boundary,
 		digests:        opts.Digests,
 		publications:   opts.Publications,
+		timelines:      opts.Timelines,
 		log:            logger,
 		diag:           diagnostics,
 		cfg:            cfg,
@@ -304,6 +310,7 @@ func NewOutbox(db DB, opts Options) (*Outbox, error) {
 		owner:          owner,
 		jitter:         jitter,
 		refreshes:      newScheduleRefreshCoordinator(),
+		owners:         newOwnerGuard(),
 	}, nil
 }
 
@@ -322,6 +329,11 @@ type intentPayload struct {
 	// digest root) a frozen continuation part belongs to. Send-start
 	// freshness checks compare against its creation.
 	FrozenRoot string `json:"frozen_root,omitempty"`
+	// Primary and Presentation carry the semantic interval and the versioned
+	// variant evidence needed for the final approaching-vs-current decision.
+	// They mirror the alert payload and are never rewritten by delivery.
+	Primary      *alert.Item                `json:"primary,omitempty"`
+	Presentation alert.PresentationEvidence `json:"presentation,omitempty"`
 	// Frozen identity fields, persisted by the app bridge on frozen
 	// continuation parts and decoded here for send-start freshness checks.
 	// They are diagnostic and identity inputs only; delivery never writes
@@ -596,10 +608,18 @@ func (o *Outbox) sqlDB() *sql.DB {
 // transactions; otherwise the callback receives nil and must use Exec/Query
 // directly.
 func (o *Outbox) withTx(ctx context.Context, fn func(*sql.Tx) error) error {
+	ctx, buffer := withClosureBuffer(ctx)
+	var err error
 	if db := o.sqlDB(); db != nil {
-		return store.WithTx(ctx, db, fn)
+		err = store.WithTx(ctx, db, fn)
+	} else {
+		err = fn(nil)
 	}
-	return fn(nil)
+	if err != nil {
+		return err
+	}
+	o.flushClosures(ctx, buffer)
+	return nil
 }
 
 // Counts is the administrative delivery-state summary.
@@ -719,7 +739,17 @@ func (o *Outbox) ProcessOnce(ctx context.Context) (Batch, error) {
 // cancel continuations while another worker may still be sending. Run performs
 // that cleanup once every worker has stopped.
 func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, error) {
+	ctx, _ = withClosureBuffer(ctx)
+	if err := o.ownerGuard().beginPass(); err != nil {
+		return Batch{}, err
+	}
+	defer o.ownerGuard().endPass()
 	var batch Batch
+	// A failed candidate is excluded for this pass only. Its durable settlement
+	// or claim loss settles the long-term outcome; the exclusion stops a poison
+	// item from being claimed again in the same pass.
+	excluded := make(map[string]struct{})
+	var scopedErrs []error
 	for range o.cfg.BatchSize {
 		if err := ctx.Err(); err != nil {
 			if !cleanOnShutdown {
@@ -736,6 +766,9 @@ func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, 
 		if _, err := o.reconcileActivation(ctx); err != nil {
 			return batch, err
 		}
+		if err := o.reconcilePrewindowRetirement(ctx); err != nil {
+			return batch, err
+		}
 		if err := o.reconcileHeldIntents(ctx); err != nil {
 			return batch, err
 		}
@@ -745,16 +778,41 @@ func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, 
 		if err := o.reconcileFrozenSuccessors(ctx); err != nil {
 			return batch, err
 		}
-		item, ok, err := o.claim(ctx)
+		item, ok, err := o.claim(ctx, excluded)
 		if err != nil {
-			return batch, err
+			o.ownerGuard().release(item.ClaimToken)
+			var failure *itemFailure
+			if !errors.As(err, &failure) {
+				return batch, errors.Join(append(scopedErrs, err)...)
+			}
+			excluded[failure.item.DeliveryID] = struct{}{}
+			scopedErrs = append(scopedErrs, err)
+			batch.Processed++
+			batch.Failed++
+			continue
 		}
 		if !ok {
-			return batch, nil
+			break
 		}
 		result, err := o.dispatch(ctx, item)
+		o.ownerGuard().release(item.ClaimToken)
 		if err != nil {
-			return batch, err
+			var failure *itemFailure
+			if !errors.As(err, &failure) {
+				return batch, errors.Join(append(scopedErrs, err)...)
+			}
+			// The token-conditional settlement is the only write this failure
+			// may make. An unscoped storage, invariant, or lease failure was
+			// already rejected by newItemFailure and returns above.
+			if settleErr := o.settleItemFailure(ctx, failure); settleErr != nil &&
+				!errors.Is(settleErr, errClaimLost) {
+				return batch, errors.Join(append(scopedErrs, err, settleErr)...)
+			}
+			excluded[item.DeliveryID] = struct{}{}
+			scopedErrs = append(scopedErrs, err)
+			batch.Processed++
+			batch.Failed++
+			continue
 		}
 		batch.Processed++
 		switch {
@@ -772,7 +830,7 @@ func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, 
 			batch.Suppressed++
 		}
 	}
-	return batch, nil
+	return batch, errors.Join(scopedErrs...)
 }
 
 // Run recovers interrupted attempts, then dispatches until ctx ends. A clean
@@ -782,6 +840,10 @@ func (o *Outbox) processOnce(ctx context.Context, cleanOnShutdown bool) (Batch, 
 // A cleanup failure is returned even when the shutdown context ended with
 // context.Canceled, while a deadline remains matchable through errors.Is.
 func (o *Outbox) Run(ctx context.Context) error {
+	if err := o.ownerGuard().enterWorker(); err != nil {
+		return err
+	}
+	defer o.ownerGuard().exitWorker()
 	if _, err := o.Recover(ctx); err != nil {
 		if ctx.Err() == nil {
 			return err
@@ -830,7 +892,7 @@ func (o *Outbox) worker(ctx context.Context) {
 // claim selects and leases the oldest due delivery that has no in-flight
 // delivery for the same user or chat. Claiming is atomic, so two workers never
 // send to one chat at once.
-func (o *Outbox) claim(ctx context.Context) (claimed, bool, error) {
+func (o *Outbox) claim(ctx context.Context, excluded ...map[string]struct{}) (claimed, bool, error) {
 	dueNow := o.clock.Now().UTC()
 	now := dueNow.Truncate(time.Second)
 	var item claimed
@@ -839,6 +901,11 @@ func (o *Outbox) claim(ctx context.Context) (claimed, bool, error) {
 		return claimed{}, false, err
 	}
 	item.ClaimToken = token
+	// Registration precedes the claim's durable visibility, so an expiry
+	// sweep cannot mistake a live attempt for abandonment. The token is
+	// released by the owning pass after settlement and cleanup.
+	o.ownerGuard().register(token)
+	o.ownerGuard().markClaim()
 	var payloadRaw, notBefore, expiresAt string
 	err = o.withTx(ctx, func(tx *sql.Tx) error {
 		if tx == nil {
@@ -848,7 +915,7 @@ func (o *Outbox) claim(ctx context.Context) (claimed, bool, error) {
 		// seconds. Normalize their fractional part to nine digits before the
 		// text comparison; RFC3339Nano's variable precision is not lexically
 		// ordered against a whole-second timestamp.
-		row := tx.QueryRowContext(ctx, `
+		query := `
 SELECT d.id, d.intent_id, i.dedup_key, d.user_id, d.chat_id, COALESCE(i.profile_id,''), i.kind, i.payload, i.not_before, i.expires_at, COALESCE(i.source_id,''), i.source_epoch
 FROM deliveries d
 JOIN intents i ON i.id = d.intent_id
@@ -867,6 +934,8 @@ WHERE d.state = 'pending' AND i.state = 'pending'
 	))
   AND (i.dedup_key NOT LIKE 'frozen:6469676573742d67726f75707c%'
        AND i.dedup_key NOT LIKE 'frozen:746f6d7075622d67726f75707c%'
+       AND i.dedup_key NOT LIKE 'frozen:6368616e67652d74696d656c696e652d67726f75707c%'
+       AND i.dedup_key NOT LIKE 'frozen:746f6d7265762d74696d656c696e652d67726f75707c%'
        OR NOT EXISTS (
 		SELECT 1 FROM intents earlier
 		WHERE earlier.dedup_key >= substr(i.dedup_key, 1, length(i.dedup_key) - 10)
@@ -877,7 +946,21 @@ WHERE d.state = 'pending' AND i.state = 'pending'
 	SELECT 1 FROM deliveries other WHERE other.state = 'in_flight'
 	AND (other.user_id = d.user_id OR other.chat_id = d.chat_id))
 ORDER BY i.created_at ASC, i.id ASC
-LIMIT 1`, formatTime(now), dueNow.Format("2006-01-02T15:04:05.000000000"))
+LIMIT 1`
+		args := []any{formatTime(now), dueNow.Format("2006-01-02T15:04:05.000000000")}
+		if len(excluded) > 0 && len(excluded[0]) > 0 {
+			ids := make([]string, 0, len(excluded[0]))
+			for id := range excluded[0] {
+				ids = append(ids, id)
+			}
+			placeholders := strings.TrimSuffix(strings.Repeat("?,", len(ids)), ",")
+			query = strings.Replace(query, "\nORDER BY i.created_at",
+				"\n AND d.id NOT IN ("+placeholders+")\nORDER BY i.created_at", 1)
+			for _, id := range ids {
+				args = append(args, id)
+			}
+		}
+		row := tx.QueryRowContext(ctx, query, args...)
 		if err := row.Scan(&item.DeliveryID, &item.IntentID, &item.Key, &item.UserID, &item.ChatID,
 			&item.ProfileID, &item.Kind, &payloadRaw, &notBefore, &expiresAt, &item.SourceID, &item.SourceEpoch); err != nil {
 			if errors.Is(err, sql.ErrNoRows) {
@@ -907,6 +990,9 @@ WHERE id=? AND state='pending'`, token, formatTime(now.Add(o.cfg.ClaimTTL)), for
 		return claimed{}, false, nil
 	}
 	if err != nil {
+		if item.DeliveryID != "" {
+			return item, false, newItemFailure(item, "validation_error", err, true)
+		}
 		return claimed{}, false, err
 	}
 	payload, err := decodePayload(payloadRaw)
@@ -965,7 +1051,8 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 
 	recipient, err := o.recipients.Recipient(ctx, item.UserID, item.ProfileID)
 	if err != nil {
-		return result, fmt.Errorf("read recipient %d: %w", item.UserID, err)
+		return result, newItemFailure(item, itemFailureReason(err),
+			fmt.Errorf("read recipient %d: %w", item.UserID, err), false)
 	}
 	rules := DispatchRules{ExpiresAt: item.ExpiresAt, Quiet: item.Payload.Quiet, Emergency: item.Payload.Emergency}
 	verdict := Decide(now, rules, recipient, o.cfg.Location)
@@ -977,10 +1064,10 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 				if errors.Is(err, errClaimLost) {
 					return o.lostClaimResult(ctx, item)
 				}
-				failure := failureOf(err)
-				skipped, skipErr := o.skipClaim(ctx, item, 0, string(failure))
-				skipped.Failure = failure
-				return skipped, skipErr
+				if errors.Is(err, ErrScheduleStorage) {
+					return result, err
+				}
+				return o.settleRefreshFailure(ctx, item, 0, err)
 			}
 		case o.schedule != nil:
 			usable, err := o.schedule.ScheduleUsable(ctx, item.ProfileID)
@@ -1024,6 +1111,34 @@ func (o *Outbox) dispatch(ctx context.Context, item claimed) (Result, error) {
 	default:
 		result.State = "skipped"
 		return result, o.finishPreflight(ctx, item, "skipped", 0, verdict.Reason)
+	}
+}
+
+// settleRefreshFailure classifies a pre-send refresh failure. Storage failures
+// never reach it. Authority/scope fences cancel this attempt and its frozen
+// successors; other refusals skip without transport.
+func (o *Outbox) settleRefreshFailure(ctx context.Context, item claimed, attempt int, err error) (Result, error) {
+	result := Result{IntentKey: item.Key}
+	failure := failureOf(err)
+	if isAuthorityFenceFailure(failure) {
+		result.State = "cancelled"
+		result.Failure = failure
+		return result, o.finishPreflight(ctx, item, "cancelled", attempt, string(failure))
+	}
+	skipped, skipErr := o.skipClaim(ctx, item, attempt, string(failure))
+	skipped.Failure = failure
+	return skipped, skipErr
+}
+
+// isAuthorityFenceFailure reports whether a deterministic authority/scope
+// fence must cancel unsent work (and its frozen successors).
+func isAuthorityFenceFailure(failure ScheduleFailure) bool {
+	switch failure {
+	case ScheduleFailureSourceEpochChanged, ScheduleFailureScopeMismatch,
+		ScheduleFailure("activation_changed"), ScheduleFailure("scope_changed"):
+		return true
+	default:
+		return false
 	}
 }
 
@@ -1086,29 +1201,34 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 		if errors.Is(err, errClaimLost) {
 			return o.lostClaimResult(ctx, item)
 		}
-		failure := failureOf(err)
-		skipped, skipErr := o.skipClaim(ctx, item, attempt, string(failure))
-		skipped.Failure = failure
-		return skipped, skipErr
+		if errors.Is(err, ErrScheduleStorage) {
+			return result, err
+		}
+		return o.settleRefreshFailure(ctx, item, attempt, err)
 	}
 
 	text := item.Payload.Text
 	var prepared BatchPrepare
-	if batchID, isBatch := batchIdentity(item); isBatch {
-		if o.batch == nil {
-			return o.skipClaim(ctx, item, attempt, "batch_hook_missing")
+	// Timeline roots are rendered inside commitSendStart after its claim lock
+	// and decision instant sample; they never use a separate pre-send
+	// preparation transaction as the source of truth.
+	if !isTimelineRoot(item.Key, item.RawPayload) {
+		if batchID, isBatch := batchIdentity(item); isBatch {
+			if o.batch == nil {
+				return o.skipClaim(ctx, item, attempt, "batch_hook_missing")
+			}
+			var err error
+			prepared, err = o.prepareBatch(ctx, item, batchID)
+			if err != nil {
+				return result, err
+			}
+			if prepared.Suppress {
+				return o.skipClaim(ctx, item, attempt, prepared.Reason)
+			}
 		}
-		var err error
-		prepared, err = o.prepareBatch(ctx, item, batchID)
-		if err != nil {
-			return result, err
-		}
-		if prepared.Suppress {
-			return o.skipClaim(ctx, item, attempt, prepared.Reason)
-		}
-		if prepared.Text != "" {
-			text = prepared.Text
-		}
+	}
+	if prepared.Text != "" {
+		text = prepared.Text
 	}
 
 	// Durable send-start. Content and digest preparation are complete; this
@@ -1133,6 +1253,10 @@ func (o *Outbox) send(ctx context.Context, item claimed) (Result, error) {
 	}
 	if decision.Text != "" {
 		text = decision.Text
+	}
+	if decision.Group != "" || len(decision.Tail) > 0 {
+		prepared.Tail = decision.Tail
+		prepared.Group = decision.Group
 	}
 
 	sendCtx, cancel := context.WithTimeout(ctx, o.cfg.SendTimeout)
@@ -1248,11 +1372,52 @@ func (o *Outbox) skipIneligible(ctx context.Context, item claimed, attempt int, 
 func (o *Outbox) skipClaim(ctx context.Context, item claimed, attempt int, reason string) (Result, error) {
 	if err := o.skipIneligible(ctx, item, attempt, reason); err != nil {
 		if errors.Is(err, errClaimLost) {
+			closed, closeErr := o.closeAbandonedAttempt(ctx, item, attempt)
+			if closeErr != nil {
+				return Result{IntentKey: item.Key}, closeErr
+			}
+			if closed {
+				o.emitTerminalSkip(ctx, item, attempt, "skipped", string(preflightReason(reason)))
+			}
 			return o.lostClaimResult(ctx, item)
 		}
 		return Result{IntentKey: item.Key}, err
 	}
 	return Result{IntentKey: item.Key, State: "skipped"}, nil
+}
+
+// closeAbandonedAttempt closes this worker's still-open pre-transport attempt
+// when another writer already settled the delivery (for example a deletion
+// cancelled it while the worker was paced). The delivery's recorded outcome
+// stays untouched; it returns true only when this call closed the attempt, so
+// the late skip is logged once instead of competing with the recorded result.
+func (o *Outbox) closeAbandonedAttempt(ctx context.Context, item claimed, attempt int) (bool, error) {
+	if attempt <= 0 {
+		return false, nil
+	}
+	var closed bool
+	err := o.withTx(ctx, func(tx *sql.Tx) error {
+		var live int
+		if err := tx.QueryRowContext(ctx, `
+SELECT COUNT(*) FROM deliveries WHERE id=? AND state='in_flight' AND COALESCE(claimed_by,'')=?`,
+			item.DeliveryID, item.ClaimToken).Scan(&live); err != nil {
+			return fmt.Errorf("check abandoned claim: %w", store.Translate(err))
+		}
+		if live != 0 {
+			return nil
+		}
+		ok, err := store.CloseNotificationAttemptTx(ctx, tx, item.DeliveryID, store.AttemptClosure{
+			Number: attempt, Outcome: "cancelled", Facts: store.AttemptFacts{
+				Stage: "preflight", Class: "none", Transmission: "not_attempted", Retry: "not_retryable_before_send",
+			},
+		}, o.now())
+		if err != nil {
+			return fmt.Errorf("close abandoned attempt: %w", store.Translate(err))
+		}
+		closed = ok
+		return nil
+	})
+	return closed, err
 }
 
 // lostClaimResult reports the outcome another writer recorded for a claim this
@@ -1282,6 +1447,9 @@ type interrupted struct {
 	key        string
 	kind       string
 	claimedBy  string
+	// expired is set only by the serialized periodic sweep. Startup recovery
+	// keeps its distinct, non-expiry-guarded rules.
+	expired bool
 }
 
 // Recover releases durably scheduled retries and classifies other interrupted
@@ -1293,14 +1461,28 @@ type interrupted struct {
 // generation closed, in one transaction: an interruption during recovery
 // leaves the attempt intact for the next run.
 func (o *Outbox) Recover(ctx context.Context) (int, error) {
+	return o.recover(ctx, false)
+}
+
+// recoverLegacy settles only interrupted attempts that never committed a
+// send-start marker. Activation uses it so a live worker whose send-start
+// already committed is not recalled as uncertain by the cutover.
+func (o *Outbox) recoverLegacy(ctx context.Context) (int, error) {
+	return o.recover(ctx, true)
+}
+
+func (o *Outbox) recover(ctx context.Context, legacyOnly bool) (int, error) {
 	now := o.now()
-	found, err := o.selectInterrupted(ctx)
+	found, err := o.selectInterruptedFor(ctx, legacyOnly)
 	if err != nil {
 		return 0, err
 	}
 	settled := 0
 	for _, entry := range found {
-		attempt, err := o.recoverInterrupted(ctx, entry, now)
+		if o.ownerGuard().startupPhase() && o.ownerGuard().isActive(entry.claimedBy) {
+			continue
+		}
+		attempt, err := o.recoverInterrupted(ctx, entry, now, legacyOnly)
 		if err != nil {
 			return 0, err
 		}
@@ -1324,10 +1506,21 @@ func (o *Outbox) Recover(ctx context.Context) (int, error) {
 // selectInterrupted lists the attempts currently left in flight, capturing the
 // claim each was selected under.
 func (o *Outbox) selectInterrupted(ctx context.Context) ([]interrupted, error) {
-	rows, err := o.db.QueryContext(ctx, `
+	return o.selectInterruptedFor(ctx, false)
+}
+
+// selectInterruptedFor lists interrupted attempts, optionally excluding attempts
+// with a committed send-start marker because they may be a live transport call
+// rather than interrupted legacy work.
+func (o *Outbox) selectInterruptedFor(ctx context.Context, legacyOnly bool) ([]interrupted, error) {
+	query := `
 SELECT d.id, d.intent_id, i.dedup_key, i.kind, COALESCE(d.claimed_by,'')
 FROM deliveries d JOIN intents i ON i.id = d.intent_id
-WHERE d.state = 'in_flight'`)
+WHERE d.state = 'in_flight'`
+	if legacyOnly {
+		query += ` AND i.send_started_at IS NULL AND i.state <> 'sending'`
+	}
+	rows, err := o.db.QueryContext(ctx, query)
 	if err != nil {
 		return nil, fmt.Errorf("find interrupted deliveries: %w", store.Translate(err))
 	}
@@ -1351,9 +1544,11 @@ WHERE d.state = 'in_flight'`)
 // first and is the claim recheck: if a live worker retried or otherwise settled
 // the attempt after the selection, no row matches, the recorded outcome stands,
 // and no attempt, intent, ledger, held duplicate, or digest generation is
-// touched. It returns the recorded attempt number, or zero when the claim was
-// already settled.
-func (o *Outbox) recoverInterrupted(ctx context.Context, entry interrupted, now time.Time) (int, error) {
+// touched. When legacyOnly is set, the same update atomically rechecks the
+// legacy predicate so a worker that commits send-start after the selection is
+// left running rather than settled uncertain. It returns the recorded attempt
+// number, or zero when the claim was already settled.
+func (o *Outbox) recoverInterrupted(ctx context.Context, entry interrupted, now time.Time, legacyOnly bool) (int, error) {
 	released, err := o.recoverRetry(ctx, entry, now)
 	if err != nil || released {
 		return 0, err
@@ -1361,15 +1556,27 @@ func (o *Outbox) recoverInterrupted(ctx context.Context, entry interrupted, now 
 	var attempt int
 	var cancelled frozenCancellation
 	err = o.withTx(ctx, func(tx *sql.Tx) error {
-		update, err := tx.ExecContext(ctx, `
+		query := `
 UPDATE deliveries SET state='uncertain', diagnostic_version=1, terminal_at=?, terminal_reason_code='restart_unknown', terminal_description_version=1, terminal_attempt=MAX(1,COALESCE((SELECT MAX(attempt) FROM delivery_attempts WHERE delivery_id=deliveries.id),0)), retry_disposition='no_retry_possible_acceptance', claimed_by=NULL, claimed_until=NULL, updated_at=?
 WHERE id=? AND state='in_flight' AND COALESCE(claimed_by,'')=?
  AND NOT EXISTS (
   SELECT 1 FROM delivery_attempts a JOIN intents i ON i.id=deliveries.intent_id
   WHERE a.delivery_id=deliveries.id AND i.state='sending'
    AND a.attempt=(SELECT MAX(b.attempt) FROM delivery_attempts b WHERE b.delivery_id=deliveries.id)
-   AND a.outcome='undelivered' AND a.finished_at IS NOT NULL AND deliveries.next_attempt_at IS NOT NULL)`,
-			formatTime(now), formatTime(now), entry.deliveryID, entry.claimedBy)
+   AND a.outcome='undelivered' AND a.finished_at IS NOT NULL AND deliveries.next_attempt_at IS NOT NULL)`
+		if legacyOnly {
+			query += `
+ AND EXISTS (
+  SELECT 1 FROM intents i
+  WHERE i.id=deliveries.intent_id AND i.send_started_at IS NULL AND i.state <> 'sending')`
+		}
+		args := []any{formatTime(now), formatTime(now), entry.deliveryID, entry.claimedBy}
+		if entry.expired {
+			query += `
+ AND claimed_until <= ?`
+			args = append(args, formatTime(now))
+		}
+		update, err := tx.ExecContext(ctx, query, args...)
 		if err != nil {
 			return fmt.Errorf("claim interrupted delivery: %w", store.Translate(err))
 		}
@@ -1599,8 +1806,7 @@ UPDATE deliveries SET state='pending', claimed_by=NULL, claimed_until=NULL, next
 WHERE id=? AND state='in_flight' AND claimed_by=?
  AND EXISTS (SELECT 1 FROM delivery_attempts a WHERE a.delivery_id=deliveries.id AND a.attempt=? AND a.outcome='undelivered' AND a.finished_at IS NOT NULL)
  AND EXISTS (SELECT 1 FROM intents i WHERE i.id=?
-  AND (COALESCE(i.source_id,'')=''
-   OR i.source_epoch=COALESCE((SELECT a.epoch FROM source_activation a JOIN profiles p ON p.id=i.profile_id AND p.region_id=a.region_id), (SELECT a.epoch FROM source_activation a WHERE a.region_id=''), -1)))`,
+  AND (COALESCE(i.source_id,'')='' OR `+exactOperatorAuthoritySQL("i")+`))`,
 			formatTime(next), formatTime(now), item.DeliveryID, item.ClaimToken, attempt, item.IntentID)
 		if err != nil {
 			return fmt.Errorf("schedule retry: %w", store.Translate(err))
@@ -1662,8 +1868,7 @@ func (o *Outbox) retryClaimSettled(ctx context.Context, tx *sql.Tx, item claimed
 	var eligible bool
 	err := tx.QueryRowContext(ctx, `
 SELECT d.state, COALESCE(d.claimed_by,''), i.state,
- (COALESCE(i.source_id,'')=''
-  OR i.source_epoch=COALESCE((SELECT a.epoch FROM source_activation a JOIN profiles p ON p.id=i.profile_id AND p.region_id=a.region_id), (SELECT a.epoch FROM source_activation a WHERE a.region_id=''), -1))
+ (COALESCE(i.source_id,'')='' OR `+exactOperatorAuthoritySQL("i")+`)
 FROM deliveries d JOIN intents i ON i.id=d.intent_id WHERE d.id=?`,
 		item.DeliveryID).Scan(&deliveryState, &claimedBy, &intentState, &eligible)
 	if err != nil {
@@ -1831,9 +2036,11 @@ func preflightReason(reason string) store.ReasonCode {
 		return "batch_no_network"
 	case "noop":
 		return "digest_no_net_changes"
-	case "unknown_applicability":
+	case "unknown_applicability", "applicability_unknown":
 		return "applicability_unknown"
-	case "emergency":
+	case "qualification_not_allowed", "qualification_evidence", "qualification_frame":
+		return "applicability_unknown"
+	case "emergency", "emergency_active":
 		return "emergency_active"
 	case "stale_fetch":
 		return "stale_schedule"
@@ -1841,6 +2048,22 @@ func preflightReason(reason string) store.ReasonCode {
 		return "shutdown"
 	case "not_due":
 		return "boundary_timing_invalid"
+	case "recipient_binding_mismatch":
+		return "scope_mismatch"
+	case "timeline_hook_missing":
+		return "batch_hook_missing"
+	case "timeline_evidence_unavailable":
+		return "missing_fetch"
+	case "timeline_alert_disabled":
+		return "notifications_disabled"
+	case "timeline_root_missing":
+		return "boundary_revision_missing"
+	case "timeline_variant_unsupported":
+		return "malformed_payload"
+	case "prewindow_retired":
+		return "boundary_ineligible"
+	case "approaching_after_start":
+		return "cancelled_at_dispatch"
 	default:
 		return store.ReasonCode(reason)
 	}

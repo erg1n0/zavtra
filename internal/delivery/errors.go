@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"energy-mk/internal/apperr"
+	"energy-mk/internal/schedule/status"
 )
 
 // Pre-send schedule failures are distinct from provider parse errors and
@@ -19,9 +20,60 @@ import (
 var (
 	// ErrScheduleRefreshUnavailable means a bounded refresh did not complete.
 	ErrScheduleRefreshUnavailable = errors.New("delivery: schedule refresh unavailable")
+	// ErrScheduleRefreshDenied means delivery refresh eligibility was denied by
+	// durable cooldown, budget, selection ceiling or publication-age rules. No
+	// request was issued and freshness is unchanged; a stale send suppresses as
+	// the existing stale schedule outcome.
+	ErrScheduleRefreshDenied = errors.New("delivery: schedule refresh denied")
+	// ErrScheduleRefreshAuthorityChanged means the grant, generation or scope
+	// fence changed before or during a refresh. No stale evidence may be used.
+	ErrScheduleRefreshAuthorityChanged = errors.New("delivery: schedule refresh authority changed")
+	// ErrScheduleRefreshActivationChanged means a higher-priority source was
+	// selected before or during a refresh.
+	ErrScheduleRefreshActivationChanged = errors.New("delivery: schedule refresh activation changed")
+	// ErrScheduleStorage marks a persistence failure at a schedule boundary.
+	// Delivery must propagate it without a terminal refusal or transport.
+	ErrScheduleStorage = errors.New("delivery: schedule storage failure")
+	// ErrSvitloCoverage means the frozen claim is not supported by Svitlo's
+	// explicit coverage evidence.
+	ErrSvitloCoverage = errors.New("delivery: svitlo coverage does not support claim")
 	// ErrScheduleRefreshConflict means another owner held the refresh lease.
 	ErrScheduleRefreshConflict = errors.New("delivery: schedule refresh conflict")
+	// ErrQualificationNotAllowed means the live qualified decision does not
+	// permit this intent kind, date or trigger.
+	ErrQualificationNotAllowed = errors.New("delivery: qualification does not permit intent")
+	// ErrQualificationEvidence means durable policy evidence is missing or
+	// incompatible with the live decision.
+	ErrQualificationEvidence = errors.New("delivery: missing or incompatible qualification evidence")
+	// ErrQualificationFrame means a frozen body's qualification frame is
+	// missing or conflicts with the live decision.
+	ErrQualificationFrame = errors.New("delivery: frozen qualification frame incompatible with live decision")
+	// ErrMalformedPolicyEvidence means durable policy evidence is corrupt and
+	// must keep the interrupted/error treatment rather than become a refusal.
+	ErrMalformedPolicyEvidence = errors.New("delivery: malformed policy evidence")
 )
+
+// PolicyRefusalError is a deterministic presentation refusal, not a retryable
+// transport failure. Callers match its sentinel cause with errors.Is/errors.As.
+type PolicyRefusalError struct {
+	Mode    status.Mode
+	Reason  status.QualificationReason
+	Failure ScheduleFailure
+	Err     error
+}
+
+func (e *PolicyRefusalError) Error() string {
+	if e == nil || e.Err == nil {
+		return "delivery: presentation refused"
+	}
+	return "delivery: presentation refused: " + e.Err.Error()
+}
+func (e *PolicyRefusalError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // Class is the Telegram delivery error classification. It decides whether an
 // attempt may be retried and what the terminal delivery state becomes.

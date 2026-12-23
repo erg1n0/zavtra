@@ -1,3 +1,20 @@
+{{define "reserved"}}
+{{range .}}
+<div class="reserved">
+<h3>Svitlo · {{.Operator}}</h3>
+<p>Фіксований останній резерв · лише перегляд</p>
+<dl class="facts">
+<div><dt>Стан резерву</dt><dd>{{.State}}</dd></div>
+<div><dt>Вибрано Svitlo</dt><dd>{{if .Selected}}так{{else}}ні{{end}}</dd></div>
+<div><dt>Клас результату</dt><dd>{{or .Outcome "невідомо"}}</dd></div>
+<div><dt>Час даних</dt><dd>{{or .DataTime "—"}}</dd></div>
+<div><dt>Остання перевірка джерела</dt><dd>{{or .Checked "—"}}</dd></div>
+<div><dt>Збої</dt><dd>{{or .Failures "—"}}</dd></div>
+<div><dt>Прогалини покриття</dt><dd>{{or .Gaps "невідомо"}}</dd></div>
+</dl>
+</div>
+{{end}}
+{{end}}
 {{define "layout"}}<!DOCTYPE html>
 <html lang="uk">
 <head>
@@ -6,22 +23,23 @@
 <title>{{.Title}} — Energy MK</title>
 <link rel="stylesheet" href="/admin/static/admin.css">
 </head>
-<body>
+<body class="admin-shell">
+<a class="skip-link" href="#main-content">До основного вмісту</a>
 <header>
 <strong>Energy MK · адміністрування</strong>
-<nav>
-<a href="/admin/"{{if eq .Nav "dashboard"}} class="active"{{end}}>Панель</a>
-<a href="/admin/sources"{{if eq .Nav "sources"}} class="active"{{end}}>Джерела</a>
-<a href="/admin/announcements"{{if eq .Nav "announcements"}} class="active"{{end}}>Оголошення</a>
-<a href="/admin/support"{{if eq .Nav "support"}} class="active"{{end}}>Підтримка</a>
-<a href="/admin/deletions"{{if eq .Nav "deletions"}} class="active"{{end}}>Видалення</a>
-<a href="/admin/retention"{{if eq .Nav "retention"}} class="active"{{end}}>Збереження</a>
-<a href="/admin/analytics"{{if eq .Nav "analytics"}} class="active"{{end}}>Аналітика</a>
-<a href="/admin/audit"{{if eq .Nav "audit"}} class="active"{{end}}>Журнал</a>
+<nav aria-label="Розділи консолі">
+<a href="/admin/"{{if eq .Nav "dashboard"}} class="active" aria-current="page"{{end}}>Панель</a>
+<a href="/admin/sources"{{if eq .Nav "sources"}} class="active" aria-current="page"{{end}}>Джерела</a>
+<a href="/admin/announcements"{{if eq .Nav "announcements"}} class="active" aria-current="page"{{end}}>Оголошення</a>
+<a href="/admin/support"{{if eq .Nav "support"}} class="active" aria-current="page"{{end}}>Підтримка</a>
+<a href="/admin/deletions"{{if eq .Nav "deletions"}} class="active" aria-current="page"{{end}}>Видалення</a>
+<a href="/admin/retention"{{if eq .Nav "retention"}} class="active" aria-current="page"{{end}}>Збереження</a>
+<a href="/admin/analytics"{{if eq .Nav "analytics"}} class="active" aria-current="page"{{end}}>Аналітика</a>
+<a href="/admin/audit"{{if eq .Nav "audit"}} class="active" aria-current="page"{{end}}>Журнал</a>
 </nav>
 <span class="who">Адміністратор: {{.Username}}</span>
 </header>
-<main>
+<main id="main-content">
 {{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
 {{if .Notice}}<p class="notice">{{.Notice}}</p>{{end}}
 {{template "content" .}}

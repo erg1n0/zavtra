@@ -5,6 +5,7 @@ import (
 	"time"
 
 	"energy-mk/internal/schedule/model"
+	"energy-mk/internal/schedule/status"
 )
 
 // MykolaivRegion is the only region with an official GAV/SGAV emergency
@@ -82,7 +83,24 @@ func (e *Evaluator) emergencyBlocks(profile Profile, evidence EmergencyEvidence)
 	if e.emergency == nil || profile.Region != MykolaivRegion {
 		return false
 	}
-	return evidence.State != EmergencyClear
+	return evidence.State == EmergencyActive
+}
+
+// emergencyDecisionState maps alert evidence onto the shared status policy
+// input. Unresolved or unknown Mykolaiv evidence qualifies permitted intents
+// instead of blocking every schedule intent; active evidence still wins.
+func emergencyDecisionState(profile Profile, configured bool, evidence EmergencyEvidence) status.EmergencyState {
+	if !configured || profile.Region != MykolaivRegion {
+		return status.EmergencyNotApplicable
+	}
+	switch evidence.State {
+	case EmergencyActive:
+		return status.EmergencyActive
+	case EmergencyClear:
+		return status.EmergencyClear
+	default:
+		return status.EmergencyUnresolved
+	}
 }
 
 // emergencyWarning enqueues the single regional warning for an active episode.
@@ -133,5 +151,16 @@ func (b *BatchEngine) emergencyBlocked(ctx context.Context, profile Profile) (bo
 	if err != nil {
 		return false, failStage("load emergency evidence", err)
 	}
-	return evidence.State != EmergencyClear, nil
+	return evidence.State == EmergencyActive, nil
+}
+
+func (b *BatchEngine) emergencyDecision(ctx context.Context, profile Profile) (status.EmergencyState, error) {
+	if b.emergency == nil || profile.Region != MykolaivRegion {
+		return status.EmergencyNotApplicable, nil
+	}
+	evidence, err := b.emergency.EmergencyEvidence(ctx, profile)
+	if err != nil {
+		return "", failStage("load emergency evidence", err)
+	}
+	return emergencyDecisionState(profile, true, evidence), nil
 }

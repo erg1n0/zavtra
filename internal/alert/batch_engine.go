@@ -5,10 +5,12 @@ import (
 	"errors"
 	"fmt"
 	"sort"
+	"strconv"
 	"time"
 
 	"energy-mk/internal/clock"
 	"energy-mk/internal/schedule/model"
+	sharedpresentation "energy-mk/internal/schedule/presentation"
 	"energy-mk/internal/schedule/status"
 )
 
@@ -68,6 +70,14 @@ type BatchApplyStore interface {
 // evaluator: the durable journal, policy history, and batch state are supplied
 // through ports, and every durable mutation is delegated to BatchApplyStore so
 // it commits in the same transaction as the checked watermark advance.
+// BatchDecisionSource optionally supplies the live shared status decision for
+// one batch scope; app sources implement it from durable snapshots and the
+// supplied emergency state. Without it the engine derives qualification from
+// the supplied emergency evidence and a conservative usable day view.
+type BatchDecisionSource interface {
+	BatchScopeDecision(ctx context.Context, scope BatchScope, emergency status.EmergencyState) (status.Decision, error)
+}
+
 type BatchEngine struct {
 	clock     clock.Clock
 	kyiv      *time.Location
@@ -149,7 +159,7 @@ func (b *BatchEngine) Run(ctx context.Context, profiles []Profile, now time.Time
 		if !ok {
 			// A subscription that is no longer active cannot receive a digest;
 			// close rather than defer it for a later eligibility change.
-			if err := b.store.CloseGeneration(ctx, generation.ID, CloseInvalidated, time.Time{}, ""); err != nil {
+			if _, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseInvalidated, time.Time{}, ""); err != nil {
 				errs = append(errs, fmt.Errorf("alert: close inactive digest %d: %w", generation.ID, err))
 			}
 			continue
@@ -194,10 +204,14 @@ func (b *BatchEngine) consumeScope(ctx context.Context, profile Profile, scope B
 	if blocked, err := b.emergencyBlocked(ctx, profile); err != nil {
 		return err
 	} else if blocked {
-		// Active or unresolved Mykolaiv evidence suppresses every normal
-		// schedule generation for all queues. The regional warning is produced
-		// by the evaluator, never by the batch engine.
+		// Active Mykolaiv evidence suppresses every normal schedule generation
+		// for all queues. The regional warning is produced by the evaluator,
+		// never by the batch engine.
 		return nil
+	}
+	decision, err := b.scopeDecision(ctx, profile, scope)
+	if err != nil {
+		return err
 	}
 	snapshot, err := b.snapshot(ctx, scope)
 	if err != nil {
@@ -220,7 +234,7 @@ func (b *BatchEngine) consumeScope(ctx context.Context, profile Profile, scope B
 		}
 
 		edits := DiffWindows(watermarkWindows, entry.Windows)
-		routed, open, err := b.routeRevision(profile, scope, watermarkSeq, watermarkWindows, entry, edits, now, generation)
+		routed, open, err := b.routeRevision(profile, scope, watermarkSeq, watermarkWindows, entry, edits, decision, now, generation)
 		if err != nil {
 			return failStage("route revision", fmt.Errorf("route revision %d: %w", entry.Seq, err))
 		}
@@ -250,19 +264,23 @@ func (b *BatchEngine) consumeScope(ctx context.Context, profile Profile, scope B
 		watermarkWindows = entry.Windows
 	}
 
-	return b.settle(ctx, profile, scope, now)
+	return b.settle(ctx, profile, scope, decision, now)
 }
 
 // settle promotes newly urgent events and reconciles a successor for held
 // edits. Both use a fresh snapshot: a concurrent consumer may have closed or
 // reserved the generation while this pass was routing.
-func (b *BatchEngine) settle(ctx context.Context, profile Profile, scope BatchScope, now time.Time) error {
+func (b *BatchEngine) settle(ctx context.Context, profile Profile, scope BatchScope, decision status.Decision, now time.Time) error {
 	snapshot, err := b.snapshot(ctx, scope)
 	if err != nil {
 		return err
 	}
-	if err := b.promote(ctx, profile, scope, snapshot.State, now); err != nil {
+	if err := b.promote(ctx, profile, scope, snapshot.State, decision, now); err != nil {
 		return err
+	}
+	if decision.Mode == status.ModeQualified {
+		// Qualification never opens or enters a digest generation.
+		return nil
 	}
 	return b.reconcileSuccessor(ctx, profile, scope, snapshot, now)
 }
@@ -270,11 +288,11 @@ func (b *BatchEngine) settle(ctx context.Context, profile Profile, scope BatchSc
 // promote reruns urgency for existing unresolved events of the scope. Only a
 // newly urgent event goes immediate; unrelated events and the fixed deadline
 // are untouched, and a repeated pass records nothing new.
-func (b *BatchEngine) promote(ctx context.Context, profile Profile, scope BatchScope, state BatchState, now time.Time) error {
+func (b *BatchEngine) promote(ctx context.Context, profile Profile, scope BatchScope, state BatchState, decision status.Decision, now time.Time) error {
 	if state.Generation == nil {
 		return nil
 	}
-	promotions, err := b.promotions(profile, scope, state.Events, now)
+	promotions, err := b.promotions(profile, scope, state.Events, decision, now)
 	if err != nil {
 		return failStage("plan promotion", err)
 	}
@@ -358,7 +376,7 @@ func earliestHeldAt(events []BatchEvent) time.Time {
 	return earliest
 }
 
-func (b *BatchEngine) promotions(profile Profile, scope BatchScope, events []BatchEvent, now time.Time) ([]RoutedEdit, error) {
+func (b *BatchEngine) promotions(profile Profile, scope BatchScope, events []BatchEvent, decision status.Decision, now time.Time) ([]RoutedEdit, error) {
 	var promotions []RoutedEdit
 	for _, event := range events {
 		if event.Route == RouteImmediate {
@@ -376,7 +394,7 @@ func (b *BatchEngine) promotions(profile Profile, scope BatchScope, events []Bat
 			Route:    RouteImmediate,
 		}
 		if b.immediateAllowed(profile, now) && !quietCatchup(profile.Settings.Quiet, event.ObservedAt, now, b.kyiv) {
-			intent, err := b.intentForEdit(profile, scope, event.Key, edit, event.PublishedAt, now)
+			intent, err := b.intentForEdit(profile, scope, event.Key, edit, event.Revision, event.PublishedAt, decision, now)
 			if err != nil {
 				return nil, err
 			}
@@ -391,7 +409,7 @@ func (b *BatchEngine) promotions(profile Profile, scope BatchScope, events []Bat
 // and do not open a generation; the first eligible non-urgent edit opens the
 // fixed-window generation and the rest are queued (or held when a digest is
 // already reserved).
-func (b *BatchEngine) routeRevision(profile Profile, scope BatchScope, baselineSeq int64, baselineWindows []model.Interval, entry JournalEntry, edits []WindowEdit, now time.Time, generation *BatchGeneration) ([]RoutedEdit, *GenerationSeed, error) {
+func (b *BatchEngine) routeRevision(profile Profile, scope BatchScope, baselineSeq int64, baselineWindows []model.Interval, entry JournalEntry, edits []WindowEdit, decision status.Decision, now time.Time, generation *BatchGeneration) ([]RoutedEdit, *GenerationSeed, error) {
 	var routed []RoutedEdit
 	var open *GenerationSeed
 	haveGeneration := generation != nil
@@ -402,8 +420,13 @@ func (b *BatchEngine) routeRevision(profile Profile, scope BatchScope, baselineS
 			continue
 		}
 		key := batchEventKey(entry.Seq, edit)
-		if editUrgent(edit, now, profile.Settings.Lead) {
-			decision := RoutedEdit{
+		urgent := editUrgent(edit, now, profile.Settings.Lead)
+		if decision.Mode == status.ModeQualified && !urgent {
+			// Qualification creates no digest exception for non-urgent edits.
+			continue
+		}
+		if urgent {
+			routedEdit := RoutedEdit{
 				EventKey: key,
 				Kind:     edit.Kind,
 				Previous: edit.Previous,
@@ -411,13 +434,13 @@ func (b *BatchEngine) routeRevision(profile Profile, scope BatchScope, baselineS
 				Route:    RouteImmediate,
 			}
 			if b.immediateAllowed(profile, now) && !quietCatchup(profile.Settings.Quiet, entry.ObservedAt, now, b.kyiv) {
-				intent, err := b.intentForEdit(profile, scope, key, edit, entry.PublishedAt, now)
+				intent, err := b.intentForEdit(profile, scope, key, edit, entry.Seq, entry.PublishedAt, decision, now)
 				if err != nil {
 					return nil, nil, err
 				}
-				decision.Intent = intent
+				routedEdit.Intent = intent
 			}
-			routed = append(routed, decision)
+			routed = append(routed, routedEdit)
 			continue
 		}
 
@@ -459,7 +482,7 @@ func (b *BatchEngine) immediateAllowed(profile Profile, now time.Time) bool {
 		return false
 	}
 	if profile.Settings.Quiet != nil {
-		inside, _, _ := quietMilestones(*profile.Settings.Quiet, now, b.kyiv, b.cfg.PreWindowOffset, b.cfg.PostWindowGrace)
+		inside, _ := quietMilestones(*profile.Settings.Quiet, now, b.kyiv, b.cfg.PostWindowGrace)
 		if inside {
 			return false
 		}
@@ -471,11 +494,12 @@ func (b *BatchEngine) immediateAllowed(profile Profile, now time.Time) bool {
 // payload and text keep the approved types and shapes: moved → change with an
 // old → new detail, removal → cancellation, addition → change with «додано»,
 // certainty → 🔔 or 🟣.
-func (b *BatchEngine) intentForEdit(profile Profile, scope BatchScope, eventKey string, edit WindowEdit, publishedAt, now time.Time) (*Intent, error) {
+func (b *BatchEngine) intentForEdit(profile Profile, scope BatchScope, eventKey string, edit WindowEdit, revision int64, publishedAt time.Time, decision status.Decision, now time.Time) (*Intent, error) {
 	payload := Payload{
-		DateLabel: scope.DateLabel,
-		Source:    scope.Source,
-		Change:    string(edit.Kind),
+		DateLabel:  scope.DateLabel,
+		Source:     scope.Source,
+		Change:     string(edit.Kind),
+		RevisionID: strconv.FormatInt(revision, 10),
 	}
 	var kind Kind
 	var key string
@@ -528,7 +552,42 @@ func (b *BatchEngine) intentForEdit(profile Profile, scope BatchScope, eventKey 
 	if err != nil {
 		return nil, fmt.Errorf("build %s alert for %s: %w", kind, eventKey, err)
 	}
+	if decision.Mode == status.ModeQualified {
+		if !QualifiedIntentAllowed(intent, payload, now) {
+			return nil, nil
+		}
+		text, err := qualifyAlertText(payload.Text)
+		if err != nil {
+			return nil, nil
+		}
+		payload.Text = text
+		intent, err = newIntent(profile, kind, key, payload, now, expiresAt, now)
+		if err != nil {
+			return nil, fmt.Errorf("build %s alert for %s: %w", kind, eventKey, err)
+		}
+		intent.Presentation = PresentationEvidence{
+			PolicyMode:         decision.Mode,
+			PolicyReason:       decision.Reason,
+			QualificationFrame: sharedpresentation.QualificationFrameID,
+		}
+	}
 	return &intent, nil
+}
+
+func (b *BatchEngine) scopeDecision(ctx context.Context, profile Profile, scope BatchScope) (status.Decision, error) {
+	emergency, err := b.emergencyDecision(ctx, profile)
+	if err != nil {
+		return status.Decision{}, err
+	}
+	if source, ok := b.source.(BatchDecisionSource); ok {
+		return source.BatchScopeDecision(ctx, scope, emergency)
+	}
+	day := status.DayView{
+		Queue: scope.Queue, Label: scope.DateLabel, State: model.StateScheduled,
+		Source: scope.Source, Snapshot: model.SnapshotRef{ID: "journal", DateLabel: scope.DateLabel},
+		Segments: []status.DaySegment{{Kind: status.DaySegmentPowerGap, StartLocal: "00:00", EndLocal: "00:01"}},
+	}
+	return status.DayDecision(day, emergency), nil
 }
 
 // processDue settles one generation whose fixed deadline has arrived.
@@ -542,7 +601,8 @@ func (b *BatchEngine) processDue(ctx context.Context, profile Profile, generatio
 		// The deadline arrived under active or unresolved emergency evidence:
 		// close the digest without reserving an intent, so no fallback or
 		// current-state digest can be delivered for a Mykolaiv queue.
-		return b.store.CloseGeneration(ctx, generation.ID, CloseSuppressed, generation.Deadline, SuppressEmergency)
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseSuppressed, generation.Deadline, SuppressEmergency)
+		return err
 	}
 
 	verdict, err := b.policy.AsOf(ctx, profile.UserID, generation.Deadline)
@@ -550,22 +610,34 @@ func (b *BatchEngine) processDue(ctx context.Context, profile Profile, generatio
 		return fmt.Errorf("policy as of deadline: %w", err)
 	}
 	if reason, suppressed := verdict.Suppression(); suppressed {
-		return b.store.CloseGeneration(ctx, generation.ID, CloseSuppressed, generation.Deadline, reason)
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseSuppressed, generation.Deadline, reason)
+		return err
 	}
 	if profile.DeletionRequested {
-		return b.store.CloseGeneration(ctx, generation.ID, CloseInvalidated, time.Time{}, "")
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseInvalidated, time.Time{}, "")
+		return err
 	}
 	if !profile.NotificationsEnabled {
-		return b.store.CloseGeneration(ctx, generation.ID, CloseSettingsOff, time.Time{}, "")
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseSettingsOff, time.Time{}, "")
+		return err
 	}
 
+	decision, err := b.scopeDecision(ctx, profile, generation.Scope)
+	if err != nil {
+		return err
+	}
 	// Promotion first: an event that became urgent since the last pass is
 	// still an individual alert and must not leak into the digest.
 	snapshot, err := b.snapshot(ctx, generation.Scope)
 	if err != nil {
 		return err
 	}
-	if err := b.promote(ctx, profile, generation.Scope, snapshot.State, now); err != nil {
+	if err := b.promote(ctx, profile, generation.Scope, snapshot.State, decision, now); err != nil {
+		return err
+	}
+	if decision.Mode == status.ModeQualified {
+		// Qualification never authorizes a digest or a digest exception.
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseSuppressed, generation.Deadline, SuppressQualified)
 		return err
 	}
 	snapshot, err = b.snapshot(ctx, generation.Scope)
@@ -577,10 +649,12 @@ func (b *BatchEngine) processDue(ctx context.Context, profile Profile, generatio
 	immediate := immediateWindows(state.Events)
 	netEdits, digestEdits := netDigestWindows(generation.Baseline, state.Windows, immediate, now, profile.Settings.Lead)
 	if netEdits == 0 {
-		return b.store.CloseGeneration(ctx, generation.ID, CloseNoop, time.Time{}, "")
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseNoop, time.Time{}, "")
+		return err
 	}
 	if digestEdits == 0 {
-		return b.store.CloseGeneration(ctx, generation.ID, CloseUrgentOnly, time.Time{}, "")
+		_, _, err := b.store.CloseGeneration(ctx, generation.ID, CloseUrgentOnly, time.Time{}, "")
+		return err
 	}
 
 	intent, err := b.digestIntent(profile, generation, state, now)

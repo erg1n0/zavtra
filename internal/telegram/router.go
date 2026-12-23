@@ -10,6 +10,7 @@ import (
 
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/clock"
+	"energy-mk/internal/degradation"
 	"energy-mk/internal/identity"
 	"energy-mk/internal/logging"
 )
@@ -167,7 +168,15 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 	if multi, ok := r.multiHandlers[command]; ok {
 		r.logger.DebugContext(ctx, "telegram command dispatched",
 			"stage", "dispatch", "result", "accepted", "command", command)
+		observer := degradation.ObserverFrom(ctx)
+		var started time.Time
+		if observer != nil {
+			started = time.Now()
+		}
 		parts, err := multi(ctx, *message, args)
+		if observer != nil {
+			observer.Observe(degradation.SignalCommand, time.Since(started), err)
+		}
 		if err != nil {
 			r.recordCommandFailure(ctx, err)
 			parts = []string{userErrorText(err)}
@@ -182,7 +191,15 @@ func (r *Router) Handle(ctx context.Context, update Update) error {
 	}
 	r.logger.DebugContext(ctx, "telegram command dispatched",
 		"stage", "dispatch", "result", "accepted", "command", command)
+	observer := degradation.ObserverFrom(ctx)
+	var started time.Time
+	if observer != nil {
+		started = time.Now()
+	}
 	reply, err := handler(ctx, *message, args)
+	if observer != nil {
+		observer.Observe(degradation.SignalCommand, time.Since(started), err)
+	}
 	if err != nil {
 		r.recordCommandFailure(ctx, err)
 		reply = userErrorText(err)

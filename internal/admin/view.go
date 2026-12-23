@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -37,6 +38,7 @@ type Page struct {
 
 	Dashboard        *DashboardView
 	Sources          *SourcesView
+	Policy           *PolicySnapshot
 	Announcements    *AnnouncementsView
 	Announcement     *AnnouncementView
 	AnnouncementForm *AnnouncementFormView
@@ -49,21 +51,61 @@ type Page struct {
 	Audit            *AuditView
 }
 
-// RegionRow is one declared region's coverage and health summary.
+// FallbackReasonView is the safe presentation of one persisted fallback
+// reason. Only exact producer-shaped values recognized by the fixed allowlist
+// keep their text; every other value is replaced by an unknown label.
+type FallbackReasonView struct {
+	Scope       string
+	Explanation string
+	Class       string
+	Exact       string
+	Recognized  bool
+}
+
+// RegionOperatorRow is one operator's current selection and health inside a
+// region. It never includes historical observations or another operator's
+// timing: missing evidence stays unknown instead of becoming a zero or a
+// fabricated success.
+type RegionOperatorRow struct {
+	ID              string
+	Name            string
+	SelectionKnown  bool
+	SelectedSource  string
+	Role            string
+	StateKey        string
+	State           string
+	HasObservations bool
+	LastSuccess     string
+	Age             string
+	Failures        int
+	ErrorClass      string
+	Reason          FallbackReasonView
+}
+
 type RegionRow struct {
+	Reserved          []reservedStatus
 	ID                string
 	Name              string
+	EnabledKnown      bool
 	Enabled           bool
 	StateKey          string
 	State             string
 	ActiveSource      string
 	ActiveSourceKnown bool
+	Role              string
+	HasObservations   bool
+	Reasons           []FallbackReasonView
 	LastSuccess       string
 	Age               string
 	Failures          int
 	ErrorClass        string
 	PayloadVersion    string
 	MappingGaps       []string
+	// Operators carries per-operator current state when the producer supplies
+	// operator-level authority; it is empty when only a regional view exists.
+	Operators   []RegionOperatorRow
+	CoverageKey string
+	Coverage    string
 }
 
 // SourceRow is one source/region/operator health record. SelectionKnown and
@@ -75,8 +117,10 @@ type SourceRow struct {
 	RegionName        string
 	Operator          string
 	OperatorName      string
+	OperatorDisplay   string
 	Role              string
-	FallbackReason    string
+	HasFallback       bool
+	Fallback          FallbackReasonView
 	SelectionKnown    bool
 	SelectionKey      string
 	SelectionLabel    string
@@ -109,10 +153,24 @@ type GapRow struct {
 	Gap        string
 }
 
+// SourceRegionGroup is one declared region's diagnostic section on the
+// sources page. Unknown evidence is grouped separately without an anchor or
+// invented activation.
+type SourceRegionGroup struct {
+	ID      string
+	Name    string
+	Anchor  string
+	Unknown bool
+	Region  RegionRow
+	Rows    []SourceRow
+}
+
 // SourcesView is the source-health page.
 type SourcesView struct {
+	Policy    *PolicySnapshot
 	Regions   []RegionRow
 	Sources   []SourceRow
+	Groups    []SourceRegionGroup
 	Gaps      []GapRow
 	CheckedAt string
 }
@@ -163,7 +221,8 @@ type AnnouncementRow struct {
 
 // AnnouncementsView is the announcement list page.
 type AnnouncementsView struct {
-	Items []AnnouncementRow
+	Items     []AnnouncementRow
+	Templates []AnnouncementTemplate
 }
 
 // AnnouncementView is the detail page.
@@ -446,6 +505,81 @@ func appendUnique(values []string, value string) []string {
 	return append(values, value)
 }
 
+// fallbackPrimaryIDs and fallbackReasonClasses are the fixed producer allowlist
+// for persisted fallback_reason values. The producer formats the configured
+// primary source and an apperr.Class literal; anything else is unknown and its
+// text is withheld.
+var fallbackPrimaryIDs = map[string]bool{
+	"official":    true,
+	"miyinvertor": true,
+}
+
+var fallbackReasonClasses = map[string]bool{
+	"source_unavailable": true,
+	"source":             true,
+	"deadline_exceeded":  true,
+	"validation":         true,
+	"internal":           true,
+	"none":               true,
+}
+
+func unknownFallbackReason() FallbackReasonView {
+	return FallbackReasonView{Explanation: "Причина невідома"}
+}
+
+func parseFallbackReason(raw string) FallbackReasonView {
+	const (
+		prefix = "primary "
+		marker = " unusable: "
+	)
+	if !strings.HasPrefix(raw, prefix) {
+		return unknownFallbackReason()
+	}
+	rest := raw[len(prefix):]
+	index := strings.Index(rest, marker)
+	if index <= 0 {
+		return unknownFallbackReason()
+	}
+	primary := rest[:index]
+	class := rest[index+len(marker):]
+	if !fallbackPrimaryIDs[primary] || !fallbackReasonClasses[class] {
+		return unknownFallbackReason()
+	}
+	view := FallbackReasonView{
+		Class:      class,
+		Exact:      raw,
+		Recognized: true,
+	}
+	switch class {
+	case "source_unavailable":
+		view.Explanation = "Основне джерело недоступне"
+	case "none":
+		view.Explanation = "Дані основного джерела непридатні"
+	default:
+		view.Explanation = "Основне джерело непридатне"
+	}
+	return view
+}
+
+func fallbackReasonView(raw, scope string) FallbackReasonView {
+	view := parseFallbackReason(raw)
+	view.Scope = scope
+	return view
+}
+
+// operatorDisplayName keeps the operator identity visible even when the
+// friendly catalogue name is missing.
+func operatorDisplayName(name, id string) string {
+	switch {
+	case name != "":
+		return name
+	case id != "":
+		return id
+	default:
+		return "—"
+	}
+}
+
 // aggregateRegionHealth combines the active source's operator records for one
 // region. Operators remain independently visible in the source table; the
 // region row only summarizes the worst condition.
@@ -489,20 +623,116 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 		operatorNames[region.ID] = names
 	}
 	selectedByRegion := snapshot.ActiveByRegion
+	selectedByOperator := snapshot.ActiveByOperator
 	regions := make([]RegionRow, 0, len(snapshot.Regions))
 	healthy, degradedCount, disabled := 0, 0, 0
 	for _, region := range snapshot.Regions {
 		selected, known := selectedByRegion[region.ID]
+		name := region.Name
+		if name == "" {
+			name = string(region.ID)
+		}
 		row := RegionRow{
 			ID:                string(region.ID),
-			Name:              region.Name,
+			Name:              name,
+			EnabledKnown:      region.EnabledKnown,
 			Enabled:           region.Enabled,
 			ActiveSource:      string(selected),
 			ActiveSourceKnown: known,
 		}
+		for _, operator := range region.Operators {
+			if reservedScope(region.ID, operator.ID) {
+				status := snapshot.reserved[scopeKey{region.ID, operator.ID}]
+				if status.State == "" {
+					status.State = "Резерв вимкнено"
+				}
+				status.Operator = operatorDisplayName(operator.Name, string(operator.ID))
+				row.Reserved = append(row.Reserved, status)
+			}
+		}
+		selection, operatorKnown := selectedByOperator[region.ID]
+		if operatorKnown {
+			row.Operators = s.operatorRows(region, selection, snapshot.Sources, now)
+			for i := range row.Operators {
+				op := &row.Operators[i]
+				reserved := snapshot.reserved[scopeKey{region.ID, model.OperatorID(op.ID)}]
+				if reserved.Selected {
+					op.Role, op.State, op.StateKey = "фіксований резерв", reserved.State, "unavailable"
+					if reserved.usable {
+						op.StateKey = "active"
+					}
+				}
+			}
+			row.CoverageKey, row.Coverage = coverageView(row.Operators)
+		}
+		if !region.EnabledKnown {
+			// No durable policy row: enablement is unknown, not a decision to
+			// disable. It is neither counted as disabled nor as degraded, and
+			// no operator or regional evidence is presented as current.
+			row.StateKey, row.State = "unknown", "не визначено"
+			row.Operators = nil
+			row.CoverageKey, row.Coverage = "", ""
+			regions = append(regions, row)
+			continue
+		}
 		if !region.Enabled {
 			row.StateKey, row.State = "disabled", "вимкнено"
 			disabled++
+			regions = append(regions, row)
+			continue
+		}
+		if operatorKnown {
+			// Per-operator authority is the current projection. Only the row
+			// matching each operator's confirmed selection contributes state,
+			// timing, counters, and reasons; historical primaries are excluded.
+			var current []model.SourceHealth
+			for _, operatorRow := range row.Operators {
+				if !operatorRow.SelectionKnown {
+					continue
+				}
+				for _, health := range snapshot.Sources {
+					if health.Region == region.ID && string(health.Operator) == operatorRow.ID &&
+						string(health.Source) == operatorRow.SelectedSource {
+						current = append(current, health)
+					}
+				}
+			}
+			if len(current) == 0 {
+				row.StateKey, row.State = "unknown", "не визначено"
+				if len(row.Operators) > 0 && row.Operators[0].StateKey == "active" && row.CoverageKey == "" {
+					row.StateKey, row.State = "active", "Активний дозволений резерв"
+				}
+				degradedCount++
+				regions = append(regions, row)
+				continue
+			}
+			row.HasObservations = true
+			var roles []string
+			for _, health := range current {
+				roles = appendUnique(roles, health.Role)
+				if health.Role != "fallback" {
+					continue
+				}
+				scope := "Регіон: " + name
+				if health.Operator != "" {
+					scope = "Оператор: " + operatorDisplayName(operatorNames[region.ID][health.Operator], string(health.Operator))
+				}
+				row.Reasons = append(row.Reasons, fallbackReasonView(health.FallbackReason, scope))
+			}
+			row.Role = strings.Join(roles, ", ")
+			stateKey, state, last, failures, classes, versions, gaps := aggregateRegionHealth(current)
+			row.StateKey, row.State = stateKey, state
+			row.LastSuccess = formatDateTime(last)
+			row.Age = formatAge(now, last)
+			row.Failures = failures
+			row.ErrorClass = classes
+			row.PayloadVersion = versions
+			row.MappingGaps = gaps
+			if row.StateKey == "healthy" && row.CoverageKey == "" {
+				healthy++
+			} else {
+				degradedCount++
+			}
 			regions = append(regions, row)
 			continue
 		}
@@ -525,6 +755,21 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 			regions = append(regions, row)
 			continue
 		}
+		row.HasObservations = true
+		var roles []string
+		for _, health := range selectedRows {
+			roles = appendUnique(roles, health.Role)
+			if health.Role != "fallback" {
+				continue
+			}
+			scope := "Регіон: " + name
+			if health.Operator != "" {
+				operatorName := operatorNames[region.ID][health.Operator]
+				scope = "Оператор: " + operatorDisplayName(operatorName, string(health.Operator))
+			}
+			row.Reasons = append(row.Reasons, fallbackReasonView(health.FallbackReason, scope))
+		}
+		row.Role = strings.Join(roles, ", ")
 		stateKey, state, last, failures, classes, versions, gaps := aggregateRegionHealth(selectedRows)
 		row.StateKey, row.State = stateKey, state
 		row.LastSuccess = formatDateTime(last)
@@ -545,8 +790,16 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 	var gaps []GapRow
 	for _, health := range snapshot.Sources {
 		coverage, known := declared[health.Region]
-		enabled := known && coverage.Enabled
+		enabledKnown := known && coverage.EnabledKnown
+		enabled := enabledKnown && coverage.Enabled
 		selected, selectionKnown := selectedByRegion[health.Region]
+		selectionKnown = selectionKnown && known
+		if operatorSelection, operatorAuthority := selectedByOperator[health.Region]; operatorAuthority {
+			// Confirmed per-operator selections supersede the regional
+			// projection; a stale regional value cannot relabel a row.
+			sourceID, confirmed := operatorSelection[health.Operator]
+			selected, selectionKnown = sourceID, confirmed && sourceID != ""
+		}
 		selectionKey, selectionLabel := "selection_unknown", "невідомо"
 		if selectionKnown {
 			if health.Source == selected {
@@ -555,14 +808,25 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 				selectionKey, selectionLabel = "history", "історія"
 			}
 		}
+		regionName := coverage.Name
+		if regionName == "" {
+			regionName = string(health.Region)
+		}
+		operatorName := operatorNames[health.Region][health.Operator]
+		reasonScope := "Регіон: " + regionName
+		if health.Operator != "" {
+			reasonScope = "Оператор: " + operatorDisplayName(operatorName, string(health.Operator))
+		}
 		row := SourceRow{
 			Source:            string(health.Source),
 			Region:            string(health.Region),
-			RegionName:        coverage.Name,
+			RegionName:        regionName,
 			Operator:          string(health.Operator),
-			OperatorName:      operatorNames[health.Region][health.Operator],
+			OperatorName:      operatorName,
+			OperatorDisplay:   operatorDisplayName(operatorName, string(health.Operator)),
 			Role:              health.Role,
-			FallbackReason:    health.FallbackReason,
+			HasFallback:       health.FallbackReason != "" || health.Role == "fallback",
+			Fallback:          fallbackReasonView(health.FallbackReason, reasonScope),
 			SelectionKnown:    selectionKnown,
 			SelectionKey:      selectionKey,
 			SelectionLabel:    selectionLabel,
@@ -578,7 +842,11 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 			GAVState:          health.GAVState,
 			SGAVState:         health.SGAVState,
 		}
-		row.StateKey, row.State = healthState(health, enabled, health.Declared)
+		if enabledKnown {
+			row.StateKey, row.State = healthState(health, enabled, health.Declared)
+		} else {
+			row.StateKey, row.State = "unknown", "не визначено"
+		}
 		if enabled {
 			row.LastSuccess = formatDateTime(health.LastSuccessAt)
 			row.Age = formatAge(now, health.LastSuccessAt)
@@ -595,7 +863,140 @@ func (s *Server) regionViews(snapshot HealthSnapshot) ([]RegionRow, []SourceRow,
 		}
 		sources = append(sources, row)
 	}
+	regionOrder := make(map[model.RegionID]int, len(snapshot.Regions))
+	for index, region := range snapshot.Regions {
+		regionOrder[region.ID] = index
+	}
+	sort.SliceStable(sources, func(i, j int) bool {
+		leftOrder, leftKnown := regionOrder[model.RegionID(sources[i].Region)]
+		rightOrder, rightKnown := regionOrder[model.RegionID(sources[j].Region)]
+		if leftKnown != rightKnown {
+			return leftKnown
+		}
+		if leftKnown && leftOrder != rightOrder {
+			return leftOrder < rightOrder
+		}
+		return selectionRank(sources[i].SelectionKey) < selectionRank(sources[j].SelectionKey)
+	})
 	return regions, sources, gaps, healthy, degradedCount, disabled
+}
+
+// operatorRows resolves each declared operator against its own confirmed
+// selection. Only rows for that exact source contribute health, so a newer
+// historical primary never becomes the current operator's evidence.
+func (s *Server) operatorRows(region RegionCoverage, selected map[model.OperatorID]model.SourceID, sources []model.SourceHealth, now time.Time) []RegionOperatorRow {
+	rows := make([]RegionOperatorRow, 0, len(region.Operators))
+	for _, operator := range region.Operators {
+		source, known := selected[operator.ID]
+		row := RegionOperatorRow{
+			ID:             string(operator.ID),
+			Name:           operatorDisplayName(operator.Name, string(operator.ID)),
+			SelectionKnown: known && source != "",
+			SelectedSource: string(source),
+			StateKey:       "unknown",
+			State:          "не визначено",
+		}
+		if !row.SelectionKnown {
+			rows = append(rows, row)
+			continue
+		}
+		var current []model.SourceHealth
+		for _, health := range sources {
+			if health.Region == region.ID && health.Operator == operator.ID && health.Source == source {
+				current = append(current, health)
+			}
+		}
+		if len(current) == 0 {
+			row.StateKey, row.State = "never", "немає даних"
+			rows = append(rows, row)
+			continue
+		}
+		row.HasObservations = true
+		row.Role = current[0].Role
+		key, label, last, failures, classes, _, _ := aggregateRegionHealth(current)
+		row.StateKey, row.State = key, label
+		row.LastSuccess = formatDateTime(last)
+		row.Age = formatAge(now, last)
+		row.Failures = failures
+		row.ErrorClass = classes
+		if row.Role == "fallback" {
+			row.Reason = fallbackReasonView(current[0].FallbackReason,
+				"Оператор: "+operatorDisplayName(operator.Name, string(operator.ID)))
+		}
+		rows = append(rows, row)
+	}
+	return rows
+}
+
+// coverageView marks mixed current operator conditions as partial coverage so
+// one healthy operator cannot imply a healthy region or a shared success time.
+func coverageView(rows []RegionOperatorRow) (string, string) {
+	if len(rows) < 2 {
+		return "", ""
+	}
+	healthy, other := false, false
+	for _, row := range rows {
+		if row.StateKey == "healthy" || row.StateKey == "active" {
+			healthy = true
+		} else {
+			other = true
+		}
+	}
+	if healthy && other {
+		return "partial", "часткове покриття"
+	}
+	return "", ""
+}
+
+func selectionRank(key string) int {
+	switch key {
+	case "active":
+		return 0
+	case "selection_unknown":
+		return 1
+	default:
+		return 2
+	}
+}
+
+// sourceRegionGroups buckets the ordered source rows into declared regional
+// sections in catalogue order, retaining unmatched evidence in a separate
+// unknown-region group without an anchor or invented activation.
+func sourceRegionGroups(regions []RegionRow, sources []SourceRow) []SourceRegionGroup {
+	groups := make([]SourceRegionGroup, 0, len(regions)+1)
+	indexByRegion := make(map[string]int, len(regions))
+	for _, region := range regions {
+		if region.ID == "" {
+			continue
+		}
+		if _, seen := indexByRegion[region.ID]; seen {
+			continue
+		}
+		indexByRegion[region.ID] = len(groups)
+		groups = append(groups, SourceRegionGroup{
+			ID:     region.ID,
+			Name:   region.Name,
+			Anchor: "region-" + region.ID,
+			Region: region,
+		})
+	}
+	var unknown []SourceRow
+	for _, row := range sources {
+		index, ok := indexByRegion[row.Region]
+		if !ok {
+			unknown = append(unknown, row)
+			continue
+		}
+		groups[index].Rows = append(groups[index].Rows, row)
+	}
+	if len(unknown) > 0 {
+		groups = append(groups, SourceRegionGroup{
+			Name:    "Невідомі регіони",
+			Unknown: true,
+			Rows:    unknown,
+		})
+	}
+	return groups
 }
 
 func announcementStateLabel(state string) (string, string) {
@@ -616,7 +1017,7 @@ func announcementStateLabel(state string) (string, string) {
 }
 
 func progressText(sent, failed, uncertain, pending, total int) string {
-	return fmt.Sprintf("надіслано %d, збоїв %d, невизначено %d, очікує %d із %d", sent, failed, uncertain, pending, total)
+	return fmt.Sprintf("Прогрес оголошень: надіслано %d, збоїв %d, невизначено %d, очікує %d із %d", sent, failed, uncertain, pending, total)
 }
 
 func announcementRow(item Announcement) AnnouncementRow {

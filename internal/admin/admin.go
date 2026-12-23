@@ -67,6 +67,9 @@ type Server struct {
 	audit         AuditLog
 	refresh       RefreshService
 	refreshAudit  RefreshAudit
+	policy        PolicyService
+	fallbackDB    FallbackReader
+	fallbackGate  FallbackGate
 	clock         clock.Clock
 	logger        *slog.Logger
 
@@ -95,6 +98,8 @@ func New(opts Options) (*Server, error) {
 		return nil, errors.New("admin: audit log is required")
 	case (opts.Refresh == nil) != (opts.RefreshAudit == nil):
 		return nil, errors.New("admin: refresh service and refresh audit must be wired together")
+	case opts.Policy == nil:
+		return nil, errors.New("admin: regional policy service is required")
 	}
 	serverClock := opts.Clock
 	if serverClock == nil {
@@ -115,6 +120,9 @@ func New(opts Options) (*Server, error) {
 		audit:         opts.Audit,
 		refresh:       opts.Refresh,
 		refreshAudit:  opts.RefreshAudit,
+		policy:        opts.Policy,
+		fallbackDB:    opts.FallbackDB,
+		fallbackGate:  opts.FallbackGate,
 		clock:         serverClock,
 		logger:        serverLogger,
 	}
@@ -223,10 +231,12 @@ func (s *Server) routes(mux *http.ServeMux) {
 
 	mux.HandleFunc("GET /admin/{$}", s.dashboard)
 	mux.HandleFunc("GET /admin/sources", s.sources)
+	mux.HandleFunc("POST /admin/sources", s.saveSources)
 
 	mux.HandleFunc("POST /admin/refresh", s.refreshNow)
 
 	mux.HandleFunc("GET /admin/announcements", s.announcementList)
+	mux.HandleFunc("POST /admin/announcements/templates/{id}/delete", s.templateDelete)
 	mux.HandleFunc("GET /admin/announcements/new", s.announcementNew)
 	mux.HandleFunc("POST /admin/announcements", s.announcementCreate)
 	mux.HandleFunc("GET /admin/announcements/{id}", s.announcementDetail)
@@ -346,6 +356,9 @@ func adminFaultContext(r *http.Request) (string, string) {
 	case path == "/admin/":
 		return "dashboard.read", "query"
 	case path == "/admin/sources":
+		if r.Method == http.MethodPost {
+			return "sources.save", "persist"
+		}
 		return "sources.read", "health"
 	}
 	return "", ""

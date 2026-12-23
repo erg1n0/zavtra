@@ -3,12 +3,15 @@ package delivery
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
-	"sort"
 	"strings"
 	"time"
 
+	"energy-mk/internal/alert"
+	"energy-mk/internal/schedule/presentation"
+	"energy-mk/internal/schedule/status"
 	"energy-mk/internal/store"
 )
 
@@ -47,282 +50,30 @@ type RegionActivation struct {
 	Source string
 }
 
-// ActivateRegions records region-scoped source selection while retaining the
-// legacy global row (region_id=”) for regions without an explicit choice.
-// Per region it is a no-op when the selected source is already current; a
-// genuine switch advances that region's epoch, closes every open batch of the
-// previous source once, and cancels that region's previous-source work without
-// a committed send-start. Watermarks are seeded by the migration triggers, so
-// every source keeps its own baseline and no cross-source difference is
-// replayed.
-func (o *Outbox) ActivateRegions(ctx context.Context, legacySource string, regions []RegionActivation) (ActivationResult, error) {
-	result := ActivationResult{Source: legacySource, RegionEpochs: map[string]int64{}}
-	if legacySource == "" {
-		return result, fmt.Errorf("delivery: empty legacy activation source")
-	}
-	plan := make([]RegionActivation, 0, len(regions))
-	seen := make(map[string]bool, len(regions))
-	for _, region := range regions {
-		region.Region = strings.TrimSpace(region.Region)
-		region.Source = strings.TrimSpace(region.Source)
-		if region.Region == "" || region.Source == "" {
-			return result, fmt.Errorf("delivery: region activation requires a region and source")
-		}
-		if seen[region.Region] {
-			return result, fmt.Errorf("delivery: duplicate region activation %q", region.Region)
-		}
-		seen[region.Region] = true
-		plan = append(plan, region)
-	}
-	sort.Slice(plan, func(i, j int) bool { return plan[i].Region < plan[j].Region })
-
-	legacySourceNow, _, legacyExists, err := readLegacyActivation(ctx, o.db)
-	if err != nil {
-		return result, err
-	}
-	effectiveLegacy := legacySource
-	if legacyExists {
-		effectiveLegacy = legacySourceNow
-	}
-	result.Previous = effectiveLegacy
-
-	// Determine whether any region genuinely needs a write before recovering
-	// interrupted attempts: a current selection must stay a pure no-op.
-	anyChange := !legacyExists
-	for _, region := range plan {
-		activeSource, epoch, exists, err := readRegionActivation(ctx, o.db, region.Region)
-		if err != nil {
-			return result, err
-		}
-		if exists {
-			result.RegionEpochs[region.Region] = epoch
-			if epoch <= 0 || activeSource != region.Source {
-				anyChange = true
-			}
-			continue
-		}
-		// A region without an explicit row inherits the legacy selection. It
-		// still needs its own row, but that alone must not cancel work.
-		anyChange = true
-	}
-	if !anyChange {
-		result.Cancelled, err = o.reconcileActivation(ctx)
-		return result, err
-	}
-
-	recovered, err := o.Recover(ctx)
-	if err != nil {
-		return result, fmt.Errorf("recover legacy in-flight work before activation: %w", err)
-	}
-	result.Recovered = recovered
-
-	now := formatTime(o.now())
-	var committed []RegionChange
-	err = o.withTx(ctx, func(tx *sql.Tx) error {
-		if tx == nil {
-			return fmt.Errorf("delivery: activation requires database/sql transactions")
-		}
-		prevLegacy, epoch, exists, err := readLegacyActivation(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if !exists {
-			if _, err := tx.ExecContext(ctx, `
-INSERT INTO source_activation(region_id,source_id,activated_at,epoch) VALUES ('',?,?,1)`,
-				legacySource, now); err != nil {
-				return fmt.Errorf("record legacy source activation: %w", store.Translate(err))
-			}
-			prevLegacy, epoch = legacySource, 1
-			result.Changed = true
-		}
-		result.Previous = prevLegacy
-		result.Epoch = epoch
-		transitions := make([]RegionChange, 0, len(plan))
-
-		for _, region := range plan {
-			activeSource, regionEpoch, exists, err := readRegionActivation(ctx, tx, region.Region)
-			if err != nil {
-				return err
-			}
-			previous := prevLegacy
-			if exists {
-				previous = activeSource
-			}
-			if exists && activeSource == region.Source && regionEpoch > 0 {
-				result.RegionEpochs[region.Region] = regionEpoch
-				transitions = append(transitions, RegionChange{
-					Region: region.Region, Previous: activeSource, Source: region.Source,
-					Epoch: regionEpoch, Changed: activeSource != region.Source,
-				})
-				continue
-			}
-			nextEpoch := regionEpoch + 1
-			if !exists {
-				// Inheriting the legacy epoch keeps pre-cutover work valid when
-				// the region's source does not actually change.
-				nextEpoch = epoch
-				if prevLegacy != region.Source {
-					nextEpoch = epoch + 1
-				}
-			}
-			if nextEpoch <= 0 {
-				nextEpoch = 1
-			}
-			if _, err := tx.ExecContext(ctx, `
-INSERT INTO source_activation(region_id,source_id,activated_at,epoch) VALUES (?,?,?,?)
-ON CONFLICT(region_id) DO UPDATE SET source_id=excluded.source_id,
- activated_at=excluded.activated_at, epoch=excluded.epoch`,
-				region.Region, region.Source, now, nextEpoch); err != nil {
-				return fmt.Errorf("record region activation %s: %w", region.Region, store.Translate(err))
-			}
-			result.Changed = true
-			result.RegionEpochs[region.Region] = nextEpoch
-			transitions = append(transitions, RegionChange{
-				Region: region.Region, Previous: previous, Source: region.Source,
-				Epoch: nextEpoch, Changed: previous != region.Source,
-			})
-
-			switched := (exists && activeSource != region.Source) || (!exists && prevLegacy != region.Source)
-			if !switched {
-				continue
-			}
-			closed, err := tx.ExecContext(ctx, `
-UPDATE change_batches SET state='closed', close_reason='source_switch'
-WHERE region=? AND state <> 'closed' AND source <> ?`, region.Region, region.Source)
-			if err != nil {
-				return fmt.Errorf("close %s previous-source batches: %w", region.Region, store.Translate(err))
-			}
-			if affected, err := closed.RowsAffected(); err == nil {
-				result.ClosedBatches += int(affected)
-			}
-		}
-		committed = transitions
-		return nil
-	})
-	if err != nil {
-		return result, err
-	}
-	result.Regions = committed
-	result.Cancelled, err = o.reconcileActivation(ctx)
-	if err != nil {
-		return result, err
-	}
-	return result, nil
-}
-
-type activationQuerier interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}
-
-func readLegacyActivation(ctx context.Context, q activationQuerier) (source string, epoch int64, exists bool, err error) {
-	err = q.QueryRowContext(ctx, `SELECT source_id, epoch FROM source_activation WHERE region_id=''`).
-		Scan(&source, &epoch)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, false, nil
-	case err != nil:
-		return "", 0, false, fmt.Errorf("read legacy source activation: %w", store.Translate(err))
-	}
-	return source, epoch, true, nil
-}
-
-func readRegionActivation(ctx context.Context, q activationQuerier, region string) (source string, epoch int64, exists bool, err error) {
-	err = q.QueryRowContext(ctx, `SELECT source_id, epoch FROM source_activation WHERE region_id=?`, region).
-		Scan(&source, &epoch)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		return "", 0, false, nil
-	case err != nil:
-		return "", 0, false, fmt.Errorf("read region source activation %s: %w", region, store.Translate(err))
-	}
-	return source, epoch, true, nil
-}
-
-// ActivateSource performs the cutover in the design's fixed order: first
-// recover every interrupted in-flight attempt to terminal uncertain, then, in
-// one transaction, record the activation epoch, close previous-source open
-// batches, and cancel previous-source work that has no committed send-start.
-// Rerunning it after a crash either finds the activation current (no-op) or
-// replays the rolled-back transaction.
-func (o *Outbox) ActivateSource(ctx context.Context, source string) (ActivationResult, error) {
-	if source == "" {
-		return ActivationResult{}, fmt.Errorf("delivery: empty activation source")
-	}
-	result := ActivationResult{Source: source}
-	// An already-current activation is a no-op: it must not recover attempts,
-	// because a running process can hold a live in-flight send that recovery
-	// would otherwise misclassify as interrupted. Only a genuine switch runs
-	// the legacy recovery before its transaction.
-	var current string
-	var epoch int64
-	err := o.db.QueryRowContext(ctx, `SELECT source_id, epoch FROM source_activation WHERE id=1`).
-		Scan(&current, &epoch)
-	switch {
-	case errors.Is(err, sql.ErrNoRows):
-		current, epoch = "", 0
-	case err != nil:
-		return result, fmt.Errorf("read source activation: %w", store.Translate(err))
-	}
-	if current == source && epoch > 0 {
-		result.Previous = current
-		result.Epoch = epoch
-		result.Cancelled, err = o.reconcileActivation(ctx)
-		return result, err
-	}
-	recovered, err := o.Recover(ctx)
-	if err != nil {
-		return result, fmt.Errorf("recover legacy in-flight work before activation: %w", err)
-	}
-	result.Recovered = recovered
-
-	now := formatTime(o.now())
-	err = o.withTx(ctx, func(tx *sql.Tx) error {
-		if tx == nil {
-			return fmt.Errorf("delivery: activation requires database/sql transactions")
-		}
-		var current string
-		var epoch int64
-		err := tx.QueryRowContext(ctx, `SELECT source_id, epoch FROM source_activation WHERE id=1`).
-			Scan(&current, &epoch)
-		switch {
-		case errors.Is(err, sql.ErrNoRows):
-		case err != nil:
-			return fmt.Errorf("read source activation: %w", store.Translate(err))
-		}
-		result.Previous = current
-		if current == source && epoch > 0 {
-			result.Epoch = epoch
-			return nil
-		}
-		result.Changed = true
-		if _, err := tx.ExecContext(ctx, `
-INSERT INTO source_activation(id,source_id,activated_at,epoch) VALUES (1,?,?,?)
-ON CONFLICT(id) DO UPDATE SET source_id=excluded.source_id, activated_at=excluded.activated_at, epoch=excluded.epoch`,
-			source, now, epoch+1); err != nil {
-			return fmt.Errorf("record source activation: %w", store.Translate(err))
-		}
-		result.Epoch = epoch + 1
-
-		closed, err := tx.ExecContext(ctx, `
-UPDATE change_batches SET state='closed', close_reason='source_switch'
-WHERE state <> 'closed' AND source <> ?`, source)
-		if err != nil {
-			return fmt.Errorf("close previous-source batches: %w", store.Translate(err))
-		}
-		if affected, err := closed.RowsAffected(); err == nil {
-			result.ClosedBatches = int(affected)
-		}
-
-		return nil
-	})
-	if err != nil {
-		return result, err
-	}
-	result.Cancelled, err = o.reconcileActivation(ctx)
-	if err != nil {
-		return result, err
-	}
-	return result, nil
+// exactOperatorAuthoritySQL is a correlated predicate on an intents row alias.
+// It admits only the exact, currently confirmed authority of the intent's
+// profile: the profile's region and operator, the intent's source and epoch,
+// enabled policy, matching policy generation, and a sealed, non-stale
+// observation. There is deliberately no legacy source_activation fallback.
+func exactOperatorAuthoritySQL(alias string) string {
+	return `(EXISTS (SELECT 1 FROM profiles p JOIN current_operator_observation a ON (a.region_id,a.operator_id)=(p.region_id,p.operator_id) WHERE p.id=` +
+		alias + `.profile_id AND a.source_id=` + alias + `.source_id AND a.epoch=` + alias + `.source_epoch)` +
+		` OR EXISTS (SELECT 1 FROM profiles sp` +
+		` JOIN current_schedule_selection s ON s.region_id=sp.region_id AND s.operator_id=sp.operator_id` +
+		` JOIN current_svitlo_observation o ON o.region_id=s.region_id AND o.operator_id=s.operator_id` +
+		` AND o.grant_generation=s.grant_generation AND o.endpoint_id=s.endpoint_id` +
+		` AND o.observation_id=s.observation_id AND o.policy_revision=s.policy_revision` +
+		` AND o.operator_generation=s.authority_generation` +
+		` WHERE sp.id=` + alias + `.profile_id` +
+		` AND ` + alias + `.source_id='svitlo' AND ` + alias + `.source_epoch>0` +
+		` AND s.selection_kind='reserved_fallback' AND s.source_id='svitlo' AND s.stale=0` +
+		` AND s.queue=sp.queue_key AND s.grant_generation>0 AND s.authority_generation>0` +
+		` AND ((s.grant_generation=` + alias + `.source_epoch AND s.authority_generation=` + alias + `.source_epoch)` +
+		` OR o.epoch=` + alias + `.source_epoch)` +
+		` AND (COALESCE(json_extract(` + alias + `.payload,'$.region'),'')='' OR json_extract(` + alias + `.payload,'$.region')=s.region_id)` +
+		` AND (COALESCE(json_extract(` + alias + `.payload,'$.operator'),'')='' OR json_extract(` + alias + `.payload,'$.operator')=s.operator_id)` +
+		` AND (COALESCE(json_extract(` + alias + `.payload,'$.queue'),'')='' OR json_extract(` + alias + `.payload,'$.queue')=s.queue)` +
+		` AND (COALESCE(json_extract(` + alias + `.payload,'$.date_label'),'')='' OR json_extract(` + alias + `.payload,'$.date_label')=s.date_label)))`
 }
 
 // reconcileActivation settles stale work in independently committed batches.
@@ -338,15 +89,13 @@ func (o *Outbox) reconcileActivation(ctx context.Context) (int, error) {
 SELECT COALESCE(d.id,''), i.id, CASE WHEN COALESCE(i.source_id,'') <> a.source_id THEN 'activation_changed' ELSE 'source_epoch_changed' END
 FROM intents i LEFT JOIN deliveries d ON d.intent_id=i.id
 LEFT JOIN profiles p ON p.id=i.profile_id
-JOIN source_activation a ON a.region_id=COALESCE(
- (SELECT region_id FROM source_activation WHERE region_id=p.region_id), '')
+JOIN current_operator_observation a ON (a.region_id,a.operator_id)=(p.region_id,p.operator_id)
 WHERE (d.state='pending' OR d.id IS NULL) AND i.state IN ('pending','processing','held')
  AND i.send_started_at IS NULL AND i.kind NOT IN ('announcement','digest')
  AND (COALESCE(i.source_id,'') <> a.source_id OR i.source_epoch <> a.epoch)
- -- Work without readable source provenance belongs to the previous source
- -- only when it predates the committed activation instant; newer legacy rows
- -- are ordinary queued work that dispatch still gates itself.
- AND (COALESCE(i.source_id,'') <> '' OR i.created_at < a.activated_at)
+ -- Source-neutral work has no provider authority to supersede and stays
+ -- eligible under its own gates.
+ AND COALESCE(i.source_id,'') <> ''
  AND (i.state <> 'held' OR COALESCE(i.blocking_intent_id,'') = ''
   OR NOT EXISTS (SELECT 1 FROM intents b WHERE b.id=i.blocking_intent_id AND b.state IN ('sending','sent','uncertain')))
 ORDER BY i.id, d.id LIMIT 100`)
@@ -404,7 +153,7 @@ RETURNING id`, stamp, c.Reason, stamp, c.DeliveryID).Scan(&id)
 				if _, err := tx.ExecContext(ctx, `UPDATE announcement_recipients SET state='cancelled', updated_at=? WHERE state='pending' AND intent_id=? AND EXISTS (SELECT 1 FROM intents WHERE id=? AND state='cancelled')`, stamp, c.IntentID, c.IntentID); err != nil {
 					return fmt.Errorf("cancel stale activation recipient: %w", store.Translate(err))
 				}
-				if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='pending', blocking_intent_id=NULL, updated_at=? WHERE state='held' AND blocking_intent_id=? AND EXISTS (SELECT 1 FROM intents WHERE id=? AND state='cancelled') AND EXISTS (SELECT 1 FROM source_activation a LEFT JOIN profiles p ON p.id=intents.profile_id WHERE a.region_id=COALESCE((SELECT region_id FROM source_activation WHERE region_id=p.region_id),'') AND COALESCE(intents.source_id,'')=a.source_id AND intents.source_epoch=a.epoch)`, stamp, c.IntentID, c.IntentID); err != nil {
+				if _, err := tx.ExecContext(ctx, `UPDATE intents SET state='pending', blocking_intent_id=NULL, updated_at=? WHERE state='held' AND blocking_intent_id=? AND EXISTS (SELECT 1 FROM intents WHERE id=? AND state='cancelled') AND `+exactOperatorAuthoritySQL("intents"), stamp, c.IntentID, c.IntentID); err != nil {
 					return fmt.Errorf("release held duplicate: %w", store.Translate(err))
 				}
 			}
@@ -535,10 +284,83 @@ type sendStartDecision struct {
 	Validation ScheduleValidation
 	Failure    ScheduleFailure
 	Reason     string
+	// Tail and Group are the attempt-local frozen timeline continuation parts
+	// prepared inside this transaction for a timeline root. They become
+	// durable only if the accepted root settles in finishSent.
+	Tail  []store.FrozenIntent
+	Group string
 	// Cancel marks a provably unsent attempt whose frozen basis newer evidence
 	// superseded. It terminates as cancelled, never sent or replayed; other
 	// ineligibility suppresses the attempt as skipped.
 	Cancel bool
+	// Refusal is the deterministic typed policy refusal that prevented send
+	// start. It is never treated as a retryable transport failure.
+	Refusal error
+}
+
+// checkQualifiedTimelineParts proves every attempt-local root/tail part shares
+// the same live decision. Qualified parts repeat the canonical frame; trusted
+// parts must not carry one and keep legacy-compatible evidence. No part is
+// rewritten; refusal cancels the unsent root and prevents tail persistence.
+func checkQualifiedTimelineParts(prepared TimelinePrepare, validation ScheduleValidation) error {
+	decision, err := validation.Decision()
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrMalformedPolicyEvidence, err)
+	}
+	refusal := func(cause error) error {
+		return &PolicyRefusalError{
+			Mode: decision.Mode, Reason: decision.Reason,
+			Failure: ScheduleFailureQualification, Err: cause,
+		}
+	}
+	switch decision.Mode {
+	case status.ModeQualified:
+		if !presentation.HasQualificationFrameText(prepared.Text) {
+			return refusal(ErrQualificationFrame)
+		}
+		for _, tail := range prepared.Tail {
+			var decoded struct {
+				Text         string                      `json:"text"`
+				Presentation *alert.PresentationEvidence `json:"presentation"`
+			}
+			if err := json.Unmarshal([]byte(tail.Payload), &decoded); err != nil {
+				return fmt.Errorf("%w: timeline tail payload", ErrMalformedPolicyEvidence)
+			}
+			if decoded.Presentation == nil || decoded.Presentation.PolicyMode != decision.Mode ||
+				decoded.Presentation.PolicyReason != decision.Reason ||
+				decoded.Presentation.QualificationFrame != presentation.QualificationFrameID ||
+				!presentation.HasQualificationFrameText(decoded.Text) {
+				return refusal(ErrQualificationEvidence)
+			}
+		}
+		return nil
+	case status.ModeTrusted:
+		if presentation.HasQualificationFrameText(prepared.Text) {
+			return refusal(ErrQualificationFrame)
+		}
+		for _, tail := range prepared.Tail {
+			var decoded struct {
+				Text         string                      `json:"text"`
+				Presentation *alert.PresentationEvidence `json:"presentation"`
+			}
+			if err := json.Unmarshal([]byte(tail.Payload), &decoded); err != nil {
+				return fmt.Errorf("%w: timeline tail payload", ErrMalformedPolicyEvidence)
+			}
+			if presentation.HasQualificationFrameText(decoded.Text) {
+				return refusal(ErrQualificationFrame)
+			}
+			if decoded.Presentation != nil {
+				if decoded.Presentation.PolicyMode != "" && decoded.Presentation.PolicyMode != status.ModeTrusted ||
+					decoded.Presentation.PolicyReason != "" && decoded.Presentation.PolicyReason != status.QualificationNone ||
+					decoded.Presentation.QualificationFrame != "" {
+					return refusal(ErrQualificationEvidence)
+				}
+			}
+		}
+		return nil
+	default:
+		return refusal(ErrQualificationNotAllowed)
+	}
 }
 
 // commitSendStart is the durable, fully fenced transition that authorises the
@@ -548,8 +370,6 @@ type sendStartDecision struct {
 // no network work.
 func (o *Outbox) commitSendStart(ctx context.Context, item claimed) (sendStartDecision, error) {
 	var decision sendStartDecision
-	dueNow := o.clock.Now().UTC()
-	now := dueNow.Truncate(time.Second)
 	err := o.withTx(ctx, func(tx *sql.Tx) error {
 		if tx == nil {
 			return fmt.Errorf("delivery: send-start requires database/sql transactions")
@@ -574,12 +394,19 @@ WHERE id=? AND state='in_flight' AND claimed_by=?`,
 			return errClaimLost
 		}
 
-		var state, profileID, sourceID, kind, rawPayload, notBefore, expiresAt string
+		// The decision clock is sampled only after the guarded claim write
+		// lock has been acquired. Pacing or a held release that crosses the
+		// definite start must therefore produce current, not approaching,
+		// wording even when an earlier pre-lock sample was still before it.
+		dueNow := o.clock.Now().UTC()
+		now := dueNow.Truncate(time.Second)
+
+		var state, profileID, sourceID, kind, rawPayload, notBefore, expiresAt, triggerAtRaw string
 		var sourceEpoch int64
 		err = tx.QueryRowContext(ctx, `
-SELECT state, COALESCE(profile_id,''), COALESCE(source_id,''), source_epoch, kind, payload, not_before, expires_at
+SELECT state, COALESCE(profile_id,''), COALESCE(source_id,''), source_epoch, kind, payload, not_before, expires_at, COALESCE(trigger_at,'')
 FROM intents WHERE id=?`, item.IntentID).Scan(
-			&state, &profileID, &sourceID, &sourceEpoch, &kind, &rawPayload, &notBefore, &expiresAt)
+			&state, &profileID, &sourceID, &sourceEpoch, &kind, &rawPayload, &notBefore, &expiresAt, &triggerAtRaw)
 		if errors.Is(err, sql.ErrNoRows) {
 			return errClaimLost
 		}
@@ -611,6 +438,24 @@ FROM intents WHERE id=?`, item.IntentID).Scan(
 		if err != nil {
 			return fmt.Errorf("read send-start recipient %d: %w", item.UserID, err)
 		}
+		// Bind the live owner and chat to both this claim and the durable
+		// destination. A proven mismatch cancels the unsent attempt without
+		// redirecting, resending or exposing either destination; a failed
+		// read rolls the transaction back before any transport is authorized.
+		var persistedChat, deliveryUser int64
+		if err := tx.QueryRowContext(ctx, `SELECT chat_id,user_id FROM deliveries WHERE id=?`, item.DeliveryID).Scan(&persistedChat, &deliveryUser); err != nil {
+			return fmt.Errorf("read send-start destination: %w", store.Translate(err))
+		}
+		// Recipient stubs that resolve no concrete identity cannot prove a
+		// mismatch; Decide still gates them. A real recipient always carries
+		// both ids and is bound to the claim and durable destination.
+		if (recipient.ChatID != 0 && int64(recipient.ChatID) != persistedChat) ||
+			(recipient.UserID != 0 && int64(recipient.UserID) != deliveryUser) ||
+			(item.ChatID != 0 && recipient.ChatID != 0 && recipient.ChatID != item.ChatID) {
+			decision.Cancel = true
+			decision.Reason = "recipient_binding_mismatch"
+			return nil
+		}
 		verdict := Decide(now, DispatchRules{
 			ExpiresAt: parseTime(expiresAt),
 			Quiet:     livePayload.Quiet,
@@ -624,6 +469,10 @@ FROM intents WHERE id=?`, item.IntentID).Scan(
 		if kind == "quiet_prewindow" || kind == "quiet_postwindow" {
 			if o.boundary == nil {
 				decision.Reason = "boundary_ineligible"
+				if kind == "quiet_prewindow" {
+					decision.Cancel = true
+					decision.Reason = "prewindow_retired"
+				}
 				return nil
 			}
 			verdict, err := o.boundary.CheckBoundary(ctx, tx, BoundaryRequest{
@@ -638,8 +487,47 @@ FROM intents WHERE id=?`, item.IntentID).Scan(
 				decision.Reason = "boundary_superseded"
 				return nil
 			}
+			// The pre-DND opportunity is retired even when the old boundary
+			// guard still admits it. A proven supersession above keeps its
+			// own reason; every other prewindow verdict cancels the unsent
+			// work without send or replay.
+			if kind == "quiet_prewindow" {
+				decision.Cancel = true
+				decision.Reason = "prewindow_retired"
+				return nil
+			}
 			if !verdict.Eligible {
 				decision.Reason = "boundary_ineligible"
+				return nil
+			}
+		}
+
+		// Every frozen timeline part is re-rendered and compared with its
+		// frozen context inside the guarded send-start. A changed row, frame,
+		// trust marker or relevant context cancels this unsent part and its
+		// successors; unusable evidence suppresses without fallback text.
+		if group, ok := store.FrozenGroupOfKey(item.Key); ok && isTimelineGroup(group) {
+			if o.timelines == nil {
+				decision.Failure = ScheduleFailureUnusable
+				decision.Reason = "timeline_hook_missing"
+				return nil
+			}
+			verdict, err := o.timelines.CheckFrozenTimeline(ctx, tx, FrozenTimelineRequest{
+				IntentKey: item.Key, RootKey: livePayload.FrozenRoot, Group: group,
+				Kind: kind, ProfileID: profileID, SourceID: sourceID, RawPayload: rawPayload,
+				UserID: item.UserID, ChatID: item.ChatID, Now: now,
+			})
+			if err != nil {
+				return fmt.Errorf("revalidate frozen timeline: %w", err)
+			}
+			if verdict.Changed {
+				decision.Cancel = true
+				decision.Reason = "boundary_revision_changed"
+				return nil
+			}
+			if verdict.Unavailable {
+				decision.Failure = ScheduleFailureUnusable
+				decision.Reason = "snapshot_unknown"
 				return nil
 			}
 		}
@@ -681,20 +569,96 @@ FROM intents WHERE id=?`, item.IntentID).Scan(
 
 		text := livePayload.Text
 		attemptText := ""
+		var liveValidation ScheduleValidation
 		if livePayload.RequiresFreshSchedule && o.strictSchedule != nil {
-			validation, err := o.strictSchedule.ValidateSchedule(ctx, tx, profileID, sourceID, now)
+			var validation ScheduleValidation
+			var err error
+			if dated, ok := o.strictSchedule.(DateScheduleValidity); ok && livePayload.DateLabel != "" {
+				validation, err = dated.ValidateScheduleDate(ctx, tx, profileID, sourceID, livePayload.DateLabel, now)
+			} else {
+				validation, err = o.strictSchedule.ValidateSchedule(ctx, tx, profileID, sourceID, now)
+			}
 			if err != nil {
-				decision.Failure = ScheduleFailureValidationError
-				decision.Reason = string(decision.Failure)
-				return nil
+				return fmt.Errorf("validate schedule: %w", err)
 			}
 			decision.Validation = validation
+			liveValidation = validation
 			if failure := validation.FailureFor(profileID, sourceID, now); failure != ScheduleFailureNone {
 				decision.Failure = failure
 				decision.Reason = string(failure)
+				if isAuthorityFenceFailure(failure) {
+					decision.Cancel = true
+				}
 				return nil
 			}
-			if kind == "prewarning" || kind == "restoration" {
+			frozenText := livePayload.Text
+			if isTimelineRoot(item.Key, rawPayload) {
+				frozenText = ""
+			}
+			policyIntent := alert.Intent{
+				ID: item.IntentID, DedupKey: item.Key, UserID: item.UserID,
+				ProfileID: profileID, Kind: alert.Kind(kind), Payload: []byte(rawPayload),
+				NotBefore: parseTime(notBefore), ExpiresAt: parseTime(expiresAt),
+				PlannedFacts: alert.PlannedFacts{TriggerAt: parseTime(triggerAtRaw)},
+			}
+			alertPayload := alert.Payload{
+				Kind:      alert.Kind(kind),
+				DateLabel: livePayload.DateLabel,
+				Primary:   livePayload.Primary,
+				Text:      livePayload.Text,
+			}
+			if err := CheckPresentationPolicy(policyIntent, alertPayload, livePayload.Presentation, validation, frozenText, now); err != nil {
+				if failure, refusal, ok := principalPolicyFailure(err); ok {
+					decision.Cancel = true
+					decision.Failure = failure
+					decision.Reason = string(failure)
+					decision.Refusal = refusal
+					return nil
+				}
+				return fmt.Errorf("validate presentation policy: %w", err)
+			}
+			if err := checkSvitloCoverage(kind, livePayload, validation, now); err != nil {
+				if failure, refusal, ok := principalPolicyFailure(err); ok {
+					decision.Cancel = true
+					decision.Failure = failure
+					decision.Reason = string(failure)
+					decision.Refusal = refusal
+					return nil
+				}
+				return fmt.Errorf("validate svitlo coverage: %w", err)
+			}
+			approaching := livePayload.Presentation.Variant.Approaching(text) ||
+				kind == "prewarning" || kind == "late_warning" ||
+				livePayload.Presentation.Variant == alert.VariantUpgradeFuture
+			if approaching {
+				if validator, ok := o.strictSchedule.(ApproachingValidity); ok {
+					if livePayload.Primary == nil || livePayload.Primary.Certainty != "definite" {
+						decision.Reason = "boundary_revision_changed"
+						return nil
+					}
+					matches, err := validator.ValidateApproaching(ctx, tx, profileID, sourceID, ApproachingScheduleRequest{
+						DateLabel: livePayload.DateLabel, Region: livePayload.Region,
+						Operator: livePayload.Operator, Queue: livePayload.Queue, Primary: livePayload.Primary,
+					}, now)
+					if err != nil {
+						decision.Failure = ScheduleFailureValidationError
+						decision.Reason = string(decision.Failure)
+						return nil
+					}
+					if !matches {
+						decision.Reason = "boundary_revision_changed"
+						return nil
+					}
+				}
+				// Approaching wording is legal only strictly before the definite
+				// start at this post-lock instant; equality already means current.
+				if livePayload.Primary != nil && !now.Before(livePayload.Primary.Start) {
+					decision.Reason = "approaching_after_start"
+					return nil
+				}
+			}
+			if kind == "prewarning" || kind == "restoration" || kind == "late_warning" ||
+				(kind == "change" && livePayload.Presentation.Variant.Approaching(text)) {
 				if o.attemptStatus == nil || !ValidStatusCircle(validation.StatusIcon) {
 					decision.Failure = ScheduleFailureUnusable
 					decision.Reason = string(decision.Failure)
@@ -711,11 +675,40 @@ FROM intents WHERE id=?`, item.IntentID).Scan(
 			}
 		}
 
+		// A timeline root is rendered here, after the claim write lock and the
+		// decision instant sample, from this transaction's live evidence.
+		// Preparation failure rolls the whole transition back before any
+		// transport; suppression leaves the delivery unsent and creates no
+		// tails. Tails stay attempt-local until root acceptance settles them.
+		if isTimelineRoot(item.Key, rawPayload) {
+			prepared, err := o.prepareTimelineTx(ctx, tx, item, profileID, sourceID, kind, rawPayload, now)
+			if err != nil {
+				return fmt.Errorf("prepare timeline root: %w", err)
+			}
+			if prepared.Suppress {
+				decision.Reason = prepared.Reason
+				return nil
+			}
+			if err := checkQualifiedTimelineParts(prepared, liveValidation); err != nil {
+				if failure, refusal, ok := principalPolicyFailure(err); ok {
+					decision.Cancel = true
+					decision.Failure = failure
+					decision.Reason = string(failure)
+					decision.Refusal = refusal
+					return nil
+				}
+				return fmt.Errorf("validate timeline presentation policy: %w", err)
+			}
+			decision.Text = prepared.Text
+			decision.Tail = prepared.Tail
+			decision.Group = prepared.Group
+		}
+
 		update, err := tx.ExecContext(ctx, `
 UPDATE intents SET state='sending', send_started_at=?, updated_at=?
 WHERE id=? AND state='processing'
  AND COALESCE(profile_id,'')=? AND COALESCE(source_id,'')=? AND source_epoch=? AND kind=?
- AND (source_id='' OR source_epoch=COALESCE((SELECT a.epoch FROM source_activation a JOIN profiles p ON p.id=intents.profile_id AND p.region_id=a.region_id), (SELECT a.epoch FROM source_activation a WHERE a.region_id=''), -1))
+ AND (source_id='' OR `+exactOperatorAuthoritySQL("intents")+`)
  AND EXISTS (SELECT 1 FROM deliveries WHERE id=? AND state='in_flight' AND claimed_by=?)`,
 			formatTime(now), formatTime(now), item.IntentID, profileID, sourceID, sourceEpoch, kind,
 			item.DeliveryID, item.ClaimToken)
@@ -727,26 +720,31 @@ WHERE id=? AND state='processing'
 			return fmt.Errorf("count send start: %w", err)
 		}
 		if affected != 1 {
+			if sourceID != "" {
+				var liveSource string
+				liveErr := tx.QueryRowContext(ctx, `
+SELECT COALESCE(a.source_id,'') FROM profiles p
+JOIN current_operator_observation a ON (a.region_id,a.operator_id)=(p.region_id,p.operator_id)
+WHERE p.id=? AND a.source_id<>? LIMIT 1`, profileID, sourceID).Scan(&liveSource)
+				if liveErr == nil && liveSource != "" {
+					decision.Cancel = true
+					decision.Failure = ScheduleFailure("activation_changed")
+					decision.Reason = "activation_changed"
+					return nil
+				}
+				if liveErr != nil && !errors.Is(liveErr, sql.ErrNoRows) {
+					return fmt.Errorf("read higher source activation: %w", store.Translate(liveErr))
+				}
+			}
 			decision.Failure = ScheduleFailureSourceEpochChanged
 			decision.Reason = string(decision.Failure)
 			return nil
 		}
 		decision.Allowed = true
-		decision.Text = attemptText
+		if attemptText != "" {
+			decision.Text = attemptText
+		}
 		return nil
 	})
 	return decision, err
-}
-
-// currentEpoch reads the durable activation epoch; zero means unactivated.
-func (o *Outbox) currentEpoch(ctx context.Context) (int64, error) {
-	var epoch int64
-	err := o.db.QueryRowContext(ctx, `SELECT epoch FROM source_activation WHERE id=1`).Scan(&epoch)
-	if errors.Is(err, sql.ErrNoRows) {
-		return 0, nil
-	}
-	if err != nil {
-		return 0, fmt.Errorf("read activation epoch: %w", store.Translate(err))
-	}
-	return epoch, nil
 }

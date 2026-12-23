@@ -13,13 +13,13 @@ type quietOccurrence struct {
 }
 
 // quietMilestones reports whether now is inside the quiet window and, when the
-// evaluator is at a window boundary, the pre-window or post-window occurrence
-// whose summary is due.
-func quietMilestones(window QuietWindow, now time.Time, kyiv *time.Location, preOffset, postGrace time.Duration) (inside bool, pre, post *quietOccurrence) {
+// evaluator is at the post-window boundary, the occurrence whose summary is
+// due. Pre-window opportunities are retired and never generated.
+func quietMilestones(window QuietWindow, now time.Time, kyiv *time.Location, postGrace time.Duration) (inside bool, post *quietOccurrence) {
 	startMinute := normalizeMinute(window.StartMinute)
 	endMinute := normalizeMinute(window.EndMinute)
 	if startMinute == endMinute {
-		return false, nil, nil
+		return false, nil
 	}
 
 	local := now.In(kyiv)
@@ -28,18 +28,14 @@ func quietMilestones(window QuietWindow, now time.Time, kyiv *time.Location, pre
 	for offset := -1; offset <= 1; offset++ {
 		start, end := quiettime.Occurrence(dayStart.AddDate(0, 0, offset), startMinute, endMinute)
 		if !now.Before(start) && now.Before(end) {
-			return true, nil, nil
-		}
-		if !now.Before(start.Add(-preOffset)) && now.Before(start) {
-			occurrence := quietOccurrence{start: start, end: end}
-			pre = &occurrence
+			return true, nil
 		}
 		if !now.Before(end) && now.Before(end.Add(postGrace)) {
 			occurrence := quietOccurrence{start: start, end: end}
 			post = &occurrence
 		}
 	}
-	return false, pre, post
+	return false, post
 }
 
 // quietCatchup reports whether an event belongs to the last completed window.

@@ -382,7 +382,11 @@ func (s *Service) CompleteDeletion(ctx context.Context, actor string, userID ide
 			{`DELETE FROM notification_suppressions WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM profile_policy_history WHERE user_id = ?`, []any{int64(userID)}},
 			{`DELETE FROM profiles WHERE user_id = ?`, []any{int64(userID)}},
-			{`DELETE FROM settings WHERE key = ?`, []any{"profile_setup:" + strconv.FormatInt(int64(userID), 10)}},
+			{`DELETE FROM settings WHERE key IN (?, ?, ?)`, []any{
+				"profile_setup:" + strconv.FormatInt(int64(userID), 10),
+				"profile_setup:" + strconv.FormatInt(int64(userID), 10) + ":work",
+				"profile_setup:" + strconv.FormatInt(int64(userID), 10) + ":family",
+			}},
 			{`DELETE FROM deletion_requests WHERE user_id = ?`, []any{int64(userID)}},
 		} {
 			if _, err := tx.ExecContext(ctx, statement.query, statement.args...); err != nil {

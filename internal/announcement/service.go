@@ -652,6 +652,20 @@ func (s *Service) UpdateTemplate(ctx context.Context, id, name, body string) (Te
 	return template, nil
 }
 
+// DeleteTemplate deletes an active template and records the actor atomically.
+func (s *Service) DeleteTemplate(ctx context.Context, id, actor string) error {
+	if id == "" {
+		return &apperr.ValidationError{Field: "id", Err: fmt.Errorf("id is required")}
+	}
+	if actor == "" {
+		return &apperr.ValidationError{Field: "actor", Err: fmt.Errorf("actor is required")}
+	}
+	if err := s.repo.DeleteTemplate(ctx, id, actor, s.now.Now().UTC()); err != nil {
+		return fmt.Errorf("delete announcement template: %w", err)
+	}
+	return nil
+}
+
 // Template returns one reusable template.
 func (s *Service) Template(ctx context.Context, id string) (Template, error) {
 	if id == "" {

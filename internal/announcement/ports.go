@@ -21,6 +21,8 @@ type Repository interface {
 
 	InsertTemplate(ctx context.Context, template Template) error
 	UpdateTemplate(ctx context.Context, template Template) error
+	// DeleteTemplate atomically soft-deletes an active template and appends its audit event.
+	DeleteTemplate(ctx context.Context, id, actor string, at time.Time) error
 	Template(ctx context.Context, id string) (Template, error)
 	ListTemplates(ctx context.Context) ([]Template, error)
 }

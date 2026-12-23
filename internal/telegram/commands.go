@@ -20,6 +20,10 @@ const (
 	configUsageText   = "Невідома дія. Доступно: /config попередження, /config сповіщення, /config тихі, /config екстрені, /config видалити."
 	scopeInProfiles   = "Регіон, оператор і черга кожного профілю змінюються в /profiles. /config керує лише спільними налаштуваннями."
 	allSilencedText   = "Усі профілі вимкнено. Увімкніть потрібний профіль через /silence."
+	// profileUnavailableText answers a saved profile whose exact scope is no
+	// longer offered by current policy. It makes no claim about electricity
+	// availability and never presents a historical schedule as current.
+	profileUnavailableText = "Обрані для цього профілю регіон, оператор або черга зараз недоступні. Поточний вибір збережено. Перевірте або змініть його в /profiles."
 )
 
 // cmdProfiles opens the fixed-slot list. Without an interactive store it
@@ -88,6 +92,10 @@ func (r *Router) cmdNow(ctx context.Context, message Message, _ []string) ([]str
 	blocks := make([]labelledBlock, 0, len(profiles))
 	for _, profile := range profiles {
 		if profile.Silent {
+			continue
+		}
+		if profile.Unavailable {
+			blocks = append(blocks, newLabelledBlock(profile.Name, profileUnavailableText))
 			continue
 		}
 		body, err := r.nowScope(ctx, profile.Scope)
@@ -209,6 +217,10 @@ func (r *Router) profileDayParts(ctx context.Context, message Message, command s
 		if profile.Silent {
 			continue
 		}
+		if profile.Unavailable {
+			blocks = append(blocks, newDayBlock(profile.Name, singleDayReply(profileUnavailableText, "")))
+			continue
+		}
 		reply, err := resolve(ctx, profile.Scope)
 		if err != nil {
 			reply = singleDayReply(r.profileFailureText(command, profile.Name, err), "")
@@ -255,6 +267,10 @@ func (r *Router) cmdAll(ctx context.Context, message Message, _ []string) ([]str
 	blocks := make([]labelledBlock, 0, len(profiles))
 	for _, profile := range profiles {
 		if profile.Silent {
+			continue
+		}
+		if profile.Unavailable {
+			blocks = append(blocks, newLabelledBlock(profile.Name, profileUnavailableText))
 			continue
 		}
 		body, err := r.regionOverview(ctx, profile.Scope.Region)
@@ -363,8 +379,15 @@ func splitDayBlocks(blocks []dayBlock) []string { return splitBlocks(blocks) }
 // too-long fallback instead of a truncated message.
 func splitLabelledBlock(block labelledBlock) []string {
 	body, suffix := splitFreshnessSuffix(block.body)
-	lines := strings.Split(body, "\n")
-	capacity := maxMessageUTF16Units - messageUTF16Units(block.label) - 1
+	prefix := block.label
+	frame, rest := qualificationFrameAtStart(body)
+	content := body
+	if frame != "" {
+		prefix += "\n" + frame
+		content = rest
+	}
+	lines := strings.Split(content, "\n")
+	capacity := maxMessageUTF16Units - messageUTF16Units(prefix) - 1
 	finalCapacity := capacity - messageUTF16Units(suffix)
 	if capacity <= 0 || finalCapacity < 0 {
 		return []string{messageTooLongFallback}
@@ -377,7 +400,7 @@ func splitLabelledBlock(block labelledBlock) []string {
 	parts := splitLineParts(lines, capacity, finalCapacity)
 	messages := make([]string, 0, len(parts))
 	for i, part := range parts {
-		text := block.label
+		text := prefix
 		if len(part) > 0 {
 			text += "\n" + strings.Join(part, "\n")
 		}

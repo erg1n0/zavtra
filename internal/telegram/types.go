@@ -118,6 +118,11 @@ type ScheduleProfile struct {
 	Name   string
 	Scope  Scope
 	Silent bool
+	// Unavailable is true when current policy no longer offers this profile's
+	// exact region, operator and queue. Reports then answer with explicit
+	// /profiles guidance instead of a schedule, without changing the profile
+	// or selecting a replacement scope.
+	Unavailable bool
 }
 
 // ScheduleProfiles lists a member's active profiles in fixed slot order
@@ -210,6 +215,10 @@ type NowView struct {
 	// ClearCovered reports that the shared day resolution marks a current
 	// power gap: published schedule coverage of now, never measured supply.
 	ClearCovered    bool
+	// ExplicitCoverage and CoverageUnknown propagate explicit coverage so
+	// unknown or clearance-only periods never render as green or all-clear.
+	ExplicitCoverage bool
+	CoverageUnknown  bool
 	Snapshot        model.SnapshotRef
 	Trust           StatusTrust
 	Current         *IntervalView
@@ -228,6 +237,8 @@ const (
 	// DaySegmentPowerGap marks a gap between scheduled outages. It describes
 	// published schedule coverage only, never measured supply.
 	DaySegmentPowerGap DaySegmentKind = "power_gap"
+	// DaySegmentUnknown marks unknown or clearance-only explicit coverage.
+	DaySegmentUnknown DaySegmentKind = "unknown"
 )
 
 // DaySegment is one chronological entry in a resolved day view. Certainty is
@@ -251,7 +262,10 @@ type DayView struct {
 	Stale     bool
 	Trust     StatusTrust
 	FetchedAt time.Time
-	Segments  []DaySegment
+	// ExplicitCoverage and CoverageUnknown mirror the resolved coverage state.
+	ExplicitCoverage bool
+	CoverageUnknown  bool
+	Segments         []DaySegment
 }
 
 // OperatorGroup is the region summary section for one operator. OperatorName

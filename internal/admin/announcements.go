@@ -35,9 +35,24 @@ func (s *Server) announcementList(w http.ResponseWriter, r *http.Request) {
 		row.Audience = audienceLabel(item.Audience, snapshot)
 		rows = append(rows, row)
 	}
+	templates, err := s.announcements.Templates(r.Context())
+	if err != nil {
+		s.fail(w, r, err)
+		return
+	}
 	page := s.newPage(r, "Оголошення", "announcements")
-	page.Announcements = &AnnouncementsView{Items: rows}
+	page.Announcements = &AnnouncementsView{Items: rows, Templates: templates}
 	s.render(w, "announcements.html", http.StatusOK, page)
+}
+
+func (s *Server) templateDelete(w http.ResponseWriter, r *http.Request) {
+	if err := s.announcements.DeleteTemplate(r.Context(), r.PathValue("id")); err != nil {
+		s.fail(w, r, err)
+		return
+	}
+	logging.EmitContext(r.Context(), s.logger, slog.LevelInfo, logging.MsgAnnouncementCommitted,
+		logging.Component("admin"), logging.Action("announcement.template.delete"))
+	http.Redirect(w, r, "/admin/announcements", http.StatusSeeOther)
 }
 
 func (s *Server) announcementNew(w http.ResponseWriter, r *http.Request) {

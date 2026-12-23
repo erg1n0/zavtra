@@ -37,10 +37,13 @@ type Authenticator interface {
 // operator/queue mappings used to compose announcement audiences. Disabled
 // regions are declared but never polled.
 type RegionCoverage struct {
-	ID        model.RegionID
-	Name      string
-	Enabled   bool
-	Operators []OperatorCoverage
+	ID   model.RegionID
+	Name string
+	// EnabledKnown reports whether a durable regional policy row exists. When
+	// false, Enabled carries no decision: enablement is unknown, not disabled.
+	EnabledKnown bool
+	Enabled      bool
+	Operators    []OperatorCoverage
 }
 
 // OperatorCoverage is one operator and its verified queue identifiers.
@@ -56,15 +59,90 @@ type OperatorCoverage struct {
 // ingestion state, including historical rows from inactive sources. Regions
 // carries all declared regions.
 type HealthSnapshot struct {
+	reserved map[scopeKey]reservedStatus
 	// ActiveByRegion resolves each region's durable source; absent key is unknown.
 	ActiveByRegion map[model.RegionID]model.SourceID
-	Sources        []model.SourceHealth
-	Regions        []RegionCoverage
+	// ActiveByOperator resolves each operator's confirmed source independently.
+	// An absent region or operator key is unknown, never a shared regional
+	// assumption; history and disabled scopes are excluded by the producer.
+	ActiveByOperator map[model.RegionID]map[model.OperatorID]model.SourceID
+	Sources          []model.SourceHealth
+	Regions          []RegionCoverage
 }
 
 // SourceHealthProvider exposes ingestion health and declared coverage.
 type SourceHealthProvider interface {
 	Health(ctx context.Context) (HealthSnapshot, error)
+}
+
+// PolicyRoute is one verified live provider mapping an administrator may place
+// in an operator's priority order. Endpoint is the catalogue binding slug (or
+// "gpv" for official); the pair is the stable scalar form value.
+type PolicyRoute struct {
+	Source   string
+	Endpoint string
+	Label    string
+	// Rank is one-based within the configured order; zero for informational
+	// offline-only choices that cannot be ranked.
+	Rank int
+}
+
+// PolicyOperator is one operator's complete eligible route set and its saved
+// priority order. Choices and Order contain the same routes; Order is the
+// configured sequence. Selected is the current confirmed live source, when
+// known; it is never inferred from history.
+type PolicyOperator struct {
+	ID            string
+	Name          string
+	Choices       []PolicyRoute
+	Order         []PolicyRoute
+	Offline       []PolicyRoute
+	Selected      PolicyRoute
+	SelectedKnown bool
+	StateKey      string
+	State         string
+}
+
+// PolicyRegion is one supported region's mutable settings. Revision is the
+// value an editor must submit to compare-and-swap against the durable state.
+type PolicyRegion struct {
+	ID        string
+	Name      string
+	Supported bool
+	Enabled   bool
+	Revision  int64
+	StateKey  string
+	State     string
+	Operators []PolicyOperator
+}
+
+// PolicySnapshot is one consistent read of all supported regional policies.
+type PolicySnapshot struct {
+	Regions []PolicyRegion
+}
+
+// PolicyOperatorEdit is a complete operator priority order.
+type PolicyOperatorEdit struct {
+	OperatorID string
+	Routes     []PolicyRoute
+}
+
+// PolicyEdit is one complete regional policy replacement. Actor is an opaque
+// administrator reference, never a display name or credential.
+type PolicyEdit struct {
+	RegionID  string
+	Revision  int64
+	Enabled   bool
+	Actor     string
+	Operators []PolicyOperatorEdit
+}
+
+// PolicyService reads the durable policy and atomically replaces one supported
+// region's settings with its audit record. A revision conflict or an invalid
+// policy is reported without mutation.
+type PolicyService interface {
+	Policy(ctx context.Context) (PolicySnapshot, error)
+	Replace(ctx context.Context, edit PolicyEdit) error
 }
 
 // AnnouncementDraft is authored announcement content and targeting.
@@ -103,10 +181,20 @@ type AnnouncementPreview struct {
 	Recipients int
 }
 
+// AnnouncementTemplate is reusable active announcement content.
+type AnnouncementTemplate struct {
+	ID, Name, Body string
+}
+
 // AnnouncementService owns announcement persistence, preview, scheduling, and
 // fan-out. Every mutating call records its own audit entry.
 type AnnouncementService interface {
+	Templates(ctx context.Context) ([]AnnouncementTemplate, error)
+	DeleteTemplate(ctx context.Context, id string) error
 	List(ctx context.Context) ([]Announcement, error)
+	// Recent returns at most limit announcements, newest first by CreatedAt,
+	// with progress only for the returned rows.
+	Recent(ctx context.Context, limit int) ([]Announcement, error)
 	Get(ctx context.Context, id string) (Announcement, error)
 	Create(ctx context.Context, draft AnnouncementDraft) (Announcement, error)
 	Update(ctx context.Context, id string, draft AnnouncementDraft) (Announcement, error)
@@ -209,6 +297,9 @@ type DeletionService interface {
 	// Pending audits every subject disclosed in the queue before returning it.
 	// An audit failure must fail the whole listing without returning data.
 	Pending(ctx context.Context, actor string) ([]DeletionRequest, error)
+	// PendingCount returns only the number of pending requests. It discloses
+	// no subjects, so it does not list or audit them.
+	PendingCount(ctx context.Context) (int, error)
 	Complete(ctx context.Context, actor string, userID identity.UserID) (DeletionCompletion, error)
 }
 
@@ -304,6 +395,13 @@ type Options struct {
 	// privileged refresh without recording its audit entry.
 	Refresh      RefreshService
 	RefreshAudit RefreshAudit
+	// Policy exposes supported regional settings. It is required: the sources
+	// workspace must never render controls from an unverified local authority.
+	Policy PolicyService
+	// FallbackDB supplies local read-only diagnostics. Nil means no reserved provider.
+	FallbackDB FallbackReader
+	// FallbackGate verifies current deployment authorization before each diagnostic read.
+	FallbackGate FallbackGate
 	Clock        clock.Clock
 	// Logger receives sanitized operational diagnostics; it defaults to
 	// slog.Default when omitted.

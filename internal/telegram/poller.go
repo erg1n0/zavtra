@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"energy-mk/internal/clock"
 	"energy-mk/internal/logging"
 )
 
@@ -38,6 +39,14 @@ type HandlerFunc func(ctx context.Context, update Update) error
 // Handle calls f.
 func (f HandlerFunc) Handle(ctx context.Context, update Update) error { return f(ctx, update) }
 
+// PollSuccessObserver receives the UTC instant of each successful natural
+// getUpdates boundary. An empty batch counts immediately; a nonempty batch
+// counts only after its durable inbox commit succeeds. Errors and cancellation
+// never advance it.
+type PollSuccessObserver interface {
+	RecordPollSuccess(at time.Time)
+}
+
 // PollerOptions configures the long-polling loop.
 type PollerOptions struct {
 	API     *API
@@ -60,6 +69,11 @@ type PollerOptions struct {
 	// content. A nil lock leaves dispatch unlocked; production composition
 	// must wire it.
 	DispatchLock sync.Locker
+	// Clock timestamps successful poll boundaries. A nil clock uses wall time.
+	Clock clock.Clock
+	// PollSuccessObserver observes successful natural getUpdates boundaries.
+	// A nil observer disables observation without changing poll behavior.
+	PollSuccessObserver PollSuccessObserver
 }
 
 // failureMarker is the optional inbox capability for retaining a terminal
@@ -82,6 +96,8 @@ type Poller struct {
 	maxBackoff   time.Duration
 	attempts     map[int64]int
 	dispatchLock sync.Locker
+	clock        clock.Clock
+	pollSuccess  PollSuccessObserver
 }
 
 // NewPoller validates the dependencies and applies defaults.
@@ -111,6 +127,11 @@ func NewPoller(options PollerOptions) (*Poller, error) {
 		maxBackoff:   options.MaxBackoff,
 		attempts:     make(map[int64]int),
 		dispatchLock: options.DispatchLock,
+		clock:        options.Clock,
+		pollSuccess:  options.PollSuccessObserver,
+	}
+	if poller.clock == nil {
+		poller.clock = clock.SystemClock{}
 	}
 	if poller.limit <= 0 {
 		poller.limit = defaultPollLimit
@@ -209,6 +230,7 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 			logging.Component("telegram"), logging.Stage("poll"), logging.Count(int64(len(updates))))
 	}
 	if len(updates) == 0 {
+		p.observePollSuccess(ctx)
 		return 0, nil
 	}
 	next := offset
@@ -220,11 +242,25 @@ func (p *Poller) FetchAndCommit(ctx context.Context) (int, error) {
 	if err := p.inbox.Commit(ctx, updates, next); err != nil {
 		return 0, withStage("commit", err)
 	}
+	p.observePollSuccess(ctx)
 	if log.Enabled(ctx, slog.LevelDebug) {
 		logging.EmitContext(ctx, log, slog.LevelDebug, logging.MsgTelegramPollCompleted,
 			logging.Component("telegram"), logging.Stage("commit"), logging.Count(int64(len(updates))))
 	}
 	return len(updates), nil
+}
+
+// observePollSuccess records one natural getUpdates success only while the
+// poll context is still live. Cancellation cannot advance the observation.
+func (p *Poller) observePollSuccess(ctx context.Context) {
+	if p == nil || p.pollSuccess == nil || ctx.Err() != nil {
+		return
+	}
+	at := p.clock.Now().UTC()
+	if at.IsZero() {
+		return
+	}
+	p.pollSuccess.RecordPollSuccess(at)
 }
 
 // ProcessPending handles every unprocessed inbox update in order. A failed

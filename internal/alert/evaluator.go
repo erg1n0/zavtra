@@ -11,19 +11,21 @@ import (
 	"energy-mk/internal/clock"
 	"energy-mk/internal/identity"
 	"energy-mk/internal/schedule/model"
+	sharedpresentation "energy-mk/internal/schedule/presentation"
 	"energy-mk/internal/schedule/status"
 )
 
 // Default evaluation and window parameters. They match the recorded product
 // defaults: a 15-minute warning lead, a 15-minute restoration relevance window,
-// quiet-hours summaries five minutes before the window, and quiet hours unset
-// until the user configures them.
+// and quiet hours unset until the user configures them.
 const (
 	DefaultResolution        = time.Minute
 	DefaultLead              = 15 * time.Minute
 	DefaultRestorationWindow = 15 * time.Minute
-	DefaultPreWindowOffset   = 5 * time.Minute
-	DefaultPostWindowGrace   = 15 * time.Minute
+	// DefaultPreWindowOffset is the retired pre-window lead, retained only to
+	// validate persisted legacy pre-window payloads.
+	DefaultPreWindowOffset = 5 * time.Minute
+	DefaultPostWindowGrace = 15 * time.Minute
 )
 
 // Config tunes the evaluator. Zero values select the documented defaults.
@@ -35,8 +37,6 @@ type Config struct {
 	Lead time.Duration
 	// RestorationWindow is the relevance window after an interval end.
 	RestorationWindow time.Duration
-	// PreWindowOffset is how long before quiet hours the summary is sent.
-	PreWindowOffset time.Duration
 	// PostWindowGrace is how long after quiet hours the summary may still be
 	// delivered.
 	PostWindowGrace time.Duration
@@ -63,9 +63,6 @@ func (c Config) withDefaults() Config {
 	}
 	if c.RestorationWindow <= 0 {
 		c.RestorationWindow = DefaultRestorationWindow
-	}
-	if c.PreWindowOffset <= 0 {
-		c.PreWindowOffset = DefaultPreWindowOffset
 	}
 	if c.PostWindowGrace <= 0 {
 		c.PostWindowGrace = DefaultPostWindowGrace
@@ -110,10 +107,17 @@ type Profile struct {
 	// RegionLabel is the publishable catalog name for Region. Empty falls back
 	// to the neutral RegionFallback; the internal id is never rendered.
 	RegionLabel string
-	Operator    model.OperatorID
-	Queue       model.QueueKey
+	// ProfileLabel is the member-facing fixed-slot command label (Home, Work,
+	// Family) resolved from the owning profile row.
+	ProfileLabel string
+	Operator     model.OperatorID
+	Queue        model.QueueKey
 	// Source is the active publication source for this profile.
 	Source model.SourceID
+	// Epoch and Generation are the exact confirmed operator authority the
+	// evaluator and batch engine act under.
+	Epoch      int64
+	Generation int64
 
 	NotificationsEnabled bool
 	DeletionRequested    bool
@@ -275,6 +279,9 @@ type Evaluator struct {
 	batch              *BatchEngine
 	boundaries         BoundaryMaterializer
 	emergency          EmergencySource
+	policyActive       bool
+	policySnapshots    []model.Snapshot
+	policyEmergency    status.EmergencyState
 }
 
 // New builds an evaluator. All collaborators are required.
@@ -481,9 +488,9 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 		return err
 	}
 	if e.emergencyBlocks(profile, emergency) {
-		// Active or unresolved regional evidence suppresses every normal
-		// Mykolaiv schedule intent, including ones persisted by an earlier poll.
-		// The regional warning above is the only message this profile may get.
+		// Active regional emergency evidence suppresses every normal Mykolaiv
+		// schedule intent, including ones persisted by an earlier poll. Unresolved
+		// evidence instead qualifies only the permitted alert family below.
 		return e.cancelScheduleIntents(ctx, mine, report)
 	}
 
@@ -492,7 +499,7 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 		return failStage("load snapshots", err)
 	}
 	source := e.cfg.Source
-	if e.cfg.RegionSource != nil {
+	if profile.Source == "" && e.cfg.RegionSource != nil {
 		source = e.cfg.RegionSource(profile.Region)
 	}
 	if source == "" {
@@ -509,6 +516,14 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 	}
 	baselines := e.baselines(histories)
 
+	e.policyActive = true
+	e.policySnapshots = snapshots
+	e.policyEmergency = emergencyDecisionState(profile, e.emergency != nil, emergency)
+	defer func() {
+		e.policyActive = false
+		e.policySnapshots = nil
+		e.policyEmergency = ""
+	}()
 	observed := index.observed(e.kyiv, today)
 	e.coverage[profile.ID] = endCoverage{at: now, observed: observed, restoration: profile.Settings.Restoration, generation: e.coverageGeneration}
 	if err := e.cancelObsolete(ctx, profile, index, observed, mine, now, report); err != nil {
@@ -516,9 +531,9 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 	}
 
 	quietInside := false
-	var prewindow, postwindow *quietOccurrence
+	var postwindow *quietOccurrence
 	if profile.Settings.Quiet != nil {
-		quietInside, prewindow, postwindow = quietMilestones(*profile.Settings.Quiet, now, e.kyiv, e.cfg.PreWindowOffset, e.cfg.PostWindowGrace)
+		quietInside, postwindow = quietMilestones(*profile.Settings.Quiet, now, e.kyiv, e.cfg.PostWindowGrace)
 	}
 
 	if quietInside {
@@ -527,18 +542,10 @@ func (e *Evaluator) evaluateProfile(ctx context.Context, profile Profile, now, l
 		return e.cancelIndividual(ctx, mine, report)
 	}
 
-	if e.boundaries != nil {
-		if prewindow != nil {
-			view := BoundaryView{Profile: profile, Start: prewindow.start, End: prewindow.end, DateLabel: tomorrow, Tomorrow: true, Pre: true}
-			if err := e.boundaries.Materialize(ctx, view); err != nil {
-				return failStage("materialize quiet view", err)
-			}
-		}
-		if postwindow != nil {
-			view := BoundaryView{Profile: profile, Start: postwindow.start, End: postwindow.end, DateLabel: today}
-			if err := e.boundaries.Materialize(ctx, view); err != nil {
-				return failStage("materialize quiet view", err)
-			}
+	if e.boundaries != nil && postwindow != nil {
+		view := BoundaryView{Profile: profile, Start: postwindow.start, End: postwindow.end, DateLabel: today}
+		if err := e.boundaries.Materialize(ctx, view); err != nil {
+			return failStage("materialize quiet view", err)
 		}
 	}
 
@@ -690,7 +697,7 @@ func (e *Evaluator) individualIntents(ctx context.Context, profile Profile, inde
 	if lead <= 0 {
 		lead = e.cfg.Lead
 	}
-	if err := e.outageIntents(ctx, profile, observed, lead, baselines, pending, now, report); err != nil {
+	if err := e.outageIntents(ctx, profile, observed, lead, baselines, histories, pending, now, report); err != nil {
 		return err
 	}
 	// When the journal-backed batch engine is attached it is the single owner
@@ -705,7 +712,7 @@ func (e *Evaluator) individualIntents(ctx context.Context, profile Profile, inde
 	return e.restorationIntents(ctx, profile, index, observed, baselines, coverage, now, report)
 }
 
-func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed map[string]observedInterval, lead time.Duration, baselines map[string]time.Time, pending []Intent, now time.Time, report *Report) error {
+func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed map[string]observedInterval, lead time.Duration, baselines map[string]time.Time, histories map[string]ScopeHistory, pending []Intent, now time.Time, report *Report) error {
 	ids := sortedIntervalIDs(observed)
 	for _, id := range ids {
 		observation := observed[id]
@@ -722,6 +729,7 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 		trigger, basis := prewarningTrigger(observation, observed, lead)
 
 		warningKey := prewarningKey(profile, iv.ID)
+		combinedKey := lateWarningKey(profile, iv.ID)
 		if previous, ok := pendingIntent(pending, warningKey); ok {
 			// A schedule revision may move or remove the yellow that defines
 			// this warning's trigger. Rewrite the stored trigger provenance in
@@ -732,22 +740,60 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 				payload.TriggerBasis = basis
 				payload.Primary = &item
 				payload.Text = e.renderPrewarning(profile, item, observation)
-				revised, err := newIntent(profile, KindPrewarning, warningKey, payload, trigger, iv.End, now)
+				revised, allowed, err := e.prepareIntent(profile, KindPrewarning, warningKey, payload, trigger, iv.End, now)
 				if err != nil {
 					return failStage("build revised prewarning", err)
 				}
-				if err := e.revisePrewarning(ctx, previous, revised, now, report); err != nil {
-					return err
+				if allowed {
+					if err := e.revisePrewarning(ctx, previous, revised, now, report); err != nil {
+						return err
+					}
 				}
 			}
-		} else if profile.Settings.PreWarning && trigger.Before(iv.Start) && now.Before(iv.Start) && !now.Before(trigger) && now.Before(iv.End) &&
+		}
+		// A reservation from an earlier evaluation (or before a restart)
+		// keeps its original classification. Neither an ordinary nor a
+		// combined warning is replaced by the other kind.
+		warned, err := e.exists(ctx, warningKey)
+		if err != nil {
+			return err
+		}
+		combinedReserved, err := e.exists(ctx, combinedKey)
+		if err != nil {
+			return err
+		}
+		if !warned && !combinedReserved && profile.Settings.PreWarning &&
+			trigger.Before(iv.Start) && now.Before(iv.Start) && !now.Before(trigger) && now.Before(iv.End) &&
 			!quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv) {
-			payload := base
-			payload.TriggerBasis = basis
-			payload.Primary = &item
-			payload.Text = e.renderPrewarning(profile, item, observation)
-			if err := e.enqueue(ctx, profile, KindPrewarning, warningKey, payload, trigger, iv.End, now, report); err != nil {
-				return err
+			publishedAt, publicationKnown := originatingPublication(observation, histories)
+			switch classifyWarning(now, trigger, iv.Start, publishedAt, publicationKnown, e.cfg.Resolution) {
+			case warningOrdinary:
+				payload := base
+				payload.TriggerBasis = basis
+				payload.Primary = &item
+				payload.Text = e.renderPrewarning(profile, item, observation)
+				if err := e.enqueue(ctx, profile, KindPrewarning, warningKey, payload, trigger, iv.End, now, report); err != nil {
+					return err
+				}
+			case warningCombined:
+				payload := base
+				payload.TriggerAt = now
+				payload.Primary = &item
+				subject, err := intervalSubject(profile, payload)
+				if err != nil {
+					return failStage("build warning subject", err)
+				}
+				held, err := e.startHoldsCombined(ctx, profile, subject, pending)
+				if err != nil {
+					return err
+				}
+				if held {
+					continue
+				}
+				payload.Text = e.renderLateWarning(profile, item, observation)
+				if err := e.enqueue(ctx, profile, KindLateWarning, combinedKey, payload, now, iv.End, now, report); err != nil {
+					return err
+				}
 			}
 		}
 		if quietCatchup(profile.Settings.Quiet, iv.Start, now, e.kyiv) {
@@ -768,45 +814,129 @@ func (e *Evaluator) outageIntents(ctx context.Context, profile Profile, observed
 		if err != nil {
 			return err
 		}
-		late, err := e.exists(ctx, lateWarningKey(profile, iv.ID))
-		if err != nil {
-			return err
-		}
-		if started || late {
+		if started {
 			continue
 		}
-		warned, err := e.exists(ctx, prewarningKey(profile, iv.ID))
+		scope := base
+		scope.Primary = &item
+		subject, err := intervalSubject(profile, scope)
+		if err != nil {
+			return failStage("build interval subject", err)
+		}
+		hold, err := e.combinedHoldsStart(ctx, profile, combinedKey, subject, pending)
 		if err != nil {
 			return err
 		}
-		switch {
-		case warned || (profile.Settings.Start && quietCatchup(profile.Settings.Quiet, trigger, now, e.kyiv)):
-			if profile.Settings.Start {
-				payload := base
-				payload.Primary = &item
-				payload.Text = e.renderStart(profile, item, observation)
-				if err := e.enqueue(ctx, profile, KindStart, startKey(profile, iv.ID), payload, iv.Start, iv.End, now, report); err != nil {
-					return err
-				}
-			}
-		case profile.Settings.PreWarning:
-			payload := base
-			payload.TriggerAt = now
-			payload.Primary = &item
-			payload.Text = e.renderLateWarning(profile, item, observation)
-			if err := e.enqueue(ctx, profile, KindLateWarning, lateWarningKey(profile, iv.ID), payload, now, iv.End, now, report); err != nil {
-				return err
-			}
-		case profile.Settings.Start:
-			payload := base
-			payload.Primary = &item
-			payload.Text = e.renderStart(profile, item, observation)
-			if err := e.enqueue(ctx, profile, KindStart, startKey(profile, iv.ID), payload, iv.Start, iv.End, now, report); err != nil {
-				return err
-			}
+		if hold || !profile.Settings.Start {
+			continue
+		}
+		payload := base
+		payload.Primary = &item
+		payload.Text = e.renderStart(profile, item, observation)
+		if err := e.enqueue(ctx, profile, KindStart, startKey(profile, iv.ID), payload, iv.Start, iv.End, now, report); err != nil {
+			return err
 		}
 	}
 	return nil
+}
+
+// warningClassification is the evaluation-time decision for one warning
+// opportunity. It is derived from timing and provenance, never from queue
+// delay or rendered text.
+type warningClassification int
+
+const (
+	warningNone warningClassification = iota
+	warningOrdinary
+	warningCombined
+)
+
+// classifyWarning selects an ordinary warning inside the configured cadence
+// and a combined warning once that cadence or the originating publication was
+// missed. The cadence window is inclusive of trigger plus resolution. A known
+// publication strictly after the trigger is missed even inside that window;
+// an unknown publication leaves cadence as the only signal. No approaching
+// warning is selected after the definite start.
+func classifyWarning(now, trigger, start, publishedAt time.Time, publicationKnown bool, resolution time.Duration) warningClassification {
+	if !trigger.Before(start) || now.Before(trigger) || !now.Before(start) {
+		return warningNone
+	}
+	if now.After(trigger.Add(resolution)) || (publicationKnown && publishedAt.After(trigger)) {
+		return warningCombined
+	}
+	return warningOrdinary
+}
+
+// originatingPublication returns the publication instant of the journal
+// revision that supplied the interval, when that instant is known. A snapshot
+// fetch or evaluation time is never a publication instant; without journal
+// evidence the publication is unknown and cadence alone decides.
+func originatingPublication(observation observedInterval, histories map[string]ScopeHistory) (time.Time, bool) {
+	history, ok := histories[observation.interval.DateLabel]
+	if !ok {
+		return time.Time{}, false
+	}
+	revision, ok := currentRevision(history, observation.snapshot.Provenance.Digest)
+	if !ok || !revision.HasPublishedAt || revision.PublishedAt.IsZero() {
+		return time.Time{}, false
+	}
+	return revision.PublishedAt, true
+}
+
+// intervalSubject returns the source-neutral subject shared by an interval's
+// warning and start events.
+func intervalSubject(profile Profile, payload Payload) (string, error) {
+	if payload.Region == "" {
+		payload.Region = profile.Region
+	}
+	if payload.Operator == "" {
+		payload.Operator = profile.Operator
+	}
+	if payload.Queue == "" {
+		payload.Queue = profile.Queue
+	}
+	return EventSubject(KindLateWarning, payload)
+}
+
+// startHoldsCombined reports whether a start for the same semantic interval
+// already holds a delivery promise, so a later combined warning is not sent as
+// a duplicate. Held and sending states beyond the evaluator's pending/committed
+// views are coordinated atomically by the app's cross-source insert guard.
+func (e *Evaluator) startHoldsCombined(ctx context.Context, profile Profile, subject string, pending []Intent) (bool, error) {
+	reserved, err := e.reservedBy(ctx, profile.ID, KindStart, subject)
+	if err != nil {
+		return false, err
+	}
+	if reserved {
+		return true, nil
+	}
+	for _, intent := range pending {
+		if intent.Kind == KindStart && intent.SemanticSubject == subject {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+// combinedHoldsStart reports whether a combined warning for the same semantic
+// interval still holds a delivery promise. A committed accepted or uncertain
+// decision is source-neutral; a pending attempt or a same-source attempt in a
+// sending state still reserves its key. A proven non-acceptance releases the
+// start.
+func (e *Evaluator) combinedHoldsStart(ctx context.Context, profile Profile, key, subject string, pending []Intent) (bool, error) {
+	reserved, err := e.reservedBy(ctx, profile.ID, KindLateWarning, subject)
+	if err != nil {
+		return false, err
+	}
+	if reserved {
+		return true, nil
+	}
+	for _, intent := range pending {
+		if intent.Kind == KindLateWarning && intent.SemanticSubject == subject {
+			return true, nil
+		}
+	}
+	return e.exists(ctx, key)
 }
 
 // revisePrewarning refreshes a pending prewarning whose trigger provenance or
@@ -1103,27 +1233,14 @@ func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, snapsh
 	if err != nil {
 		return failStage("parse tomorrow label", err)
 	}
-	var previous model.Snapshot
-	var hasPrevious bool
-	previousPublished := false
-	observedAt := current.Provenance.FirstObservedAt
-	revisionID := ""
 	if history, ok := histories[label]; ok {
-		currentRev, found := currentRevision(history, current.Provenance.Digest)
-		if !found {
-			return nil
-		}
-		observedAt = currentRev.ObservedAt
-		if currentRev.Seq > 0 {
-			revisionID = strconv.FormatInt(currentRev.Seq, 10)
-		}
-		previous, hasPrevious = e.previousRevisionIn(profile, label, currentRev, history)
-		previousPublished = hasPrevious && isPublished(previous)
-	} else {
-		previous, hasPrevious = index.previous(label)
-		previousPublished = hasPrevious && isPublished(previous)
+		return e.journalTomorrowIntents(ctx, profile, snapshots, index, label, history, pending, now, expiry, report)
 	}
 
+	previous, hasPrevious := index.previous(label)
+	previousPublished := hasPrevious && isPublished(previous)
+	observedAt := current.Provenance.FirstObservedAt
+	revisionID := ""
 	if !previousPublished && profile.Settings.TomorrowPublication {
 		// The publication alert is the full /tomorrow coloured timeline,
 		// rendered from the shared presentation for tomorrow's resolved day.
@@ -1172,6 +1289,184 @@ func (e *Evaluator) tomorrowIntents(ctx context.Context, profile Profile, snapsh
 		}
 	}
 	return nil
+}
+
+// journalTomorrowIntents walks one profile scope's durable publication journal
+// in seq order. The first trusted published revision supplies the one
+// publication opportunity, and every later distinct semantic revision supplies
+// one revision opportunity. Existing intent keys are the per-profile cursor, so
+// an unchanged refetch or a restart never replays an earlier occurrence; work
+// already accepted or still pending keeps its key and older pending revisions
+// are superseded when a newer one is processed.
+func (e *Evaluator) journalTomorrowIntents(ctx context.Context, profile Profile, snapshots []model.Snapshot, index *snapshotIndex, label string, history ScopeHistory, pending []Intent, now, expiry time.Time, report *Report) error {
+	current, ok := index.latest(label)
+	if !ok {
+		return nil
+	}
+	currentRev, found := currentRevision(history, current.Provenance.Digest)
+	if !found {
+		return nil
+	}
+
+	// A committed or still-pending revision key is this scope's own cursor.
+	// Never advance another scope's cursor as evidence for this one. Cancelled
+	// rows are not promises, so a later eligible revision may reuse their key.
+	var publishedAtBaseline bool
+	var baselineRevision Revision
+	var earlierObservation bool
+	for _, revision := range history.Revisions {
+		if revision.Seq < history.BaselineSeq {
+			earlierObservation = true
+			break
+		}
+	}
+	cursor := history.BaselineSeq
+	// The baseline revision is the activation boundary, not a new
+	// opportunity: when it is already published it is the predecessor of
+	// later revisions, but it never emits a publication of its own.
+	for _, revision := range history.Revisions {
+		if revision.Seq != history.BaselineSeq || !revision.usable() {
+			continue
+		}
+		if isPublishedSnapshotState(revision.State) && !earlierObservation && revision.Seq < currentRev.Seq {
+			// The activation observation itself was already published and a
+			// later revision followed: it is the predecessor, not a new
+			// publication opportunity.
+			publishedAtBaseline = true
+			baselineRevision = revision
+		} else if isPublishedSnapshotState(revision.State) {
+			cursor = 0
+		}
+		break
+	}
+	for _, revision := range history.Revisions {
+		if revision.Seq > currentRev.Seq {
+			break
+		}
+		if revision.Seq < history.BaselineSeq || !revision.usable() {
+			continue
+		}
+		exists, err := e.exists(ctx, tomorrowRevisionKey(profile, label, revision.Digest))
+		if err != nil {
+			return err
+		}
+		if exists && revision.Seq > cursor {
+			cursor = revision.Seq
+		}
+	}
+	publicationReserved, err := e.exists(ctx, tomorrowPublicationKey(profile, label))
+	if err != nil {
+		return err
+	}
+	var previous model.Snapshot
+	var previousRevisionKey string
+	var previousRevisionNew bool
+	published := publicationReserved || publishedAtBaseline
+	if publishedAtBaseline {
+		previous = e.revisionSnapshot(profile, label, baselineRevision)
+	}
+	if publicationReserved && !publishedAtBaseline {
+		// The one publication occurrence is committed. Skip the revision
+		// that produced it and leave later revisions open.
+		found := false
+		for _, revision := range history.Revisions {
+			if revision.Seq <= history.BaselineSeq || !isPublishedSnapshotState(revision.State) {
+				continue
+			}
+			cursor = revision.Seq
+			previous = e.revisionSnapshot(profile, label, revision)
+			published, found = true, true
+			break
+		}
+		if !found {
+			// The baseline revision itself was the publication; nothing in
+			// this journal is a later revision yet.
+			cursor = currentRev.Seq
+			previous = e.revisionSnapshot(profile, label, currentRev)
+			published = true
+		}
+	}
+	for _, revision := range history.Revisions {
+		if revision.Seq < history.BaselineSeq || revision.Seq > currentRev.Seq || !revision.usable() || revision.Seq <= cursor {
+			continue
+		}
+		revisionSnapshot := e.revisionSnapshot(profile, label, revision)
+		if !published {
+			day := e.resolver.Day(snapshots, profile.Queue, label)
+			payload := Payload{
+				DateLabel:      label,
+				SnapshotDigest: revision.Digest,
+				Source:         profile.Source,
+				TriggerAt:      revision.ObservedAt,
+				RevisionID:     strconv.FormatInt(revision.Seq, 10),
+				State:          revision.State,
+			}
+			payload.Intervals = e.itemsOf(revision.Intervals)
+			parts, err := RenderTomorrowPublication(profile, day, e.kyiv)
+			if err != nil {
+				return failStage("render tomorrow publication", err)
+			}
+			if len(parts) == 1 {
+				payload.Text = parts[0]
+				if err := e.enqueue(ctx, profile, KindTomorrowPublication, tomorrowPublicationKey(profile, label), payload, now, expiry, now, report); err != nil {
+					return err
+				}
+			} else if err := e.freezePublication(ctx, profile, label, payload, parts, now, expiry, now, report); err != nil {
+				return err
+			}
+			published = true
+			previous = revisionSnapshot
+			continue
+		}
+		if previous.Provenance.Digest == revision.Digest || !profile.Settings.TomorrowRevision {
+			previous = revisionSnapshot
+			continue
+		}
+		changes := status.Diff(previous, revisionSnapshot)
+		payload := Payload{
+			DateLabel:      label,
+			SnapshotDigest: revision.Digest,
+			Source:         profile.Source,
+			TriggerAt:      revision.ObservedAt,
+			RevisionID:     strconv.FormatInt(revision.Seq, 10),
+			State:          revision.State,
+		}
+		payload.Intervals = e.itemsOf(revision.Intervals)
+		payload.Changes = e.changeNotes(changes)
+		payload.Text = e.renderTomorrowRevision(profile, label, revisionSnapshot, changes)
+		if err := e.cancelOlderTomorrowRevisions(ctx, pending, label, revision.Digest, report); err != nil {
+			return err
+		}
+		// An earlier revision inserted in this same pass is not in the
+		// snapshot of pending work taken before evaluation. It is still
+		// pending work and must be superseded when its successor is processed.
+		if previousRevisionKey != "" && (previousRevisionNew || pendingHasKey(pending, previousRevisionKey)) {
+			if err := e.cancelKeys(ctx, []string{previousRevisionKey}, report); err != nil {
+				return err
+			}
+		}
+		nextKey := tomorrowRevisionKey(profile, label, revision.Digest)
+		beforeCreated := report.Created
+		if err := e.enqueue(ctx, profile, KindTomorrowRevision, nextKey, payload, now, expiry, now, report); err != nil {
+			return err
+		}
+		previousRevisionKey, previousRevisionNew = nextKey, report.Created > beforeCreated
+		previous = revisionSnapshot
+	}
+	return nil
+}
+
+func isPublishedSnapshotState(state model.PublicationState) bool {
+	return state == model.StateScheduled || state == model.StateNoScheduledOutages
+}
+
+func pendingHasKey(pending []Intent, key string) bool {
+	for _, intent := range pending {
+		if intent.DedupKey == key && intent.State == StatePending {
+			return true
+		}
+	}
+	return false
 }
 
 func (e *Evaluator) cancelTomorrow(ctx context.Context, pending []Intent, label string, report *Report) error {
@@ -1351,9 +1646,12 @@ func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key
 	if exists {
 		return nil
 	}
-	intent, err := newIntent(profile, kind, key, payload, notBefore, expiresAt, now)
+	intent, allowed, err := e.prepareIntent(profile, kind, key, payload, notBefore, expiresAt, now)
 	if err != nil {
 		return failStage("build intent", err)
+	}
+	if !allowed {
+		return nil
 	}
 	// Tomorrow revisions are individually keyed by publication digest. A
 	// reservation for an earlier revision of the same date must not suppress a
@@ -1385,10 +1683,16 @@ func (e *Evaluator) enqueue(ctx context.Context, profile Profile, kind Kind, key
 // accepted or uncertain decision already exists for the intent's event. Stores
 // without the seam keep the deduplication-key-only contract.
 func (e *Evaluator) eventReserved(ctx context.Context, intent Intent) (bool, error) {
-	if e.reserver == nil || intent.SemanticSubject == "" {
+	return e.reservedBy(ctx, intent.ProfileID, intent.Kind, intent.SemanticSubject)
+}
+
+// reservedBy queries the optional semantic reservation seam for one kind and
+// subject. Stores without the seam keep deduplication-key-only protection.
+func (e *Evaluator) reservedBy(ctx context.Context, profileID string, kind Kind, subject string) (bool, error) {
+	if e.reserver == nil || subject == "" {
 		return false, nil
 	}
-	reserved, err := e.reserver.Reserved(ctx, intent.ProfileID, intent.Kind, intent.SemanticSubject)
+	reserved, err := e.reserver.Reserved(ctx, profileID, kind, subject)
 	if err != nil {
 		return false, failStage("check semantic reservation", err)
 	}
@@ -1401,6 +1705,51 @@ func (e *Evaluator) exists(ctx context.Context, key string) (bool, error) {
 		return false, failStage("check intent", err)
 	}
 	return exists, nil
+}
+
+// prepareIntent builds an intent and applies the shared qualification policy
+// before it can be enqueued. Qualified decisions permit only the allowlisted
+// alert family and freeze the canonical frame into the compact body; every
+// other qualified class is suppressed without creating an intent.
+func (e *Evaluator) prepareIntent(profile Profile, kind Kind, key string, payload Payload, notBefore, expiresAt, now time.Time) (Intent, bool, error) {
+	decision := e.policyDecisionFor(profile, payload)
+	intent, err := newIntent(profile, kind, key, payload, notBefore, expiresAt, now)
+	if err != nil {
+		return Intent{}, false, err
+	}
+	if decision.Mode != status.ModeQualified {
+		return intent, true, nil
+	}
+	if !QualifiedIntentAllowed(intent, payload, now) {
+		return Intent{}, false, nil
+	}
+	text, err := qualifyAlertText(payload.Text)
+	if err != nil {
+		return Intent{}, false, nil
+	}
+	payload.Text = text
+	intent, err = newIntent(profile, kind, key, payload, notBefore, expiresAt, now)
+	if err != nil {
+		return Intent{}, false, err
+	}
+	intent.Presentation = PresentationEvidence{
+		PolicyMode:         decision.Mode,
+		PolicyReason:       decision.Reason,
+		QualificationFrame: sharedpresentation.QualificationFrameID,
+	}
+	return intent, true, nil
+}
+
+func (e *Evaluator) policyDecisionFor(profile Profile, payload Payload) status.Decision {
+	if !e.policyActive {
+		return status.Decision{Mode: status.ModeTrusted, Reason: status.QualificationNone}
+	}
+	label := payload.DateLabel
+	if label == "" {
+		label = dateLabel(e.clock.Now(), e.kyiv)
+	}
+	day := e.resolver.Day(e.policySnapshots, profile.Queue, label)
+	return status.DayDecision(day, e.policyEmergency)
 }
 
 func (e *Evaluator) itemOf(iv model.Interval) Item {
