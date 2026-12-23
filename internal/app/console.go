@@ -41,10 +41,10 @@ const (
 // ConsoleDeps are the composition inputs for the administration console.
 type ConsoleDeps struct {
 	DispatchLock sync.Locker
-	Config     config.Config
-	DB         *sql.DB
-	Clock      clock.Clock
-	HTTPClient *http.Client
+	Config       config.Config
+	DB           *sql.DB
+	Clock        clock.Clock
+	HTTPClient   *http.Client
 	// Logger receives sanitized operational diagnostics. The login handler
 	// records only fixed failure classes, never identities or credentials.
 	Logger *slog.Logger
@@ -52,6 +52,25 @@ type ConsoleDeps struct {
 	// The console exposes it only when both are set.
 	Refresh      admin.RefreshService
 	RefreshAudit admin.RefreshAudit
+	// SvitloAuthority enforces the current deployment manifest before any
+	// reserved fallback diagnostics are read. Nil builds the configured
+	// authority from Config.SvitloFallbackManifest.
+	SvitloAuthority *SvitloAuthority
+}
+
+type consoleFallbackGate struct {
+	authority *SvitloAuthority
+}
+
+func (g *consoleFallbackGate) CurrentReservedGeneration(ctx context.Context) (int64, bool, error) {
+	if g == nil || g.authority == nil {
+		return 0, false, nil
+	}
+	state, err := g.authority.Enforce(ctx)
+	if err != nil {
+		return 0, false, err
+	}
+	return state.Generation, state.Active, nil
 }
 
 // NewConsole builds the authenticated administration console handler.
@@ -70,6 +89,14 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 	logger := d.Logger
 	if logger == nil {
 		logger = slog.Default()
+	}
+	svitloAuthority := d.SvitloAuthority
+	if svitloAuthority == nil {
+		configured, err := NewConfiguredSvitloAuthority(d.DB, d.Config.SvitloFallbackManifest, now.Now)
+		if err != nil {
+			return nil, fmt.Errorf("app: build console svitlo authority: %w", err)
+		}
+		svitloAuthority = configured
 	}
 
 	authService, err := auth.New(auth.Config{
@@ -133,7 +160,7 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 	console, err := admin.New(admin.Options{
 		Auth:          &consoleAuth{auth: authService},
 		Health:        &consoleHealth{db: d.DB},
-		Announcements: &consoleAnnouncements{service: announcementService},
+		Announcements: &consoleAnnouncements{service: announcementService, db: d.DB},
 		Support: &consoleSupport{
 			db:      d.DB,
 			privacy: privacyService,
@@ -143,6 +170,9 @@ func NewConsole(ctx context.Context, d ConsoleDeps) (http.Handler, error) {
 		Retention:    &consoleRetention{db: d.DB, clock: now, defaults: retentionDefaults(d.Config)},
 		Analytics:    &consoleAnalytics{db: d.DB, clock: now, defaults: retentionDefaults(d.Config)},
 		Audit:        &consoleAudit{db: d.DB},
+		Policy:       &consolePolicy{db: d.DB},
+		FallbackDB:   d.DB,
+		FallbackGate: &consoleFallbackGate{authority: svitloAuthority},
 		Refresh:      d.Refresh,
 		RefreshAudit: d.RefreshAudit,
 		Clock:        now,
@@ -200,32 +230,74 @@ func requireSession(service *auth.Service, next http.Handler) http.Handler {
 
 var loginTemplate = template.Must(template.New("login").Parse(`<!doctype html>
 <html lang="uk"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
-<title>Вхід до консолі</title><style>
-body{font-family:system-ui,sans-serif;max-width:26rem;margin:4rem auto;padding:0 1rem}
-label{display:block;margin:.75rem 0 .25rem}input{width:100%;padding:.5rem;box-sizing:border-box}
-button{margin-top:1rem;padding:.6rem 1rem}.error{color:#a40000}code{white-space:pre-wrap}
-</style></head><body>
+<title>{{if .Enrolled}}Коди відновлення{{else}}Вхід до консолі{{end}}</title><style>
+:root{color-scheme:light dark;--fg:#1d2433;--bg:#f7f8fa;--card:#fff;--line:#d5dae3;--muted:#5b6475;--accent:#2457c5;--on-accent:#fff;--bad:#a3232a}
+@media(prefers-color-scheme:dark){
+  :root{--fg:#f1f4fa;--bg:#121722;--card:#1d2433;--line:#39455c;--muted:#b3bed1;--accent:#9abaff;--on-accent:#101b34;--bad:#ffa6ab}
+}
+*{box-sizing:border-box}
+body{margin:0;padding:clamp(1rem,8vh,5rem) 1rem;background:var(--bg);color:var(--fg);font:1rem/1.45 system-ui,-apple-system,"Segoe UI",sans-serif}
+main{max-width:28rem;margin:auto;padding:clamp(1rem,5vw,2rem);background:var(--card);border:1px solid var(--line);border-radius:.75rem;overflow-wrap:anywhere}
+h1{font-size:1.5rem;line-height:1.25;margin:0 0 .5rem}
+a{color:var(--accent);text-underline-offset:.2em}
+label{display:block;margin:1rem 0 .3rem;font-weight:600}
+input,button{display:block;width:100%;padding:.65rem .75rem;border:1px solid var(--muted);border-radius:.5rem;font:inherit;color:var(--fg);background:var(--bg);-webkit-text-fill-color:currentColor}
+input{caret-color:var(--fg)}
+input:is(:autofill,:-webkit-autofill){-webkit-text-fill-color:var(--fg);box-shadow:inset 0 0 0 100em var(--bg)}
+#totp{font-variant-numeric:tabular-nums;letter-spacing:.2em}
+button{margin-top:1.25rem;font-weight:700;color:var(--on-accent);background:var(--accent);border-color:var(--accent);cursor:pointer}
+:focus-visible{outline:3px solid var(--accent);outline-offset:3px}
+.help{margin:.35rem 0 0;font-size:.9rem;color:var(--muted)}
+.error{color:var(--bad);border:1px solid currentColor;border-radius:.5rem;padding:.65rem .75rem}
+ul{padding:1rem 1rem 1rem 2rem;background:var(--bg);border-radius:.5rem}
+li+li{margin-top:.4rem}
+@media(forced-colors:active){
+  input,button,input:is(:autofill,:-webkit-autofill){-webkit-text-fill-color:currentColor;caret-color:auto;box-shadow:none}
+  :focus-visible{outline-color:Highlight}
+}
+</style></head><body><main>
+{{if .Enrolled}}
+<h1>Коди відновлення</h1>
+<p>Збережіть одноразові коди відновлення в безпечному місці. Ви бачите їх лише раз.</p>
+<ul>{{range .RecoveryCodes}}<li><code>{{.}}</code></li>{{end}}</ul>
+<a href="/admin/">Перейти до консолі</a>
+{{else}}
 <h1>Вхід до консолі</h1>
-{{if .Error}}<p class="error">{{.Error}}</p>{{end}}
-{{if .Enrolled}}<p>Збережіть одноразові коди відновлення; вони більше не покажуться:</p><code>{{range .RecoveryCodes}}{{.}}
-{{end}}</code>{{end}}
-<form method="post" action="{{.Action}}">
+{{if .Error}}<p class="error" role="alert">{{.Error}}</p>{{end}}
+{{if .RecoveryMode}}<a href="{{.Action}}">Використати код автентифікатора</a>
+{{else}}<a href="{{.Action}}?method=recovery">Використати код відновлення</a>{{end}}
+<form method="post" action="{{.Action}}{{if .RecoveryMode}}?method=recovery{{end}}">
 <label for="username">Ім'я адміністратора</label>
-<input id="username" name="username" autocomplete="username" required>
+<input id="username" name="username" type="text" autocomplete="username" autocapitalize="none" spellcheck="false" required>
 <label for="password">Пароль</label>
 <input id="password" name="password" type="password" autocomplete="current-password" required>
+{{if .RecoveryMode}}
+<label for="recovery">Код відновлення</label>
+<input id="recovery" name="recovery" type="text" autocomplete="off" autocapitalize="none" spellcheck="false" pattern=".*\S.*" aria-describedby="code-help" required>
+<p class="help" id="code-help">Введіть один із невикористаних кодів відновлення.</p>
+{{else}}
 <label for="totp">Код автентифікатора</label>
-<input id="totp" name="totp" inputmode="numeric" autocomplete="one-time-code">
-<label for="recovery">або код відновлення</label>
-<input id="recovery" name="recovery" autocomplete="off">
+<input id="totp" name="totp" type="text" inputmode="numeric" autocomplete="one-time-code" pattern="[0-9]{6}" aria-describedby="code-help" required>
+<p class="help" id="code-help">Введіть 6 цифр із застосунку автентифікації без пробілів.</p>
+{{end}}
 <button type="submit">Увійти</button>
-</form></body></html>`))
+</form>
+{{end}}
+</main></body></html>`))
 
 type loginView struct {
 	Action        string
+	RecoveryMode  bool
 	Error         string
 	Enrolled      bool
 	RecoveryCodes []string
+}
+
+// loginRecoveryMode selects the single-field recovery presentation. The query
+// parameter is presentation-only: credentials are never read from it, and it
+// has no effect on authentication, sessions, or redirects.
+func loginRecoveryMode(r *http.Request) bool {
+	return r.URL.Query().Get("method") == "recovery"
 }
 
 const (
@@ -244,14 +316,22 @@ func loginPage(service *auth.Service, now clock.Clock) http.Handler {
 			http.Redirect(w, r, "/admin/", http.StatusSeeOther)
 			return
 		}
-		renderLogin(w, http.StatusOK, loginView{Action: admin.LoginPath})
+		renderLogin(w, http.StatusOK, loginView{
+			Action:       admin.LoginPath,
+			RecoveryMode: loginRecoveryMode(r),
+		})
 	})
 }
 
 func loginSubmit(service *auth.Service, now clock.Clock, logger *slog.Logger) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		recoveryMode := loginRecoveryMode(r)
 		if err := r.ParseForm(); err != nil {
-			renderLogin(w, http.StatusBadRequest, loginView{Action: admin.LoginPath, Error: "Некоректний запит."})
+			renderLogin(w, http.StatusBadRequest, loginView{
+				Action:       admin.LoginPath,
+				RecoveryMode: recoveryMode,
+				Error:        "Некоректний запит.",
+			})
 			return
 		}
 		if auth.CSRFOriginMismatch(r, r.Host) {
@@ -272,8 +352,9 @@ func loginSubmit(service *auth.Service, now clock.Clock, logger *slog.Logger) ht
 				logger.Error("admin authentication internal failure", "event", authInternalErrorEvent)
 			}
 			renderLogin(w, http.StatusUnauthorized, loginView{
-				Action: admin.LoginPath,
-				Error:  loginInvalidCredentialsMessage,
+				Action:       admin.LoginPath,
+				RecoveryMode: recoveryMode,
+				Error:        loginInvalidCredentialsMessage,
 			})
 			return
 		}
@@ -281,6 +362,7 @@ func loginSubmit(service *auth.Service, now clock.Clock, logger *slog.Logger) ht
 		if len(result.RecoveryCodes) > 0 {
 			renderLogin(w, http.StatusOK, loginView{
 				Action:        admin.LoginPath,
+				RecoveryMode:  recoveryMode,
 				Enrolled:      true,
 				RecoveryCodes: result.RecoveryCodes,
 			})
@@ -465,10 +547,45 @@ func (r *announcementRepository) InsertTemplate(ctx context.Context, t announcem
 }
 
 func (r *announcementRepository) UpdateTemplate(ctx context.Context, t announcement.Template) error {
-	_, err := r.db.ExecContext(ctx, `UPDATE announcement_templates SET name=?, body=?, updated_at=? WHERE id=?`,
+	result, err := r.db.ExecContext(ctx, `UPDATE announcement_templates SET name=?, body=?, updated_at=? WHERE id=? AND deleted_at IS NULL`,
 		t.Name, t.Body, formatTime(t.UpdatedAt), t.ID)
 	if err != nil {
 		return fmt.Errorf("app: update announcement template: %w", store.Translate(err))
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("app: count updated announcement templates: %w", store.Translate(err))
+	}
+	if n == 0 {
+		return apperr.ErrNotFound
+	}
+	return nil
+}
+
+func (r *announcementRepository) DeleteTemplate(ctx context.Context, id, actor string, at time.Time) (err error) {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("app: begin template deletion: %w", store.Translate(err))
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE announcement_templates SET deleted_at=? WHERE id=? AND deleted_at IS NULL`, at.UTC().Format("2006-01-02T15:04:05.000000000Z"), id)
+	if err != nil {
+		return fmt.Errorf("app: delete announcement template: %w", store.Translate(err))
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("app: count deleted announcement templates: %w", store.Translate(err))
+	}
+	if n == 0 {
+		return apperr.ErrNotFound
+	}
+	_, err = tx.ExecContext(ctx, `INSERT INTO audit_log(id,actor,action,outcome,subject_ref,created_at) VALUES (?,?,?,?,?,?)`,
+		mustRandID(), actor, "announcement.template.delete", "success", id, formatTime(at))
+	if err != nil {
+		return fmt.Errorf("app: audit template deletion: %w", store.Translate(err))
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("app: commit template deletion: %w", store.Translate(err))
 	}
 	return nil
 }
@@ -476,7 +593,7 @@ func (r *announcementRepository) UpdateTemplate(ctx context.Context, t announcem
 func (r *announcementRepository) Template(ctx context.Context, id string) (announcement.Template, error) {
 	var t announcement.Template
 	var created, updated string
-	err := r.db.QueryRowContext(ctx, `SELECT id,name,body,created_at,updated_at FROM announcement_templates WHERE id=?`, id).
+	err := r.db.QueryRowContext(ctx, `SELECT id,name,body,created_at,updated_at FROM announcement_templates WHERE id=? AND deleted_at IS NULL`, id).
 		Scan(&t.ID, &t.Name, &t.Body, &created, &updated)
 	if errors.Is(err, sql.ErrNoRows) {
 		return announcement.Template{}, apperr.ErrNotFound
@@ -489,7 +606,7 @@ func (r *announcementRepository) Template(ctx context.Context, id string) (annou
 }
 
 func (r *announcementRepository) ListTemplates(ctx context.Context) ([]announcement.Template, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id,name,body,created_at,updated_at FROM announcement_templates ORDER BY name`)
+	rows, err := r.db.QueryContext(ctx, `SELECT id,name,body,created_at,updated_at FROM announcement_templates WHERE deleted_at IS NULL ORDER BY name`)
 	if err != nil {
 		return nil, fmt.Errorf("app: list announcement templates: %w", store.Translate(err))
 	}
@@ -689,13 +806,36 @@ func mustRandID() string { return rand.Text() }
 
 // --- admin announcement service ---------------------------------------------
 
-type consoleAnnouncements struct{ service *announcement.Service }
+type consoleAnnouncements struct {
+	service *announcement.Service
+	db      *sql.DB
+}
 
 func announcementActor(ctx context.Context) string {
 	if session, ok := admin.SessionFrom(ctx); ok && session.Username != "" {
 		return session.Username
 	}
 	return announcement.AuditActorSystem
+}
+
+func (c *consoleAnnouncements) Templates(ctx context.Context) ([]admin.AnnouncementTemplate, error) {
+	items, err := c.service.Templates(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]admin.AnnouncementTemplate, 0, len(items))
+	for _, item := range items {
+		out = append(out, admin.AnnouncementTemplate{ID: item.ID, Name: item.Name, Body: item.Body})
+	}
+	return out, nil
+}
+
+func (c *consoleAnnouncements) DeleteTemplate(ctx context.Context, id string) error {
+	session, ok := admin.SessionFrom(ctx)
+	if !ok || session.Username == "" {
+		return apperr.ErrUnauthorized
+	}
+	return c.service.DeleteTemplate(ctx, id, session.Username)
 }
 
 func (c *consoleAnnouncements) List(ctx context.Context) ([]admin.Announcement, error) {
@@ -710,6 +850,90 @@ func (c *consoleAnnouncements) List(ctx context.Context) ([]admin.Announcement, 
 			return nil, err
 		}
 		out = append(out, adminAnnouncement(item, progress))
+	}
+	return out, nil
+}
+
+func (c *consoleAnnouncements) Recent(ctx context.Context, limit int) ([]admin.Announcement, error) {
+	if limit <= 0 {
+		return nil, nil
+	}
+	rows, err := c.db.QueryContext(ctx, announcementSelect+`
+ ORDER BY a.created_at DESC, a.id DESC LIMIT ?`, limit)
+	if err != nil {
+		return nil, fmt.Errorf("app: list recent announcements: %w", store.Translate(err))
+	}
+	var items []announcement.Announcement
+	for rows.Next() {
+		item, err := scanAnnouncement(rows)
+		if err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("app: scan recent announcement: %w", err)
+		}
+		items = append(items, item)
+	}
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return nil, fmt.Errorf("app: read recent announcements: %w", store.Translate(err))
+	}
+	progress, err := c.recentProgress(ctx, items)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]admin.Announcement, 0, len(items))
+	for _, item := range items {
+		out = append(out, adminAnnouncement(item, progress[item.ID]))
+	}
+	return out, nil
+}
+
+func (c *consoleAnnouncements) recentProgress(ctx context.Context, items []announcement.Announcement) (map[string]announcement.Progress, error) {
+	out := make(map[string]announcement.Progress, len(items))
+	args := make([]any, 0, len(items))
+	for _, item := range items {
+		switch item.State {
+		case announcement.StateDispatching, announcement.StateCompleted, announcement.StateCancelled:
+			args = append(args, item.ID)
+		}
+	}
+	if len(args) == 0 {
+		return out, nil
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(args)), ",")
+	rows, err := c.db.QueryContext(ctx, `
+SELECT announcement_id, state, COUNT(*) FROM announcement_recipients
+WHERE announcement_id IN (`+placeholders+`) GROUP BY announcement_id, state`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("app: count recent announcement progress: %w", store.Translate(err))
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var id, state string
+		var count int
+		if err := rows.Scan(&id, &state, &count); err != nil {
+			return nil, fmt.Errorf("app: scan recent announcement progress: %w", err)
+		}
+		progress := out[id]
+		progress.Total += count
+		switch state {
+		case "pending", "in_flight":
+			progress.Pending += count
+		case "sent":
+			progress.Delivered += count
+		case "uncertain":
+			progress.Uncertain += count
+		case "failed":
+			progress.Failed += count
+		case "skipped":
+			progress.Skipped += count
+		case "blocked":
+			progress.Blocked += count
+		case "cancelled":
+			progress.Cancelled += count
+		}
+		out[id] = progress
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("app: read recent announcement progress: %w", store.Translate(err))
 	}
 	return out, nil
 }
@@ -851,13 +1075,65 @@ type consoleHealth struct{ db *sql.DB }
 
 func (h *consoleHealth) Health(ctx context.Context) (admin.HealthSnapshot, error) {
 	var snapshot admin.HealthSnapshot
-	activation, err := loadRegionActivation(ctx, h.db)
-	if err != nil {
-		return admin.HealthSnapshot{}, err
-	}
 	snapshot.ActiveByRegion = make(map[model.RegionID]model.SourceID)
+	snapshot.ActiveByOperator = make(map[model.RegionID]map[model.OperatorID]model.SourceID)
+	type operatorSelection struct {
+		source  model.SourceID
+		present bool
+	}
+	selections := make(map[model.RegionID]map[model.OperatorID]operatorSelection)
+	selectionRows, err := h.db.QueryContext(ctx, `
+SELECT p.region_id, p.operator_id, c.source_id
+FROM operator_policy p
+JOIN regions r ON r.id = p.region_id AND r.enabled = 1
+LEFT JOIN current_operator_observation c ON (c.region_id,c.operator_id)=(p.region_id,p.operator_id)
+ORDER BY p.region_id, p.operator_id`)
+	if err != nil {
+		return admin.HealthSnapshot{}, fmt.Errorf("app: read operator selections: %w", store.Translate(err))
+	}
+	for selectionRows.Next() {
+		var regionID, operatorID string
+		var sourceID sql.NullString
+		if err := selectionRows.Scan(&regionID, &operatorID, &sourceID); err != nil {
+			selectionRows.Close()
+			return admin.HealthSnapshot{}, fmt.Errorf("app: scan operator selection: %w", err)
+		}
+		region := model.RegionID(regionID)
+		byOperator := selections[region]
+		if byOperator == nil {
+			byOperator = make(map[model.OperatorID]operatorSelection)
+			selections[region] = byOperator
+		}
+		byOperator[model.OperatorID(operatorID)] = operatorSelection{
+			source: model.SourceID(sourceID.String), present: sourceID.Valid,
+		}
+	}
+	if err := errors.Join(selectionRows.Err(), selectionRows.Close()); err != nil {
+		return admin.HealthSnapshot{}, fmt.Errorf("app: read operator selections: %w", store.Translate(err))
+	}
 	for _, region := range source.DefaultRegions() {
-		if selected := activation.selected(region.ID); selected != "" {
+		byOperator := selections[region.ID]
+		activeOperators := make(map[model.OperatorID]model.SourceID)
+		uniform := len(byOperator) > 0
+		var selected model.SourceID
+		for operator, selection := range byOperator {
+			if selection.present {
+				activeOperators[operator] = selection.source
+			}
+			if !selection.present || selection.source == "" {
+				uniform = false
+				continue
+			}
+			if selected == "" {
+				selected = selection.source
+			} else if selected != selection.source {
+				uniform = false
+			}
+		}
+		if len(activeOperators) > 0 {
+			snapshot.ActiveByOperator[region.ID] = activeOperators
+		}
+		if uniform && selected != "" {
 			snapshot.ActiveByRegion[region.ID] = selected
 		}
 	}
@@ -872,7 +1148,6 @@ FROM source_health ORDER BY source_id, region_id, operator_id`)
 	if err != nil {
 		return admin.HealthSnapshot{}, fmt.Errorf("app: read source health: %w", store.Translate(err))
 	}
-	defer rows.Close()
 	for rows.Next() {
 		var (
 			health                         model.SourceHealth
@@ -890,6 +1165,7 @@ FROM source_health ORDER BY source_id, region_id, operator_id`)
 			&health.IncompatibleCount, &unavailableReason, &health.Role, &health.FallbackReason,
 			&health.EmergencyState, &health.GAVState, &health.SGAVState,
 			&gavFetched, &gavFirst, &sgavFetched, &sgavFirst); err != nil {
+			rows.Close()
 			return admin.HealthSnapshot{}, fmt.Errorf("app: scan source health: %w", err)
 		}
 		health.Source = model.SourceID(sourceID)
@@ -912,11 +1188,34 @@ FROM source_health ORDER BY source_id, region_id, operator_id`)
 		}
 		snapshot.Sources = append(snapshot.Sources, health)
 	}
-	if err := rows.Err(); err != nil {
-		return admin.HealthSnapshot{}, fmt.Errorf("app: read source health: %w", err)
+	if err := errors.Join(rows.Err(), rows.Close()); err != nil {
+		return admin.HealthSnapshot{}, fmt.Errorf("app: read source health: %w", store.Translate(err))
+	}
+	// The embedded catalogue's Enabled value is only a default for catalogue
+	// reconciliation. The durable regions row is the operator's current choice;
+	// a missing row leaves enablement unknown, never enabled and never disabled.
+	durableEnabled := make(map[model.RegionID]bool)
+	enabledKnown := make(map[model.RegionID]bool)
+	enabledRows, err := h.db.QueryContext(ctx, `SELECT id,enabled FROM regions`)
+	if err != nil {
+		return admin.HealthSnapshot{}, fmt.Errorf("app: read regional enablement: %w", store.Translate(err))
+	}
+	for enabledRows.Next() {
+		var id string
+		var enabled int
+		if err := enabledRows.Scan(&id, &enabled); err != nil {
+			enabledRows.Close()
+			return admin.HealthSnapshot{}, fmt.Errorf("app: scan regional enablement: %w", err)
+		}
+		durableEnabled[model.RegionID(id)] = enabled == 1
+		enabledKnown[model.RegionID(id)] = true
+	}
+	if err := errors.Join(enabledRows.Err(), enabledRows.Close()); err != nil {
+		return admin.HealthSnapshot{}, fmt.Errorf("app: read regional enablement: %w", store.Translate(err))
 	}
 	for _, region := range source.DefaultRegions() {
-		coverage := admin.RegionCoverage{ID: region.ID, Name: region.Name, Enabled: region.Enabled}
+		coverage := admin.RegionCoverage{ID: region.ID, Name: region.Name,
+			EnabledKnown: enabledKnown[region.ID], Enabled: durableEnabled[region.ID]}
 		for _, operator := range region.Operators {
 			entry := admin.OperatorCoverage{ID: operator.ID, Name: operator.Name}
 			for _, queue := range operator.Queues {
@@ -1197,6 +1496,14 @@ func (t *telegramPhoto) call(ctx context.Context, method string, payload, result
 type consoleDeletions struct {
 	db      *sql.DB
 	privacy *privacy.Service
+}
+
+func (d *consoleDeletions) PendingCount(ctx context.Context) (int, error) {
+	var count int
+	if err := d.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM deletion_requests WHERE state = 'pending'`).Scan(&count); err != nil {
+		return 0, fmt.Errorf("app: count pending deletion requests: %w", store.Translate(err))
+	}
+	return count, nil
 }
 
 func (d *consoleDeletions) Pending(ctx context.Context, actor string) ([]admin.DeletionRequest, error) {

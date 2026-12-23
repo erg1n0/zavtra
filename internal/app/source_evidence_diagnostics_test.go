@@ -130,6 +130,15 @@ func invalidEvidenceCatalogue(kind offenergy.CatalogueKind, problem string) offe
 	return offenergy.Catalogue{Kind: kind, Problem: problem}
 }
 
+func evaluateAndRecordEvidenceForTest(t *testing.T, poller *miyinvertorPoller, payload normalizedPayload, allowClear bool) (*catalogueEvidence, error) {
+	t.Helper()
+	decision, err := poller.evaluateCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(), payload, evidenceTestNow)
+	if err != nil {
+		return nil, err
+	}
+	return poller.recordCatalogueEvidenceOnly(context.Background(), decision, allowClear)
+}
+
 func evidenceRecords(t *testing.T, buf *bytes.Buffer) []map[string]any {
 	t.Helper()
 	var records []map[string]any
@@ -185,11 +194,10 @@ func TestEvidenceDiagnosticsActiveTransition(t *testing.T) {
 	recorder := &evidenceEmergencyRecorder{state: store.EmergencyActive}
 	poller := newEvidenceDiagnosticsPoller(t, &buf, recorder)
 
-	evidence, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
-		normalizedPayload{
-			GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, true, evidenceTestNow.Add(-time.Minute)),
-			SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
-		}, evidenceTestNow)
+	evidence, err := evaluateAndRecordEvidenceForTest(t, poller, normalizedPayload{
+		GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, true, evidenceTestNow.Add(-time.Minute)),
+		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
+	}, true)
 	if err != nil {
 		t.Fatalf("apply catalogue evidence: %v", err)
 	}
@@ -261,11 +269,10 @@ func TestEvidenceDiagnosticsClearTransition(t *testing.T) {
 	recorder := &evidenceEmergencyRecorder{state: store.EmergencyClear}
 	poller := newEvidenceDiagnosticsPoller(t, &buf, recorder)
 
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
-		normalizedPayload{
-			GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, false, evidenceTestNow.Add(-time.Minute)),
-			SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
-		}, evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, normalizedPayload{
+		GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, false, evidenceTestNow.Add(-time.Minute)),
+		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
+	}, true); err != nil {
 		t.Fatalf("apply catalogue evidence: %v", err)
 	}
 
@@ -291,11 +298,10 @@ func TestEvidenceDiagnosticsObservedUnknownRetainsActive(t *testing.T) {
 	recorder := &evidenceEmergencyRecorder{state: store.EmergencyActive}
 	poller := newEvidenceDiagnosticsPoller(t, &buf, recorder)
 
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
-		normalizedPayload{
-			GAV:  invalidEvidenceCatalogue(offenergy.CatalogueGAV, evidenceProblemText),
-			SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
-		}, evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, normalizedPayload{
+		GAV:  invalidEvidenceCatalogue(offenergy.CatalogueGAV, evidenceProblemText),
+		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
+	}, true); err != nil {
 		t.Fatalf("apply catalogue evidence: %v", err)
 	}
 
@@ -326,7 +332,7 @@ func TestEvidenceDiagnosticsSuppressesUnchangedTuple(t *testing.T) {
 		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
 	}
 	for i := range 2 {
-		if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(), payload, evidenceTestNow); err != nil {
+		if _, err := evaluateAndRecordEvidenceForTest(t, poller, payload, true); err != nil {
 			t.Fatalf("apply catalogue evidence %d: %v", i, err)
 		}
 	}
@@ -336,7 +342,7 @@ func TestEvidenceDiagnosticsSuppressesUnchangedTuple(t *testing.T) {
 		GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, true, evidenceTestNow),
 		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-2*time.Minute)),
 	}
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(), changed, evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, changed, true); err != nil {
 		t.Fatalf("apply catalogue evidence with changed fetch instants: %v", err)
 	}
 	if records := evidenceRecords(t, &buf); len(records) != 1 {
@@ -348,11 +354,10 @@ func TestEvidenceDiagnosticsMissingRecorderReportsUnknownRetained(t *testing.T) 
 	var buf bytes.Buffer
 	poller := newEvidenceDiagnosticsPoller(t, &buf, nil)
 
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
-		normalizedPayload{
-			GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, true, evidenceTestNow.Add(-time.Minute)),
-			SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
-		}, evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, normalizedPayload{
+		GAV:  validEvidenceCatalogue(offenergy.CatalogueGAV, true, evidenceTestNow.Add(-time.Minute)),
+		SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
+	}, true); err != nil {
 		t.Fatalf("apply catalogue evidence: %v", err)
 	}
 
@@ -380,7 +385,7 @@ func TestEvidenceDiagnosticsCatalogueProblemChangeIsSilent(t *testing.T) {
 			SGAV: validEvidenceCatalogue(offenergy.CatalogueSGAV, false, evidenceTestNow.Add(-time.Minute)),
 		}
 	}
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(), payload("first problem"), evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, payload("first problem"), true); err != nil {
 		t.Fatalf("apply catalogue evidence: %v", err)
 	}
 	first := evidenceRecords(t, &buf)
@@ -390,7 +395,7 @@ func TestEvidenceDiagnosticsCatalogueProblemChangeIsSilent(t *testing.T) {
 	assertEvidenceRecordSafe(t, first[0])
 	buf.Reset()
 
-	if _, err := poller.applyCatalogueEvidence(context.Background(), evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(), payload(evidenceProblemText), evidenceTestNow); err != nil {
+	if _, err := evaluateAndRecordEvidenceForTest(t, poller, payload(evidenceProblemText), true); err != nil {
 		t.Fatalf("apply catalogue evidence with changed problem: %v", err)
 	}
 	if records := evidenceRecords(t, &buf); len(records) != 0 {

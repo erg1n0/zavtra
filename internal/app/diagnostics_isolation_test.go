@@ -276,19 +276,19 @@ func TestDefaultLevelDiagnosticsQuiet(t *testing.T) {
 		t.Fatalf("build info logger: %v", err)
 	}
 
-	// A real startup activation keeps its existing info record.
+	// Startup observes prior selection and never reports a fabricated switch.
 	official := newIsolationPipeline(t, config.ScheduleSourceOfficialMiyinvertor, log)
-	if err := official.pipe.ensureActivation(ctx); err != nil {
-		t.Fatalf("ensure activation: %v", err)
+	if err := official.pipe.Evaluate(ctx); err != nil {
+		t.Fatalf("startup evaluation: %v", err)
 	}
-	if got := len(diagnosticRecordsWithMessage(t, &buf, logging.MsgSourceSwitchCommitted)); got != 1 {
-		t.Fatalf("existing info activation records = %d, want 1", got)
+	if got := len(diagnosticRecordsWithMessage(t, &buf, logging.MsgSourceSwitchCommitted)); got != 0 {
+		t.Fatalf("startup committed switch records = %d, want 0", got)
 	}
 
 	// A real poll round persists snapshots; the read-time freshness verdict
 	// would transition to stale at debug after the clock advances.
 	poll := newIsolationPipeline(t, config.ScheduleSourceMiyinvertor, log)
-	if err := poll.pipe.runPollRound(ctx, RefreshScope{}); err != nil {
+	if err := poll.pipe.runPollRound(leasedTestContext(t, poll.db), RefreshScope{}); err != nil {
 		t.Fatalf("poll round: %v", err)
 	}
 	snapshots, err := poll.pipe.loadSnapshots(ctx, "mykolaiv", "mykolaivoblenergo", "1.1")
@@ -315,7 +315,7 @@ func TestDefaultLevelDiagnosticsQuiet(t *testing.T) {
 		source:      offenergy.SourceID,
 		diagnostics: newSourceDiagnostics(log, evidenceClock),
 	}
-	if _, err := evidencePoller.applyCatalogueEvidence(ctx,
+	decision, err := evidencePoller.evaluateCatalogueEvidence(ctx,
 		source.OperatorSelection{
 			Source: isolationEvidenceSource{id: offenergy.SourceID},
 			Role:   source.OperatorRolePrimary,
@@ -327,8 +327,12 @@ func TestDefaultLevelDiagnosticsQuiet(t *testing.T) {
 			SGAV: isolationCatalogue(offenergy.CatalogueSGAV, isolationEvidenceNow.Add(-time.Minute)),
 		},
 		isolationEvidenceNow,
-	); err != nil {
-		t.Fatalf("apply catalogue evidence: %v", err)
+	)
+	if err != nil {
+		t.Fatalf("evaluate catalogue evidence: %v", err)
+	}
+	if _, err := evidencePoller.recordCatalogueEvidenceOnly(ctx, decision, true); err != nil {
+		t.Fatalf("record catalogue evidence: %v", err)
 	}
 	if recorder.calls == 0 {
 		t.Fatal("official evidence path recorded no evidence; it never ran")

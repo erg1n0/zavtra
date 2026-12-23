@@ -10,12 +10,14 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"time"
 
 	"energy-mk/internal/alert"
 	"energy-mk/internal/clock"
 	"energy-mk/internal/delivery"
 	"energy-mk/internal/identity"
+	profilepkg "energy-mk/internal/profile"
 	"energy-mk/internal/schedule/model"
 	"energy-mk/internal/schedule/status"
 	"energy-mk/internal/source/ranok"
@@ -31,23 +33,27 @@ type batchScope struct {
 
 func mapScope(scope alert.BatchScope) store.BatchScope {
 	return store.BatchScope{
-		ProfileID: scope.ProfileID,
-		Source:    scope.Source,
-		Region:    scope.Region,
-		Operator:  scope.Operator,
-		Queue:     scope.Queue,
-		DateLabel: scope.DateLabel,
+		ProfileID:  scope.ProfileID,
+		Source:     scope.Source,
+		Region:     scope.Region,
+		Operator:   scope.Operator,
+		Queue:      scope.Queue,
+		DateLabel:  scope.DateLabel,
+		Epoch:      scope.Epoch,
+		Generation: scope.Generation,
 	}
 }
 
 func mapAlertScope(scope store.BatchScope) alert.BatchScope {
 	return alert.BatchScope{
-		ProfileID: scope.ProfileID,
-		Source:    scope.Source,
-		Region:    scope.Region,
-		Operator:  scope.Operator,
-		Queue:     scope.Queue,
-		DateLabel: scope.DateLabel,
+		ProfileID:  scope.ProfileID,
+		Source:     scope.Source,
+		Region:     scope.Region,
+		Operator:   scope.Operator,
+		Queue:      scope.Queue,
+		DateLabel:  scope.DateLabel,
+		Epoch:      scope.Epoch,
+		Generation: scope.Generation,
 	}
 }
 
@@ -160,18 +166,33 @@ type batchScopeQuerier interface {
 // source is the durable activation selection, never a hard-coded adapter: a
 // previous source's watermarks and open batches are history and cannot seed or
 // gate the active stream.
-func batchScopes(ctx context.Context, q batchScopeQuerier, profile alert.Profile) ([]alert.BatchScope, error) {
+func batchScopes(ctx context.Context, q appSQLReader, profile alert.Profile) ([]alert.BatchScope, error) {
+	authority, err := readProfileAuthority(ctx, q, profile.ID)
+	if err != nil {
+		if errors.Is(err, errProfileAuthorityUnavailable) {
+			return nil, nil
+		}
+		return nil, err
+	}
 	rows, err := q.QueryContext(ctx, `
 SELECT date_label, source FROM scope_watermarks
-WHERE profile_id=? AND region=? AND operator=? AND queue=?
- AND source=COALESCE((SELECT source_id FROM source_activation WHERE region_id=?),(SELECT source_id FROM source_activation WHERE region_id=''))
+WHERE profile_id=? AND region=? AND operator=? AND queue=? AND source=? AND authority_epoch=? AND authority_generation=?
 UNION
 SELECT date_label, source FROM change_batches
-WHERE profile_id=? AND region=? AND operator=? AND queue=? AND state <> 'closed'
- AND source=COALESCE((SELECT source_id FROM source_activation WHERE region_id=?),(SELECT source_id FROM source_activation WHERE region_id=''))
+WHERE profile_id=? AND region=? AND operator=? AND queue=? AND state <> 'closed' AND source=? AND authority_epoch=? AND authority_generation=?
+UNION
+SELECT j.date_label, j.source FROM publication_journal j
+JOIN current_operator_observation a ON (a.source_id,a.region_id,a.operator_id)=(j.source,j.region,j.operator)
+JOIN operator_observation_publications op ON op.observation_id=a.observation_id AND op.journal_seq=j.seq
+JOIN operator_observation_publication_snapshots s ON (s.observation_id,s.journal_seq)=(op.observation_id,op.journal_seq)
+WHERE j.region=? AND j.operator=? AND j.queue=? AND j.source=?
+ AND j.state='scheduled' AND j.stale=0 AND j.unavailable_reason IN ('','schedule_may_not_apply')
+ AND j.seq=(SELECT max(j2.seq) FROM publication_journal j2
+  WHERE j2.source=j.source AND j2.region=j.region AND j2.operator=j.operator AND j2.queue=j.queue AND j2.date_label=j.date_label)
 ORDER BY 1`,
-		profile.ID, string(profile.Region), string(profile.Operator), string(profile.Queue), string(profile.Region),
-		profile.ID, string(profile.Region), string(profile.Operator), string(profile.Queue), string(profile.Region))
+		profile.ID, string(profile.Region), string(profile.Operator), string(profile.Queue), string(authority.Source), authority.Epoch, authority.Generation,
+		profile.ID, string(profile.Region), string(profile.Operator), string(profile.Queue), string(authority.Source), authority.Epoch, authority.Generation,
+		string(profile.Region), string(profile.Operator), string(profile.Queue), string(authority.Source))
 	if err != nil {
 		return nil, err
 	}
@@ -183,12 +204,14 @@ ORDER BY 1`,
 			return nil, err
 		}
 		scopes = append(scopes, alert.BatchScope{
-			ProfileID: profile.ID,
-			Source:    model.SourceID(source),
-			Region:    profile.Region,
-			Operator:  profile.Operator,
-			Queue:     profile.Queue,
-			DateLabel: label,
+			ProfileID:  profile.ID,
+			Source:     model.SourceID(source),
+			Region:     profile.Region,
+			Operator:   profile.Operator,
+			Queue:      profile.Queue,
+			DateLabel:  label,
+			Epoch:      authority.Epoch,
+			Generation: authority.Generation,
 		})
 	}
 	if err := rows.Err(); err != nil {
@@ -213,6 +236,13 @@ func (s *batchSource) BatchState(ctx context.Context, scope alert.BatchScope) (a
 	return mapAlertState(state), nil
 }
 
+// BatchScopeDecision implements alert.BatchDecisionSource from durable
+// snapshots so advisory and unresolved-emergency qualification reaches batch
+// routing before an intent is created.
+func (s *batchSource) BatchScopeDecision(ctx context.Context, scope alert.BatchScope, emergency status.EmergencyState) (status.Decision, error) {
+	return batchScopeDecision(ctx, s.db, scope, emergency)
+}
+
 // BatchSnapshot reads the routing checkpoint inside one transaction so the
 // watermark token and the generation state belong to the same view.
 func (s *batchSource) BatchSnapshot(ctx context.Context, scope alert.BatchScope) (alert.BatchSnapshot, error) {
@@ -233,6 +263,7 @@ func (s *batchSource) BatchSnapshot(ctx context.Context, scope alert.BatchScope)
 type batchStore struct {
 	db    *sql.DB
 	clock clock.Clock
+	log   *slog.Logger
 }
 
 func (s *batchStore) ApplyRevision(ctx context.Context, apply alert.RevisionApply) error {
@@ -273,11 +304,43 @@ func (s *batchStore) Reserve(ctx context.Context, generationID int64, intent ale
 	})
 }
 
-func (s *batchStore) CloseGeneration(ctx context.Context, generationID int64, reason alert.CloseReason, suppressedAt time.Time, suppressReason alert.SuppressReason) error {
-	return store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
-		_, err := store.CloseBatchGeneration(ctx, tx, generationID, string(reason), suppressedAt, string(suppressReason))
+func (s *batchStore) CloseGeneration(ctx context.Context, generationID int64, reason alert.CloseReason, suppressedAt time.Time, suppressReason alert.SuppressReason) (alert.BatchClosure, bool, error) {
+	var closure alert.BatchClosure
+	var changed bool
+	err := store.WithTx(ctx, s.db, func(tx *sql.Tx) error {
+		facts, ok, err := store.CloseBatchGenerationFacts(ctx, tx, generationID, string(reason), suppressedAt, string(suppressReason), s.clock.Now().UTC())
+		if err == nil && ok {
+			closure = mapClosure(facts)
+			changed = true
+		}
 		return err
 	})
+	if err != nil {
+		return alert.BatchClosure{}, false, err
+	}
+	if changed {
+		delivery.EmitClosureEvidence(ctx, s.log, closureEvidence(closure))
+	}
+	return closure, changed, nil
+}
+
+// mapClosure carries only durable facts from the store into the alert port.
+func mapClosure(facts store.GenerationClosure) alert.BatchClosure {
+	return alert.BatchClosure{
+		ID: facts.ID, Reason: alert.CloseReason(facts.Reason),
+		SuppressedAt: facts.SuppressedAt, DecidedAt: facts.DecidedAt,
+		SuppressReason: alert.SuppressReason(facts.SuppressReason), Scope: mapAlertScope(facts.Scope),
+	}
+}
+
+func closureEvidence(closure alert.BatchClosure) delivery.ClosureEvidence {
+	return delivery.ClosureEvidence{
+		Key: "batchclosure" + strconv.FormatInt(closure.ID, 10),
+		ReasonCode: delivery.ClosureReasonCode(string(closure.Reason), string(closure.SuppressReason)),
+		DecidedAt:  closure.DecidedAt.UTC().Format(time.RFC3339Nano),
+		Source:     string(closure.Scope.Source), Region: string(closure.Scope.Region),
+		Operator: string(closure.Scope.Operator), Queue: string(closure.Scope.Queue),
+	}
 }
 
 // applyBatchRevision records routed edits and immediate intents, opens the
@@ -329,12 +392,16 @@ func applyBatchRevision(ctx context.Context, tx *sql.Tx, now clock.Clock, apply 
 // transaction, so a concurrent consumer cannot interleave. A missing watermark
 // counts as 0, matching the scope's first activation.
 func applyRevisionIfCurrent(ctx context.Context, tx *sql.Tx, now clock.Clock, apply alert.RevisionApply, expectedWatermark int64) error {
+	if err := store.EnsureBatchWatermarkTx(ctx, tx, mapScope(apply.Scope)); err != nil {
+		return err
+	}
 	var current int64
 	err := tx.QueryRowContext(ctx, `
 SELECT journal_seq FROM scope_watermarks
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?`,
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=? AND authority_epoch=? AND authority_generation=?`,
 		apply.Scope.ProfileID, string(apply.Scope.Source), string(apply.Scope.Region),
-		string(apply.Scope.Operator), string(apply.Scope.Queue), apply.Scope.DateLabel).Scan(&current)
+		string(apply.Scope.Operator), string(apply.Scope.Queue), apply.Scope.DateLabel,
+		apply.Scope.Epoch, apply.Scope.Generation).Scan(&current)
 	if errors.Is(err, sql.ErrNoRows) {
 		current = 0
 	} else if err != nil {
@@ -374,13 +441,14 @@ func reserveBatchGeneration(ctx context.Context, tx *sql.Tx, now clock.Clock, ge
 	var raw string
 	err := tx.QueryRowContext(ctx, `
 SELECT w.profile_id, w.source, w.region, w.operator, w.queue, w.date_label,
- w.journal_seq, w.windows_json
+ w.journal_seq, w.windows_json, w.authority_epoch, w.authority_generation
 FROM scope_watermarks w
 JOIN change_batches b ON b.profile_id=w.profile_id AND b.source=w.source AND b.region=w.region
  AND b.operator=w.operator AND b.queue=w.queue AND b.date_label=w.date_label
+ AND b.authority_epoch=w.authority_epoch AND b.authority_generation=w.authority_generation
 WHERE b.id=?`, generationID).Scan(
 		&scope.ProfileID, &scope.Source, &scope.Region, &scope.Operator, &scope.Queue, &scope.DateLabel,
-		&seq, &raw)
+		&seq, &raw, &scope.Epoch, &scope.Generation)
 	if err != nil {
 		return fmt.Errorf("app: read generation watermark %d: %w", generationID, store.Translate(err))
 	}
@@ -398,10 +466,12 @@ func advanceWatermark(ctx context.Context, tx *sql.Tx, now clock.Clock, scope st
 	}
 	if _, err := tx.ExecContext(ctx, `
 UPDATE scope_watermarks SET journal_seq=?, windows_json=?, updated_at=?
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?`,
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?
+ AND authority_epoch=? AND authority_generation=?`,
 		seq, raw, formatTime(now.Now().UTC()),
 		scope.ProfileID, string(scope.Source), string(scope.Region),
-		string(scope.Operator), string(scope.Queue), scope.DateLabel); err != nil {
+		string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation); err != nil {
 		return fmt.Errorf("app: advance batch watermark %s: %w", scope, store.Translate(err))
 	}
 	return nil
@@ -427,18 +497,26 @@ func insertBridgedIntent(ctx context.Context, tx *sql.Tx, now clock.Clock, inten
 	if intent.Kind == alert.KindDigest {
 		batchID, isDigest = store.GenerationBatchID(intent.DedupKey)
 	}
+	evidence, err := presentationEvidence(ctx, tx, intent)
+	if err != nil {
+		if errors.Is(err, alert.ErrQualifiedIntentNotAllowed) {
+			return false, nil
+		}
+		return false, err
+	}
 	payload, err := json.Marshal(bridgedBatchPayload{
 		bridgedPayload: bridgedPayload{
 			Payload:               decoded,
 			RequiresFreshSchedule: intent.Kind.ScheduleDerived(),
 			Quiet:                 string(delivery.QuietSuppress),
+			Presentation:          presentationPointer(evidence),
 		},
 		BatchID: batchID,
 	})
 	if err != nil {
 		return false, fmt.Errorf("app: encode batch intent payload: %w", err)
 	}
-	epoch, err := activationEpoch(ctx, tx, intent.ProfileID)
+	epoch, err := activationEpoch(ctx, tx, intent.ProfileID, string(intent.Source))
 	if err != nil {
 		return false, err
 	}
@@ -498,46 +576,23 @@ func (p *batchPolicy) AsOf(ctx context.Context, user identity.UserID, at time.Ti
 	return policyAsOf(ctx, p.db, user, at)
 }
 
-func policyActive(kind, payload string, at time.Time) (bool, error) {
-	switch kind {
-	case "quiet":
-		var window struct {
-			Start *int `json:"start_minute"`
-			End   *int `json:"end_minute"`
-		}
-		if err := json.Unmarshal([]byte(payload), &window); err != nil {
-			return false, fmt.Errorf("app: decode quiet policy: %w", err)
-		}
-		if window.Start == nil || window.End == nil || *window.Start == *window.End {
-			return false, nil
-		}
-		local := at.In(kyivLocation())
-		minute := local.Hour()*60 + local.Minute()
-		if *window.Start < *window.End {
-			return minute >= *window.Start && minute < *window.End, nil
-		}
-		return minute >= *window.Start || minute < *window.End, nil
-	case "pause":
-		var pause struct {
-			Active bool    `json:"active"`
-			Until  *string `json:"until"`
-		}
-		if err := json.Unmarshal([]byte(payload), &pause); err != nil {
-			return false, fmt.Errorf("app: decode pause policy: %w", err)
-		}
-		if !pause.Active {
-			return false, nil
-		}
-		if pause.Until == nil {
-			return true, nil
-		}
-		until, err := time.Parse(time.RFC3339, *pause.Until)
-		if err != nil {
-			return true, nil
-		}
-		return at.Before(until), nil
+func quietPolicyActive(payload string, at time.Time) (bool, error) {
+	var window struct {
+		Start *int `json:"start_minute"`
+		End   *int `json:"end_minute"`
 	}
-	return false, nil
+	if err := json.Unmarshal([]byte(payload), &window); err != nil {
+		return false, fmt.Errorf("app: decode quiet policy: %w", err)
+	}
+	if window.Start == nil || window.End == nil || *window.Start == *window.End {
+		return false, nil
+	}
+	local := at.In(kyivLocation())
+	minute := local.Hour()*60 + local.Minute()
+	if *window.Start < *window.End {
+		return minute >= *window.Start && minute < *window.End, nil
+	}
+	return minute >= *window.Start || minute < *window.End, nil
 }
 
 func kyivLocation() *time.Location {
@@ -562,9 +617,15 @@ type batchHook struct {
 	log         *slog.Logger
 	emergency   *emergencyEvidenceSource
 	diagnostics *sourceDiagnostics
+	pipeline    *Pipeline
 }
 
 func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.BatchRequest) (delivery.BatchPrepare, error) {
+	if h.pipeline != nil {
+		ctx = h.pipeline.gateSvitloRead(ctx, tx)
+	} else {
+		ctx = withSvitloReadGate(ctx, false, 0)
+	}
 	generation, err := store.LoadBatchGeneration(ctx, tx, request.BatchID)
 	if err != nil {
 		return delivery.BatchPrepare{}, err
@@ -580,7 +641,8 @@ func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.Ba
 		return delivery.BatchPrepare{Suppress: true, Reason: "settings_off"}, nil
 	}
 	if profile.Source != generation.Scope.Source || profile.Region != generation.Scope.Region ||
-		profile.Operator != generation.Scope.Operator || profile.Queue != generation.Scope.Queue {
+		profile.Operator != generation.Scope.Operator || profile.Queue != generation.Scope.Queue ||
+		profile.Epoch != generation.Scope.Epoch || profile.Generation != generation.Scope.Generation {
 		return delivery.BatchPrepare{Suppress: true, Reason: "scope_changed"}, nil
 	}
 	if h.emergency != nil && generation.Scope.Region == alert.MykolaivRegion {
@@ -631,8 +693,13 @@ func (h *batchHook) Prepare(ctx context.Context, tx *sql.Tx, request delivery.Ba
 	if !ok {
 		return delivery.BatchPrepare{Suppress: true, Reason: "unusable_schedule"}, nil
 	}
+	if !scheduleAlertApplicable(snapshot) {
+		// A recognized applicability advisory qualifies the schedule for
+		// commands, but qualification never authorizes or leaks into a digest.
+		return delivery.BatchPrepare{Suppress: true, Reason: "unusable_schedule"}, nil
+	}
 	alertState.Generation = nil
-	previous, err := PreviousDayDigestSnapshot(ctx, tx, generation.Scope, snapshot)
+	previous, err := h.pipeline.loadPreviousDaySnapshot(ctx, tx, snapshot)
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}
@@ -710,8 +777,12 @@ func (h *batchHook) emitFreshness(scope store.BatchScope, snapshot model.Snapsho
 }
 
 func (h *batchHook) Terminal(ctx context.Context, tx *sql.Tx, batchID int64, outcome string) error {
-	_, err := store.CloseBatchGeneration(ctx, tx, batchID, outcome, time.Time{}, "")
-	return err
+	facts, changed, err := store.CloseBatchGenerationFacts(ctx, tx, batchID, outcome, time.Time{}, "", h.clock.Now().UTC())
+	if err != nil || !changed {
+		return err
+	}
+	delivery.BufferClosure(ctx, closureEvidence(mapClosure(facts)))
+	return nil
 }
 
 // batchEventsEligible reports whether the generation's own event mix still has
@@ -755,6 +826,43 @@ func (s *txBatchSource) BatchSnapshot(ctx context.Context, scope alert.BatchScop
 	return batchStateSnapshot(ctx, s.tx, mapScope(scope))
 }
 
+// BatchScopeDecision implements alert.BatchDecisionSource inside the caller's
+// pre-send transaction.
+func (s *txBatchSource) BatchScopeDecision(ctx context.Context, scope alert.BatchScope, emergency status.EmergencyState) (status.Decision, error) {
+	return batchScopeDecision(ctx, s.tx, scope, emergency)
+}
+
+func batchScopeDecision(ctx context.Context, reader appSQLReader, scope alert.BatchScope, emergency status.EmergencyState) (status.Decision, error) {
+	var id, state, reason, source string
+	var stale, intervals int
+	err := reader.QueryRowContext(ctx, `
+SELECT s.id, s.publication_state, s.stale, s.unavailable_reason, s.source_id,
+ (SELECT COUNT(*) FROM intervals i WHERE i.snapshot_id=s.id)
+FROM snapshots s
+WHERE s.source_id=? AND s.region_id=? AND s.operator_id=? AND s.queue_key=? AND s.date_label=?
+ORDER BY rtrim(s.fetched_at,'Z') DESC, s.id DESC LIMIT 1`,
+		string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
+		Scan(&id, &state, &stale, &reason, &source, &intervals)
+	if errors.Is(err, sql.ErrNoRows) {
+		return status.Decision{Mode: status.ModeUnavailable, Reason: status.QualificationNone}, nil
+	}
+	if err != nil {
+		return status.Decision{}, fmt.Errorf("app: read batch scope decision %s: %w", scope, store.Translate(err))
+	}
+	view := status.DayView{
+		Queue: scope.Queue, Label: scope.DateLabel, State: model.PublicationState(state),
+		Source: model.SourceID(source), Snapshot: model.SnapshotRef{ID: id, DateLabel: scope.DateLabel},
+		Stale: stale == 1, UnavailableReason: reason,
+	}
+	if !store.UnavailableReasonEligible(reason) {
+		view.Stale = true
+	}
+	if view.State == model.StateScheduled && intervals > 0 {
+		view.Segments = []status.DaySegment{{Kind: status.DaySegmentPowerGap, StartLocal: "00:00", EndLocal: "00:01"}}
+	}
+	return status.DayDecision(view, emergency), nil
+}
+
 // txBatchStore performs the same writes on the outbox transaction.
 type txBatchStore struct {
 	tx    *sql.Tx
@@ -781,9 +889,14 @@ func (s *txBatchStore) Reserve(ctx context.Context, generationID int64, intent a
 	return reserveBatchGeneration(ctx, s.tx, s.clock, generationID, intent)
 }
 
-func (s *txBatchStore) CloseGeneration(ctx context.Context, generationID int64, reason alert.CloseReason, suppressedAt time.Time, suppressReason alert.SuppressReason) error {
-	_, err := store.CloseBatchGeneration(ctx, s.tx, generationID, string(reason), suppressedAt, string(suppressReason))
-	return err
+func (s *txBatchStore) CloseGeneration(ctx context.Context, generationID int64, reason alert.CloseReason, suppressedAt time.Time, suppressReason alert.SuppressReason) (alert.BatchClosure, bool, error) {
+	facts, changed, err := store.CloseBatchGenerationFacts(ctx, s.tx, generationID, string(reason), suppressedAt, string(suppressReason), s.clock.Now().UTC())
+	if err != nil || !changed {
+		return alert.BatchClosure{}, false, err
+	}
+	closure := mapClosure(facts)
+	delivery.BufferClosure(ctx, closureEvidence(closure))
+	return closure, true, nil
 }
 
 type txBatchPolicy struct{ tx *sql.Tx }
@@ -792,89 +905,52 @@ func (p *txBatchPolicy) AsOf(ctx context.Context, user identity.UserID, at time.
 	return policyAsOf(ctx, p.tx, user, at)
 }
 
-// namedProfilesMigration is the migration whose ledger instant ends the
-// recorded pause-policy generation. Its SQL body leaves pause history untouched
-// and the runner writes applied_at in the same transaction, so the ledger row
-// is the single boundary between recorded pause evidence and silence-only
-// profiles.
-const namedProfilesMigration = "011_named_profiles.sql"
-
 func policyAsOf(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, user identity.UserID, at time.Time) (alert.PolicyVerdict, error) {
-	var verdict alert.PolicyVerdict
-	boundary := policyBoundary(ctx, q)
-	for _, kind := range []string{"quiet", "pause"} {
-		if kind == "pause" && !boundary.IsZero() && !at.Before(boundary) {
-			// From the migration boundary onward silence is per profile and the
-			// recorded pause chain is historical data only, so a deadline is not
-			// suppressed for missing pause evidence.
-			verdict.PauseCovered, verdict.PauseActive = true, false
-			continue
-		}
-		var payload string
-		err := q.QueryRowContext(ctx, `
+	// Silence belongs to each profile; retained member-level pause history is
+	// never a policy input for the named-profile generation.
+	verdict := alert.PolicyVerdict{PauseCovered: true}
+	var payload string
+	err := q.QueryRowContext(ctx, `
 SELECT payload FROM profile_policy_history
-WHERE user_id=? AND kind=? AND effective_from <= ?
+WHERE user_id=? AND kind='quiet' AND effective_from <= ?
  AND (effective_to IS NULL OR effective_to > ?)
-ORDER BY effective_from DESC LIMIT 1`, int64(user), kind, formatTime(at), formatTime(at)).Scan(&payload)
-		if errors.Is(err, sql.ErrNoRows) {
-			continue
-		}
-		if err != nil {
-			return verdict, err
-		}
-		active, err := policyActive(kind, payload, at)
-		if err != nil {
-			return verdict, err
-		}
-		if kind == "quiet" {
-			verdict.QuietCovered, verdict.QuietActive = true, active
-		} else {
-			verdict.PauseCovered, verdict.PauseActive = true, active
-		}
+ORDER BY effective_from DESC LIMIT 1`, int64(user), formatTime(at), formatTime(at)).Scan(&payload)
+	if errors.Is(err, sql.ErrNoRows) {
+		return verdict, nil
 	}
-	return verdict, nil
-}
-
-// policyBoundary reads the durable migration-ledger instant for the named
-// profiles migration. An absent or unreadable ledger row means the database
-// predates the boundary, so the recorded chain keeps deciding every deadline.
-func policyBoundary(ctx context.Context, q interface {
-	QueryRowContext(context.Context, string, ...any) *sql.Row
-}) time.Time {
-	var raw string
-	if err := q.QueryRowContext(ctx, `SELECT applied_at FROM schema_migrations WHERE version=?`, namedProfilesMigration).Scan(&raw); err != nil {
-		return time.Time{}
-	}
-	parsed, err := time.Parse(time.RFC3339Nano, raw)
 	if err != nil {
-		return time.Time{}
+		return verdict, err
 	}
-	return parsed.UTC()
+	active, err := quietPolicyActive(payload, at)
+	if err != nil {
+		return verdict, err
+	}
+	verdict.QuietCovered, verdict.QuietActive = true, active
+	return verdict, nil
 }
 
 // loadAlertProfileTx reads the current scope and alert toggles of one profile
 // inside the pre-send transaction.
 func loadAlertProfileTx(ctx context.Context, tx *sql.Tx, profileID string) (alert.Profile, bool, error) {
 	var (
-		profile                             alert.Profile
-		userID                              int64
-		region, operator, queue, regionName string
-		notificationsEnabled                int
-		deletionRequested                   int
-		lead                                int
-		prewarning, start, change, cancel   int
+		profile                                          alert.Profile
+		userID                                           int64
+		region, operator, queue, regionName, profileName string
+		notificationsEnabled                             int
+		deletionRequested                                int
+		lead                                             int
+		prewarning, start, change, cancel                int
 	)
 	err := tx.QueryRowContext(ctx, `
 SELECT p.id, p.user_id, p.region_id, p.operator_id, p.queue_key,
  p.notifications_enabled, p.deletion_requested, p.lead_minutes,
- p.alert_prewarning, p.alert_start, p.alert_change, p.alert_cancel, COALESCE(r.name,''),
- COALESCE((SELECT source_id FROM source_activation WHERE region_id=p.region_id),(SELECT source_id FROM source_activation WHERE region_id=''),'')
+ p.alert_prewarning, p.alert_start, p.alert_change, p.alert_cancel, COALESCE(r.name,''), p.profile_name
 FROM profiles p LEFT JOIN regions r ON r.id=p.region_id
 WHERE p.id=? AND p.active=1`, profileID).
 		Scan(&profile.ID, &userID, &region, &operator, &queue, &notificationsEnabled,
-			&deletionRequested, &lead, &prewarning, &start, &change, &cancel, &regionName, &profile.Source)
+			&deletionRequested, &lead, &prewarning, &start, &change, &cancel, &regionName, &profileName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return profile, false, nil
 	}
@@ -884,10 +960,19 @@ WHERE p.id=? AND p.active=1`, profileID).
 	profile.UserID = identity.UserID(userID)
 	profile.Region = model.RegionID(region)
 	profile.RegionLabel = regionName
+	profile.ProfileLabel = profilepkg.Name(profileName).DisplayLabel()
 	profile.Operator = model.OperatorID(operator)
 	profile.Queue = model.QueueKey(queue)
 	profile.NotificationsEnabled = notificationsEnabled == 1
 	profile.DeletionRequested = deletionRequested == 1
+	authority, authorityErr := readProfileAuthority(ctx, tx, profileID)
+	if authorityErr == nil {
+		profile.Source = authority.Source
+		profile.Epoch = authority.Epoch
+		profile.Generation = authority.Generation
+	} else if !errors.Is(authorityErr, errProfileAuthorityUnavailable) {
+		return profile, false, fmt.Errorf("app: read batch profile %s authority: %w", profileID, authorityErr)
+	}
 	profile.Settings = alert.Settings{
 		Lead:         time.Duration(lead) * time.Minute,
 		PreWarning:   prewarning == 1,
@@ -906,6 +991,9 @@ WHERE p.id=? AND p.active=1`, profileID).
 // A source with no recorded success is never current. The incompatible count
 // is diagnostic only and never authorizes a snapshot.
 func batchFreshnessTx(ctx context.Context, reader appSQLReader, scope store.BatchScope, now time.Time, thresholds ranok.Thresholds) (ranok.Freshness, int, error) {
+	if scope.Source == "svitlo" {
+		return svitloHealthFreshness(ctx, reader, string(scope.Region), string(scope.Operator), now, thresholds)
+	}
 	var lastSuccess sql.NullString
 	var incompatible int
 	err := reader.QueryRowContext(ctx, `
@@ -958,7 +1046,7 @@ ORDER BY rtrim(fetched_at,'Z') DESC, id DESC LIMIT 1`,
 	if err != nil {
 		return snapshot, false, fmt.Errorf("app: read batch snapshot %s: %w", scope, store.Translate(err))
 	}
-	if stale == 1 || unavailableReason != "" {
+	if stale == 1 || !store.UnavailableReasonEligible(unavailableReason) {
 		return snapshot, false, nil
 	}
 	if model.PublicationState(state) != model.StateScheduled && model.PublicationState(state) != model.StateNoScheduledOutages {
@@ -970,6 +1058,7 @@ ORDER BY rtrim(fetched_at,'Z') DESC, id DESC LIMIT 1`,
 	snapshot.Queue = model.QueueKey(queue)
 	snapshot.DateLabel = label
 	snapshot.State = model.PublicationState(state)
+	snapshot.UnavailableReason = unavailableReason
 	snapshot.Provenance = model.Provenance{
 		Source:          source,
 		PayloadVersion:  payloadVersion,
@@ -1160,7 +1249,7 @@ LIMIT 1`,
 	if err != nil {
 		return nil, fmt.Errorf("app: read digest previous-day snapshot %s: %w", scope, store.Translate(err))
 	}
-	if stale == 1 || unavailableReason != "" ||
+	if stale == 1 || !store.UnavailableReasonEligible(unavailableReason) ||
 		(model.PublicationState(state) != model.StateScheduled && model.PublicationState(state) != model.StateNoScheduledOutages) {
 		// Missing, stale, unpublished, or unknown previous day: the digest
 		// contributes no crossing interval and no previous-day coverage.
@@ -1226,6 +1315,11 @@ FROM intervals WHERE snapshot_id=? ORDER BY start_utc`, snapshot.ID)
 // own final Text — text is never rewritten after insertion — with the root
 // intent's expiry and no batch_id and no semantic_subject.
 func (h *batchHook) digestPrepare(ctx context.Context, tx *sql.Tx, request delivery.BatchRequest, scope store.BatchScope, today model.Snapshot, parts []string) (delivery.BatchPrepare, error) {
+	if h.pipeline != nil {
+		ctx = h.pipeline.gateSvitloRead(ctx, tx)
+	} else {
+		ctx = withSvitloReadGate(ctx, false, 0)
+	}
 	if len(parts) == 0 {
 		return delivery.BatchPrepare{}, errors.New("app: digest render produced no parts")
 	}
@@ -1256,7 +1350,7 @@ func (h *batchHook) digestPrepare(ctx context.Context, tx *sql.Tx, request deliv
 	if expiresAt.IsZero() {
 		expiresAt = parseTime(rootExpiresAt)
 	}
-	epoch, err := activationEpoch(ctx, tx, request.ProfileID)
+	epoch, err := activationEpoch(ctx, tx, request.ProfileID, string(scope.Source))
 	if err != nil {
 		return delivery.BatchPrepare{}, err
 	}

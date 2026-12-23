@@ -217,10 +217,14 @@ func TestCatalogueClearRecencyRejectsInvalidFetchInstants(t *testing.T) {
 				FetchedAt: now,
 			}
 
-			evidence, err := poller.applyCatalogueEvidence(ctx, evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
+			decision, err := poller.evaluateCatalogueEvidence(ctx, evidenceTestSelection(), evidenceTestRegion(), evidenceTestFetch(),
 				normalizedPayload{GAV: gav, SGAV: sgav}, now)
 			if err != nil {
-				t.Fatalf("apply catalogue evidence: %v", err)
+				t.Fatalf("evaluate catalogue evidence: %v", err)
+			}
+			evidence, err := poller.recordCatalogueEvidenceOnly(ctx, decision, true)
+			if err != nil {
+				t.Fatalf("record catalogue evidence: %v", err)
 			}
 			if evidence == nil {
 				t.Fatal("apply catalogue evidence returned no health evidence")

@@ -77,6 +77,17 @@ func run(ctx context.Context, args []string, getenv func(string) string, stdin i
 		return 2
 	}
 	switch args[0] {
+	case "init":
+		if len(args) != 1 {
+			fmt.Fprintln(stderr, "adminctl: init accepts no arguments")
+			return 2
+		}
+		if err := store.Initialize(ctx, databasePath(getenv), store.WithLogger(log)); err != nil {
+			fmt.Fprintln(stderr, "adminctl: initialization failed; preserve the target and inspect storage diagnostics")
+			return 1
+		}
+		fmt.Fprintln(stderr, "adminctl: database initialized")
+		return 0
 	case "bootstrap":
 		return runBootstrap(ctx, args[1:], getenv, stderr, deps)
 	case "password":
@@ -134,13 +145,9 @@ func runBootstrap(ctx context.Context, args []string, getenv func(string) string
 		return 1
 	}
 
-	dbPath := getenv(config.EnvDBPath)
-	if dbPath == "" {
-		dbPath = "energy.db"
-	}
-	db, err := store.Open(ctx, dbPath, store.WithLogger(deps.Logger))
+	db, err := store.Open(ctx, databasePath(getenv), store.WithLogger(deps.Logger))
 	if err != nil {
-		fmt.Fprintln(stderr, "adminctl: cannot open database")
+		reportOpenFailure(stderr, err)
 		return 1
 	}
 	defer closeDatabase(db, deps, stderr, "database")
@@ -177,13 +184,9 @@ func runPassword(ctx context.Context, args []string, getenv func(string) string,
 		return 1
 	}
 
-	dbPath := getenv(config.EnvDBPath)
-	if dbPath == "" {
-		dbPath = "energy.db"
-	}
-	db, err := store.Open(ctx, dbPath, store.WithLogger(deps.Logger))
+	db, err := store.Open(ctx, databasePath(getenv), store.WithLogger(deps.Logger))
 	if err != nil {
-		fmt.Fprintln(stderr, "adminctl: cannot open database")
+		reportOpenFailure(stderr, err)
 		return 1
 	}
 	defer closeDatabase(db, deps, stderr, "database")
@@ -227,6 +230,7 @@ func usage(w io.Writer) {
 	fmt.Fprint(w, `usage: adminctl <command> [flags]
 
 Commands:
+  init                        initialize an absent database offline
   bootstrap -username <name>  create the first administrator (local only)
   password -username <name>   reset an existing administrator's password
                               offline; reads the new password from a prompt
@@ -242,4 +246,17 @@ service settings are not required; this CLI never starts the bot or HTTP
 server. Stop every database opener and create a verified backup before any
 credential change.
 `)
+}
+func databasePath(getenv func(string) string) string {
+	if path := getenv(config.EnvDBPath); path != "" {
+		return path
+	}
+	return "energy.db"
+}
+func reportOpenFailure(stderr io.Writer, err error) {
+	if errors.Is(err, store.ErrAbsent) {
+		fmt.Fprintln(stderr, "adminctl: database absent; run adminctl init offline")
+		return
+	}
+	fmt.Fprintln(stderr, "adminctl: cannot open database; preserve the target and inspect storage diagnostics")
 }

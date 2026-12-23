@@ -130,20 +130,6 @@ func LoadPreviewData(ctx context.Context, conn *sql.Conn, req PreviewRequest) (P
 	if req.Now.IsZero() {
 		return PreviewData{}, errors.New("app: preview requires a rendering instant")
 	}
-	reader := &Pipeline{clock: previewClock(req.Now), thresholds: req.Thresholds}
-	snapshots, err := reader.loadSnapshotsReader(ctx, conn, req.Region, req.Operator, req.Queue)
-	if err != nil {
-		return PreviewData{}, err
-	}
-	evidence, err := newEmergencyEvidenceSource(conn, previewClock(req.Now), req.Thresholds.FetchRecency).
-		forScopeReader(ctx, conn, req.Region)
-	if err != nil {
-		return PreviewData{}, err
-	}
-	regionName, err := previewRegionName(ctx, conn, req.Region)
-	if err != nil {
-		return PreviewData{}, err
-	}
 	resolver, err := status.New(previewClock(req.Now))
 	if err != nil {
 		return PreviewData{}, fmt.Errorf("app: build status resolver: %w", err)
@@ -152,72 +138,26 @@ func LoadPreviewData(ctx context.Context, conn *sql.Conn, req PreviewRequest) (P
 	if req.Message.primaryTomorrow() {
 		label = resolver.TomorrowLabel()
 	}
-	// For every non-digest kind the primary is the resolver-selected row and
-	// must pass the resolver usability gate. The digest instead selects only
-	// the active source and date here: its primary is validated by the
-	// production authoritative read below, whose equal-fetch tie-break is row
-	// id rather than publication time.
-	var primary *model.Snapshot
-	if req.Message == PreviewDigest {
-		primary, err = selectPrimarySnapshot(snapshots, req.Region, req.Operator, req.Queue, label)
-	} else {
-		primary, err = validatePrimarySnapshot(snapshots, req.Region, req.Operator, req.Queue, label)
+	previousLabel := ""
+	if previous, ok := previousKyivDateLabel(label); ok {
+		previousLabel = previous
 	}
+	state, err := loadPreviewState(ctx, conn, req, label, previousLabel, nil)
 	if err != nil {
 		return PreviewData{}, err
 	}
-	// Automatic alerts are suppressed by the operator applicability warning,
-	// so the tomorrow publication is not eligible while its primary snapshot
-	// carries it. The /tomorrow command kind keeps rendering the qualified
-	// schedule; only the alert kind fails closed, before any view or part is
-	// built and before the CLI can make a network call.
-	if req.Message == PreviewTomorrowPublication && !scheduleAlertApplicable(*primary) {
-		return PreviewData{}, previewRejection(
-			"the schedule applicability is unknown",
-			fmt.Errorf("app: preview has no usable %s snapshot: the schedule applicability is unknown", label),
-		)
-	}
-	// The digest's primary and previous-day snapshots follow the production
-	// pre-send reads on this dedicated connection, not the day resolver's
-	// latest-for-day view: equal fetch instants break by row id, a stored stale
-	// newest row has no fallback, and the previous day uses the same source.
-	var digestPrimary, digestPrevious *model.Snapshot
-	if req.Message == PreviewDigest {
-		batchScope := store.BatchScope{
-			Source:    primary.Source,
-			Region:    req.Region,
-			Operator:  req.Operator,
-			Queue:     req.Queue,
-			DateLabel: primary.DateLabel,
-		}
-		selected, err := digestPrimarySnapshot(ctx, conn, batchScope, req.Now, req.Thresholds)
-		if err != nil {
-			return PreviewData{}, err
-		}
-		digestPrimary = &selected
-		digestPrevious, err = PreviousDayDigestSnapshot(ctx, conn, batchScope, selected)
-		if err != nil {
-			return PreviewData{}, err
-		}
-		if digestPrevious != nil {
-			freshness, _, err := batchFreshnessTx(ctx, conn, batchScope, req.Now, req.Thresholds)
-			if err != nil {
-				return PreviewData{}, err
-			}
-			if freshness.Stale(*digestPrevious) {
-				digestPrevious = nil
-			}
-		}
+	if state.Snapshots, err = attachPreviewCoverage(ctx, conn, state.Snapshots); err != nil {
+		return PreviewData{}, err
 	}
 	return PreviewData{
-		Snapshots:      snapshots,
+		Snapshots:      state.Snapshots,
 		Scope:          scope,
-		Emergency:      emergencyTrustState(req.Region, evidence),
-		RegionName:     regionName,
-		FetchedAt:      fetchedAtFor(snapshots, req.Region, req.Operator, req.Queue, label),
+		Emergency:      emergencyTrustState(req.Region, state.Emergency),
+		RegionName:     state.RegionName,
+		FetchedAt:      fetchedAtFor(state.Snapshots, req.Region, req.Operator, req.Queue, label),
 		Now:            req.Now,
-		DigestPrevious: digestPrevious,
-		DigestPrimary:  digestPrimary,
+		DigestPrevious: state.DigestPrevious,
+		DigestPrimary:  state.DigestPrimary,
 	}, nil
 }
 
@@ -375,8 +315,8 @@ func BuildNowView(data PreviewData) (telegram.NowView, error) {
 		return telegram.NowView{}, fmt.Errorf("app: build status resolver: %w", err)
 	}
 	view := resolver.Current(data.Snapshots, data.Scope.Queue)
-	out := nowView(view)
-	out.Trust = telegramTrust(status.NowTrust(view, data.Emergency))
+	out := telegramNowView(view)
+	out.Trust = telegramTrustFromDecision(status.NowDecision(view, data.Emergency))
 	out.RegionName = data.RegionName
 	return out, nil
 }
@@ -390,8 +330,8 @@ func BuildDayView(data PreviewData, tomorrow bool) (telegram.DayView, error) {
 	if err != nil {
 		return telegram.DayView{}, err
 	}
-	out := dayView(view)
-	out.Trust = telegramTrust(status.DayTrust(view, data.Emergency))
+	out := telegramDayView(view)
+	out.Trust = telegramTrustFromDecision(status.DayDecision(view, data.Emergency))
 	out.FetchedAt = fetchedAtFor(data.Snapshots, data.Scope.Region, data.Scope.Operator, view.Queue, view.Label)
 	return out, nil
 }

@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"log/slog"
 	"net/http"
@@ -215,6 +216,7 @@ func newOperatorPoller(t *testing.T, regions *source.RegionRegistry, now *clock.
 	health := &fakeOperatorHealth{byOp: map[model.OperatorID]model.SourceHealth{}}
 	sink := &fakeOperatorSink{byOp: map[model.OperatorID][]model.Snapshot{}}
 	poller := &miyinvertorPoller{
+		policy:       policyForTestRegions(regions),
 		registry:     registry,
 		regions:      regions,
 		clock:        now,
@@ -225,6 +227,37 @@ func newOperatorPoller(t *testing.T, regions *source.RegionRegistry, now *clock.
 		source:       miyinvertor.SourceID,
 	}
 	return poller, health, sink
+}
+
+func policyForTestRegions(regions *source.RegionRegistry) regionalPolicyReader {
+	policies := make(map[model.RegionID]store.RegionalPolicy)
+	for _, region := range regions.Regions() {
+		policy := store.RegionalPolicy{RegionID: string(region.ID), Enabled: region.Enabled}
+		for _, operator := range region.Operators {
+			op := store.OperatorRegionalPolicy{OperatorID: string(operator.ID)}
+			for _, provider := range operator.ScheduleProviders {
+				endpoint := "gpv"
+				if provider != "official" {
+					for _, binding := range operator.Bindings {
+						if binding.Source == provider {
+							endpoint = binding.Slug
+							break
+						}
+					}
+				}
+				op.Routes = append(op.Routes, store.RegionalRoute{SourceID: string(provider), EndpointID: endpoint})
+			}
+			policy.Operators = append(policy.Operators, op)
+		}
+		policies[region.ID] = policy
+	}
+	return regionalPolicyReaderFunc(func(_ context.Context, region model.RegionID) (store.RegionalPolicy, error) {
+		policy, ok := policies[region]
+		if !ok {
+			return store.RegionalPolicy{}, store.ErrUnsupportedRegionalPolicy
+		}
+		return policy, nil
+	})
 }
 
 func operatorResultFor(round OperatorPollRound, operator model.OperatorID) (OperatorResult, bool) {
@@ -699,6 +732,33 @@ func TestMiyinvertorPollRoundIsolatesDniproMalformedPage(t *testing.T) {
 	}
 }
 
+// emergencyAuthorityFixture is a local, network-free official adapter. It is
+// registered so Mykolaiv's authoritative catalogue evidence can resolve, but
+// its schedule fetch deliberately fails: the route under test must remain
+// MiyInvertor, and any schedule request to this stub is a fixture error.
+type emergencyAuthorityFixture struct {
+	gav  offenergy.Catalogue
+	sgav offenergy.Catalogue
+}
+
+func (f *emergencyAuthorityFixture) ID() model.SourceID { return offenergy.SourceID }
+
+func (f *emergencyAuthorityFixture) Capabilities() []source.Capability {
+	return []source.Capability{{
+		Region:    offenergy.Region,
+		Kind:      source.CapabilitySchedules,
+		Operators: []model.OperatorID{offenergy.Operator},
+	}}
+}
+
+func (f *emergencyAuthorityFixture) Fetch(context.Context, source.FetchRequest) ([]source.OperatorFetch, error) {
+	return nil, fmt.Errorf("%w: emergency authority is not a schedule route", apperr.ErrSourceUnavailable)
+}
+
+func (f *emergencyAuthorityFixture) FetchEvidence(context.Context) (offenergy.Catalogue, offenergy.Catalogue, error) {
+	return f.gav, f.sgav, nil
+}
+
 func TestMiyinvertorPollRoundNeverRequestsAnotherSource(t *testing.T) {
 	now := clock.NewFakeClock(time.Date(2026, time.November, 23, 12, 0, 0, 0, time.UTC))
 	transport := &recordingTransport{
@@ -718,6 +778,32 @@ func TestMiyinvertorPollRoundNeverRequestsAnotherSource(t *testing.T) {
 		t.Fatalf("region registry: %v", err)
 	}
 	poller, _, _ := newOperatorPoller(t, registry, now, transport)
+
+	bundle, err := offenergy.ParseBundle(officialEnvelope(t), now.Now())
+	if err != nil {
+		t.Fatalf("parse local emergency evidence fixture: %v", err)
+	}
+	miyinvertorSource, ok := poller.registry.Source(miyinvertor.SourceID)
+	if !ok {
+		t.Fatal("miyinvertor adapter is not registered")
+	}
+	authority := &emergencyAuthorityFixture{gav: bundle.GAV, sgav: bundle.SGAV}
+	operatorRegistry, err := source.NewOperatorRegistryWithPolicy(operatorSourcePolicy(), miyinvertorSource, authority)
+	if err != nil {
+		t.Fatalf("operator registry with emergency authority: %v", err)
+	}
+	poller.registry = operatorRegistry
+	// The regional schedule route under test is MiyInvertor; official remains
+	// registered only as the independent emergency authority.
+	poller.policy = regionalPolicyReaderFunc(func(_ context.Context, region model.RegionID) (store.RegionalPolicy, error) {
+		if region != "mykolaiv" {
+			return store.RegionalPolicy{}, store.ErrUnsupportedRegionalPolicy
+		}
+		return store.RegionalPolicy{RegionID: "mykolaiv", Enabled: true, Operators: []store.OperatorRegionalPolicy{{
+			OperatorID: "mykolaivoblenergo",
+			Routes:     []store.RegionalRoute{{SourceID: "miyinvertor", EndpointID: "mykolaiv"}},
+		}}}, nil
+	})
 
 	round := poller.Poll(context.Background())
 	if round.Err != nil {

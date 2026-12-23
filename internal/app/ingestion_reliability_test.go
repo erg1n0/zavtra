@@ -86,7 +86,14 @@ func officialEmptyActiveEnvelope(t *testing.T) []byte {
 
 func reliabilityRegistry(t *testing.T) *source.RegionRegistry {
 	t.Helper()
-	registry, err := source.NewRegionRegistry(source.DefaultRegions())
+	declared := source.DefaultRegions()
+	regions := make([]source.Region, 0, len(declared))
+	for _, region := range declared {
+		if region.ID == "mykolaiv" || region.ID == "dnipro" || region.ID == "odesa" {
+			regions = append(regions, region)
+		}
+	}
+	registry, err := source.NewRegionRegistry(regions)
 	if err != nil {
 		t.Fatalf("region registry: %v", err)
 	}
@@ -120,6 +127,9 @@ func miyinvertorFetches(t *testing.T, region model.RegionID, at time.Time) []sou
 	}
 	if region == "mykolaiv" {
 		return []source.OperatorFetch{payload("mykolaivoblenergo", "Миколаївобленерго", "mykolaiv")}
+	}
+	if region == "odesa" {
+		return []source.OperatorFetch{payload("dtek-odesa", "ДТЕК Одеські електромережі", "odesa")}
 	}
 	return []source.OperatorFetch{
 		payload("dnem", "ДнЕМ (ДТЕК)", "dnipro"),
@@ -177,6 +187,7 @@ func newReliabilityFixture(t *testing.T) *reliabilityFixture {
 		capabilities: []source.Capability{
 			{Region: "mykolaiv", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"mykolaivoblenergo"}},
 			{Region: "dnipro", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"dnem", "tsek"}},
+			{Region: "odesa", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"dtek-odesa"}},
 		},
 		fetch: func(ctx context.Context, request source.FetchRequest) ([]source.OperatorFetch, error) {
 			if err := ctx.Err(); err != nil {
@@ -190,6 +201,7 @@ func newReliabilityFixture(t *testing.T) *reliabilityFixture {
 		t.Fatalf("operator registry: %v", err)
 	}
 	poller := &miyinvertorPoller{
+		policy:       policyForTestRegions(regions),
 		registry:     registry,
 		regions:      regions,
 		clock:        now,
@@ -380,24 +392,31 @@ FROM snapshots WHERE region_id = 'mykolaiv'`).Scan(&sources, &roles); err != nil
 }
 
 // TestIngestionCancellationNeverTriggersFallback proves that shutdown is not a
-// source failure: a cancelled round does not consult the Mykolaiv fallback.
+// source failure: a context cancelled before Poll is rejected before any
+// provider I/O across every enabled region, operator, and route, so neither the
+// official nor fallback source is fetched for Mykolaiv or Dnipro. This is
+// distinct from cancellation during an in-flight route, where the
+// already-started request is cancelled and the round still must not advance to
+// another route or report a source failure.
 func TestIngestionCancellationNeverTriggersFallback(t *testing.T) {
 	f := newReliabilityFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
 
 	round := f.poller.Poll(ctx)
-	if got := f.fallback.callCount("mykolaiv"); got != 0 {
-		t.Fatalf("fallback Mykolaiv calls on cancellation = %d, want 0", got)
-	}
-	if got := f.official.callCount("mykolaiv"); got != 1 {
-		t.Fatalf("official Mykolaiv calls = %d, want the one cancelled attempt", got)
+	for _, region := range []model.RegionID{"mykolaiv", "dnipro"} {
+		if got := f.official.callCount(region); got != 0 {
+			t.Fatalf("official %s calls on pre-cancelled context = %d, want 0", region, got)
+		}
+		if got := f.fallback.callCount(region); got != 0 {
+			t.Fatalf("fallback %s calls on pre-cancelled context = %d, want 0", region, got)
+		}
 	}
 	if len(round.Results) != 0 {
-		t.Fatalf("cancelled round results = %d, want 0", len(round.Results))
+		t.Fatalf("pre-cancelled round results = %d, want 0", len(round.Results))
 	}
-	if round.Err == nil {
-		t.Fatal("cancelled round error = nil, want the cancellation to be reported")
+	if !errors.Is(round.Err, context.Canceled) {
+		t.Fatalf("pre-cancelled round error = %v, want context.Canceled", round.Err)
 	}
 }
 
@@ -739,6 +758,7 @@ func newReliabilityPipelinePoller(t *testing.T, db *sql.DB, now *clock.FakeClock
 		capabilities: []source.Capability{
 			{Region: "mykolaiv", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"mykolaivoblenergo"}},
 			{Region: "dnipro", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"dnem", "tsek"}},
+			{Region: "odesa", Kind: source.CapabilitySchedules, Operators: []model.OperatorID{"dtek-odesa"}},
 		},
 		fetch: func(ctx context.Context, request source.FetchRequest) ([]source.OperatorFetch, error) {
 			if err := ctx.Err(); err != nil {
@@ -752,6 +772,7 @@ func newReliabilityPipelinePoller(t *testing.T, db *sql.DB, now *clock.FakeClock
 		t.Fatalf("operator registry: %v", err)
 	}
 	poller := &miyinvertorPoller{
+		policy:       policyForTestRegions(regions),
 		registry:     registry,
 		regions:      regions,
 		clock:        now,
@@ -894,9 +915,6 @@ SELECT * FROM emergency_episodes WHERE source_id = 'official' AND region_id = 'm
 		t.Fatalf("build pipeline: %v", err)
 	}
 	seedPipelineReference(t, db)
-	if err := pipe.ensureActivation(ctx); err != nil {
-		t.Fatalf("activate pipeline source: %v", err)
-	}
 
 	f.now.Advance(5 * time.Minute)
 	invalid := officialTerminalEnvelopeWithRow(t,

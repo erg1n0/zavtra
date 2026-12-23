@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"energy-mk/internal/store"
+	"errors"
 	"io"
 	"os"
 	"os/signal"
@@ -28,7 +30,7 @@ func run(ctx context.Context, lookup config.LookupFunc, stdout, stderr io.Writer
 	boot := newBootstrapEmitter(stderr)
 	deps.Bootstrap = boot
 	if err := Run(ctx, lookup, stdout, deps); err != nil {
-		if !boot.Reported() {
+		if !boot.Reported() && !errors.Is(err, store.ErrStartupReported) {
 			boot.Emit(bootstrapStageStartup, bootstrapClassOf(err), bootstrapFieldOf(err))
 		}
 		return 1

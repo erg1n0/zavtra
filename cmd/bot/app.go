@@ -20,8 +20,11 @@ import (
 	"energy-mk/internal/app"
 	"energy-mk/internal/apperr"
 	"energy-mk/internal/config"
+	"energy-mk/internal/degradation"
 	"energy-mk/internal/logging"
+	"energy-mk/internal/observe"
 	"energy-mk/internal/scheduler"
+	"energy-mk/internal/store"
 	"energy-mk/internal/telegram"
 )
 
@@ -48,6 +51,9 @@ type Dependencies struct {
 	Admin http.Handler
 	// Listen overrides the network listener, mainly for tests.
 	Listen func(network, addr string) (net.Listener, error)
+	// ObserveSocketPath overrides the private Unix socket path, mainly for
+	// tests. Production uses the fixed private path with no runtime override.
+	ObserveSocketPath string
 	// Bootstrap receives fixed-schema pre-logger startup events. When nil, Run
 	// writes them to os.Stderr. main passes the shared emitter so it can avoid
 	// a duplicate event for a failure Run already reported.
@@ -84,6 +90,13 @@ func (a application) RunScheduledJobs(ctx context.Context) error {
 }
 func (a application) Admin() http.Handler { return a.app.Admin }
 func (a application) DB() *sql.DB         { return a.app.DB() }
+func (a application) RegionalSuccess(ctx context.Context) (int, time.Time, string, error) {
+	provider, ok := any(a.app.Pipeline).(observe.RegionalReader)
+	if !ok {
+		return 0, time.Time{}, "", observe.ErrRegionalUnavailable
+	}
+	return provider.RegionalSuccess(ctx)
+}
 
 // jobFunc adapts a pipeline pass to a scheduler job.
 type jobFunc func(context.Context) error
@@ -133,10 +146,29 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 	ctx = logging.WithLogger(ctx, log)
 	health := logging.NewHealth()
 
-	runtime := deps.Pipeline
+	var runtime Runtime = deps.Pipeline
+	regional := observe.RegionalReaderFunc(func(ctx context.Context) (int, time.Time, string, error) {
+		if runtime == nil {
+			return 0, time.Time{}, "", observe.ErrRegionalUnavailable
+		}
+		reader, ok := runtime.(observe.RegionalReader)
+		if !ok {
+			return 0, time.Time{}, "", observe.ErrRegionalUnavailable
+		}
+		return reader.RegionalSuccess(ctx)
+	})
+	observation, observeErr := observe.NewProcess(observe.ProcessOptions{Regional: regional})
+	if observeErr != nil {
+		logObservationStartupFailure(log, observeErr)
+		observation = nil
+	}
 	if runtime == nil {
 		startupCtx, cancelStartup := context.WithTimeout(ctx, startupTimeout)
-		service, openErr := app.New(startupCtx, cfg, log)
+		var options []app.Option
+		if observation != nil {
+			options = append(options, app.WithPollSuccessObserver(observation))
+		}
+		service, openErr := app.New(startupCtx, cfg, log, options...)
 		cancelStartup()
 		if openErr != nil {
 			return fmt.Errorf("start service: %w", openErr)
@@ -154,10 +186,27 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		return fmt.Errorf("start service: runtime has no database")
 	}
 
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+
+	monitor, observer := constructDegradationMonitor(runCtx, db, cfg.Performance, log)
+	if observer != nil {
+		runCtx = degradation.WithObserver(runCtx, observer)
+	}
+
+	svitloAuthority, err := app.NewConfiguredSvitloAuthority(db, cfg.SvitloFallbackManifest, time.Now)
+	if err != nil {
+		return fmt.Errorf("start service: %w", err)
+	}
+	if err := svitloAuthority.ReconcileStartup(ctx); err != nil {
+		return fmt.Errorf("start service: %w", err)
+	}
+
 	readiness, err := newReadiness(ctx, db, health, log)
 	if err != nil {
 		return fmt.Errorf("start service: %w", err)
 	}
+	readiness.svitlo = svitloAuthority
 
 	poller, evaluator := deps.Poller, deps.Evaluator
 	if poller == nil {
@@ -210,8 +259,22 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		IdleTimeout:       60 * time.Second,
 	}
 
-	runCtx, cancelRun := context.WithCancel(ctx)
-	defer cancelRun()
+	var monitorDone chan struct{}
+	if monitor != nil {
+		monitorDone = make(chan struct{})
+		go func() {
+			defer close(monitorDone)
+			defer func() {
+				if recover() != nil {
+					logging.EmitContext(runCtx, log, slog.LevelError,
+						logging.MsgDegradationMonitorError,
+						logging.Component("degradation"),
+					)
+				}
+			}()
+			monitor.Run(runCtx)
+		}()
+	}
 
 	schedDone := make(chan error, 1)
 	go func() { schedDone <- sched.Run(runCtx) }()
@@ -253,6 +316,25 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		}
 		serveDone <- nil
 	}()
+
+	var observeServer *observe.Server
+	if observation != nil {
+		socketPath := deps.ObserveSocketPath
+		if socketPath == "" {
+			socketPath = observe.DefaultSocketPath
+		}
+		server, startErr := observe.Start(observation, observe.ServerOptions{SocketPath: socketPath})
+		if startErr != nil {
+			logObservationStartupFailure(log, startErr)
+		} else {
+			observeServer = server
+			go func() {
+				if err := server.Wait(); err != nil {
+					logObservationServeFailure(log, err)
+				}
+			}()
+		}
+	}
 
 	logging.EmitContext(ctx, log, slog.LevelInfo, logging.MsgServiceStarted,
 		logging.Component("app"),
@@ -296,6 +378,11 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 			runErr = fmt.Errorf("shutdown http server: %w", err)
 		}
 	}
+	if observeServer != nil {
+		if err := observeServer.Close(shutdownCtx); err != nil {
+			logObservationCloseFailure(log, err)
+		}
+	}
 	cancelShutdown()
 
 	pipelinesDone := make(chan struct{})
@@ -303,12 +390,32 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 		pipeWG.Wait()
 		close(pipelinesDone)
 	}()
-	select {
-	case <-pipelinesDone:
-	case <-time.After(shutdownTimeout):
-		logPipelineShutdownTimeout(log)
-		if runErr == nil {
-			runErr = fmt.Errorf("shutdown pipelines: timed out")
+
+	shutdownTimer := time.NewTimer(shutdownTimeout)
+	defer shutdownTimer.Stop()
+	waitingPipelines := true
+	waitingMonitor := monitorDone != nil
+	monitorStuck := false
+	for waitingPipelines || waitingMonitor {
+		select {
+		case <-pipelinesDone:
+			waitingPipelines = false
+			pipelinesDone = nil
+		case <-monitorDone:
+			waitingMonitor = false
+			monitorDone = nil
+		case <-shutdownTimer.C:
+			monitorStuck = waitingMonitor
+			if waitingPipelines {
+				if !monitorStuck {
+					logPipelineShutdownTimeout(log)
+				}
+				if runErr == nil {
+					runErr = fmt.Errorf("shutdown pipelines: timed out")
+				}
+			}
+			waitingPipelines = false
+			waitingMonitor = false
 		}
 	}
 
@@ -324,11 +431,13 @@ func Run(ctx context.Context, lookup config.LookupFunc, stdout io.Writer, deps D
 			runErr = fmt.Errorf("%s pipeline: %w", stop.component, stop.err)
 			continue
 		}
-		logPipelineStop(log, slog.LevelWarn, stop.component, stop.err)
+		if !monitorStuck {
+			logPipelineStop(log, slog.LevelWarn, stop.component, stop.err)
+		}
 	}
 	stopMu.Unlock()
 
-	if runErr == nil {
+	if runErr == nil && !monitorStuck {
 		logging.Emit(log, slog.LevelInfo, logging.MsgServiceStopped, logging.Component("app"))
 	}
 	return runErr
@@ -380,6 +489,38 @@ func logPipelineShutdownTimeout(log *slog.Logger) {
 	)
 }
 
+// logObservationStartupFailure records a non-fatal private observer startup
+// failure. It never changes readiness, scheduling, or delivery.
+func logObservationStartupFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelWarn, logging.MsgServiceFailed,
+		logging.Component("bot"),
+		logging.Stage("startup"),
+		logging.Operation("open"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+// logObservationServeFailure records an unexpected private observer serve
+// failure without stopping the bot.
+func logObservationServeFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelWarn, logging.MsgServiceFailed,
+		logging.Component("bot"),
+		logging.Stage("serve"),
+		logging.Operation("unknown"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
+// logObservationCloseFailure records a private observer cleanup failure.
+func logObservationCloseFailure(log *slog.Logger, err error) {
+	logging.Emit(log, slog.LevelWarn, logging.MsgCleanupFailed,
+		logging.Component("bot"),
+		logging.Stage("cleanup"),
+		logging.Operation("close"),
+		logging.ErrorClass(runtimeErrorClass(err)),
+	)
+}
+
 func logHTTPShutdownFailure(log *slog.Logger, err error) {
 	logging.Emit(log, slog.LevelWarn, logging.MsgCleanupFailed,
 		logging.Component(logging.ComponentHTTP),
@@ -422,13 +563,13 @@ func livenessHandler() http.Handler {
 }
 
 // readiness reports whether the process can serve: the database is reachable,
-// the migration ledger is intact, and no component is degraded by a recovered
-// panic or worker failure.
+// the migration ledger and regional policy are intact, and no component is
+// degraded by a recovered panic or worker failure.
 type readiness struct {
-	db         *sql.DB
-	migrations int
-	health     *logging.Health
-	log        *slog.Logger
+	db     *sql.DB
+	health *logging.Health
+	log    *slog.Logger
+	svitlo *app.SvitloAuthority
 }
 
 func newReadiness(ctx context.Context, db *sql.DB, health *logging.Health, log *slog.Logger) (*readiness, error) {
@@ -440,14 +581,13 @@ func newReadiness(ctx context.Context, db *sql.DB, health *logging.Health, log *
 	}
 	probeCtx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	var applied int
-	if err := db.QueryRowContext(probeCtx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
-		return nil, fmt.Errorf("read migration state: %w", err)
+	if err := store.Verify(probeCtx, db); err != nil {
+		return nil, fmt.Errorf("verify database: %w", err)
 	}
-	if applied == 0 {
-		return nil, fmt.Errorf("read migration state: no migrations applied")
+	if err := store.VerifyRegionalPolicy(probeCtx, db); err != nil {
+		return nil, fmt.Errorf("verify regional policy: %w", err)
 	}
-	return &readiness{db: db, migrations: applied, health: health, log: log}, nil
+	return &readiness{db: db, health: health, log: log}, nil
 }
 
 func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
@@ -459,16 +599,21 @@ func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 	ctx, cancel := context.WithTimeout(req.Context(), probeTimeout)
 	defer cancel()
 
-	checks := map[string]string{"database": "ok", "migrations": "ok", "components": "ok"}
+	checks := map[string]string{"database": "ok", "migrations": "ok", "policy": "ok", "components": "ok"}
 	if err := r.db.PingContext(ctx); err != nil {
 		checks["database"] = "unavailable"
 		checks["migrations"] = "unknown"
+		checks["policy"] = "unknown"
 	} else {
-		var applied int
-		if err := r.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM schema_migrations`).Scan(&applied); err != nil {
-			checks["migrations"] = "unreadable"
-		} else if applied != r.migrations {
+		if err := store.Verify(ctx, r.db); err != nil {
 			checks["migrations"] = "incomplete"
+			checks["policy"] = "unknown"
+		} else if err := store.VerifyRegionalPolicy(ctx, r.db); err != nil {
+			checks["policy"] = "incomplete"
+		} else if r.svitlo != nil {
+			if err := r.svitlo.Verify(ctx); err != nil {
+				checks["policy"] = "incomplete"
+			}
 		}
 	}
 	if !r.health.Healthy() {
@@ -488,6 +633,7 @@ func (r *readiness) ServeHTTP(w http.ResponseWriter, req *http.Request) {
 		r.log.Warn("readiness check failed",
 			"database", checks["database"],
 			"migrations", checks["migrations"],
+			"policy", checks["policy"],
 			"components", checks["components"],
 		)
 	}

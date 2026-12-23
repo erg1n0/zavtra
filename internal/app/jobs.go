@@ -134,11 +134,13 @@ func (p *Pipeline) RunScheduledJobs(ctx context.Context) error {
 		now := p.clock.Now().UTC()
 		p.cleanupSourceHistory(passCtx, now)
 		if nextRetention.IsZero() || !now.Before(nextRetention) {
-			if err := p.purgeRetention(passCtx); err != nil {
+			retentionErr := p.purgeRetention(passCtx)
+			templateBacklog, templateErr := p.purgeTemplateRetention(passCtx)
+			if err := errors.Join(retentionErr, templateErr); err != nil {
 				return err
 			}
 			nextRetention = p.clock.Now().UTC().Add(retentionInterval)
-			if p.retentionBacklog {
+			if p.retentionBacklog || templateBacklog {
 				// A full pass warrants another check, not proof of remaining work.
 				nextRetention = p.clock.Now().UTC().Add(scheduledJobTick)
 			}
@@ -165,6 +167,9 @@ func (p *Pipeline) cleanupSourceHistory(ctx context.Context, now time.Time) {
 	if err != nil {
 		log.WarnContext(ctx, "source history unavailable", "component", "source_history", "operation", "cleanup")
 	}
+	if _, err := store.CleanupSvitloSourceHistory(ctx, p.db, now); err != nil {
+		log.WarnContext(ctx, "svitlo source history unavailable", "component", "source_history", "operation", "cleanup")
+	}
 }
 
 // announcementService builds the service over the pipeline's database,
@@ -185,6 +190,41 @@ func (p *Pipeline) announcementService() (*announcement.Service, error) {
 		return nil, fmt.Errorf("app: build announcement service: %w", err)
 	}
 	return service, nil
+}
+
+// purgeTemplateRetention uses its own transaction and mutation budget so that
+// notification cleanup cannot starve template cleanup or vice versa.
+func (p *Pipeline) purgeTemplateRetention(ctx context.Context) (bool, error) {
+	const batch = 64
+	log := p.loggerFor(ctx)
+	if p.cfg.TemplateRetentionDays == 0 {
+		logging.EmitContext(ctx, log, slog.LevelInfo, logging.MsgTemplateRetentionDisabled,
+			logging.Component("job"))
+		return false, nil
+	}
+	cutoff := p.clock.Now().UTC().Add(-time.Duration(p.cfg.TemplateRetentionDays) * day).Format("2006-01-02T15:04:05.000000000Z")
+	var count int64
+	err := store.WithTx(ctx, p.db, func(tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `DELETE FROM announcement_templates
+WHERE id IN (SELECT id FROM announcement_templates WHERE deleted_at IS NOT NULL AND deleted_at < ? ORDER BY deleted_at,id LIMIT ?)
+AND deleted_at IS NOT NULL AND deleted_at < ?`, cutoff, batch, cutoff)
+		if err != nil {
+			return fmt.Errorf("purge templates: %w", store.Translate(err))
+		}
+		count, err = result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("count purged templates: %w", err)
+		}
+		return nil
+	})
+	if err != nil {
+		logging.EmitContext(ctx, log, slog.LevelError, logging.MsgTemplateRetentionFailed,
+			logging.Component("job"), logging.ErrorClass(store.StorageClass(err)))
+		return false, fmt.Errorf("app: template retention purge: %w", err)
+	}
+	logging.EmitContext(ctx, log, slog.LevelInfo, logging.MsgTemplateRetentionCommitted,
+		logging.Component("job"), logging.Count(count))
+	return count == batch, nil
 }
 
 // purgeRetention removes records outside the configured delivery and aggregate

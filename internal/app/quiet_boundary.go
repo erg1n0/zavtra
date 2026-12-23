@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"strconv"
 	"strings"
 	"time"
 
@@ -147,6 +148,7 @@ func insideQuietWindow(startMinute, endMinute int, now time.Time, kyiv *time.Loc
 // predicate is recorded because its evidence is present, never because it
 // became true.
 func quietFailingCause(ctx context.Context, p *Pipeline, reader appSQLReader, view alert.BoundaryView, settings quietCandidateSettings, sourceID string, epoch int64, now time.Time) (store.ReasonCode, error) {
+	ctx = p.gateSvitloRead(ctx, reader)
 	kyiv, err := time.LoadLocation(status.KyivZone)
 	if err != nil {
 		return "", fmt.Errorf("load quiet boundary location: %w", err)
@@ -201,16 +203,11 @@ func quietFailingCause(ctx context.Context, p *Pipeline, reader appSQLReader, vi
 }
 
 func boundaryActivation(ctx context.Context, reader appSQLReader, profileID string) (string, int64, error) {
-	var sourceID string
-	var epoch int64
-	err := reader.QueryRowContext(ctx, `
-SELECT COALESCE(
- (SELECT a.source_id FROM source_activation a JOIN profiles pr ON pr.id=? AND pr.region_id=a.region_id),
- (SELECT s.source_id FROM source_activation s WHERE s.region_id=''), ''),
-COALESCE(
- (SELECT a.epoch FROM source_activation a JOIN profiles pr ON pr.id=? AND pr.region_id=a.region_id),
- (SELECT s.epoch FROM source_activation s WHERE s.region_id=''), 0)`, profileID, profileID).Scan(&sourceID, &epoch)
-	return sourceID, epoch, err
+	authority, err := readProfileAuthority(ctx, reader, profileID)
+	if err != nil {
+		return "", 0, err
+	}
+	return string(authority.Source), authority.Epoch, nil
 }
 
 func recordQuietSuppression(ctx context.Context, p *Pipeline, view alert.BoundaryView, group, sourceID string, epoch int64) error {
@@ -315,8 +312,22 @@ type frozenBoundaryPayload struct {
 	Revisions             []boundaryRevision `json:"boundary_revisions"`
 }
 
+// postQuietBoundaryMaterializer is the production boundary adapter. The
+// pre-quiet opportunity is retired, so the evaluator's pre-window view never
+// reaches materialization or its pre-intent suppression path. The wrapped
+// materializer still recognizes persisted pre-window work for legacy handling.
+type postQuietBoundaryMaterializer struct{ inner alert.BoundaryMaterializer }
+
+func (m postQuietBoundaryMaterializer) Materialize(ctx context.Context, view alert.BoundaryView) error {
+	if view.Pre {
+		return nil
+	}
+	return m.inner.Materialize(ctx, view)
+}
+
 func (m *quietBoundaryMaterializer) Materialize(ctx context.Context, view alert.BoundaryView) error {
 	p := m.pipeline
+	ctx = p.gateSvitloRead(ctx, p.db)
 	kind, boundary := string(alert.KindQuietPostwindow), "end"
 	if view.Pre {
 		kind, boundary = string(alert.KindQuietPrewindow), "pre"
@@ -398,11 +409,15 @@ func (m *quietBoundaryMaterializer) Materialize(ctx context.Context, view alert.
 	}
 	guard := func(ctx context.Context, tx *sql.Tx) error {
 		var count int
-		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM profiles p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=? AND p.active=1 AND p.notifications_enabled=1 AND p.deletion_requested=0 AND u.deletion_requested=0 AND u.blocked=0 AND u.chat_id=? AND p.region_id=? AND p.operator_id=? AND p.queue_key=? AND p.dnd_start=? AND p.dnd_end=? AND (SELECT COALESCE((SELECT a.epoch FROM source_activation a JOIN profiles pr ON pr.id=p.id AND pr.region_id=a.region_id AND a.source_id=?),(SELECT g.epoch FROM source_activation g WHERE g.region_id='' AND g.source_id=?),-1))=?`, view.Profile.ID, int64(view.Profile.UserID), int64(view.Profile.ChatID), string(view.Profile.Region), string(view.Profile.Operator), string(view.Profile.Queue), fmt.Sprintf("%02d:%02d", view.Profile.Settings.Quiet.StartMinute/60, view.Profile.Settings.Quiet.StartMinute%60), fmt.Sprintf("%02d:%02d", view.Profile.Settings.Quiet.EndMinute/60, view.Profile.Settings.Quiet.EndMinute%60), sourceID, sourceID, epoch).Scan(&count)
+		err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM profiles p JOIN users u ON u.id=p.user_id WHERE p.id=? AND p.user_id=? AND p.active=1 AND p.notifications_enabled=1 AND p.deletion_requested=0 AND u.deletion_requested=0 AND u.blocked=0 AND u.chat_id=? AND p.region_id=? AND p.operator_id=? AND p.queue_key=? AND p.dnd_start=? AND p.dnd_end=?`, view.Profile.ID, int64(view.Profile.UserID), int64(view.Profile.ChatID), string(view.Profile.Region), string(view.Profile.Operator), string(view.Profile.Queue), fmt.Sprintf("%02d:%02d", view.Profile.Settings.Quiet.StartMinute/60, view.Profile.Settings.Quiet.StartMinute%60), fmt.Sprintf("%02d:%02d", view.Profile.Settings.Quiet.EndMinute/60, view.Profile.Settings.Quiet.EndMinute%60)).Scan(&count)
 		if err != nil {
 			return err
 		}
 		if count != 1 {
+			return errBoundaryInvalid
+		}
+		currentEpoch, epochErr := profileAuthorityEpoch(ctx, tx, view.Profile.ID, sourceID)
+		if epochErr != nil || currentEpoch != epoch {
 			return errBoundaryInvalid
 		}
 		verdict, err := (&quietBoundaryGuard{pipeline: p}).CheckBoundary(ctx, tx, delivery.BoundaryRequest{
@@ -503,6 +518,7 @@ func retryBoundaryTransaction(ctx context.Context, transaction func() error) err
 type quietBoundaryGuard struct{ pipeline *Pipeline }
 
 func (g *quietBoundaryGuard) CheckBoundary(ctx context.Context, tx *sql.Tx, request delivery.BoundaryRequest) (delivery.BoundaryVerdict, error) {
+	ctx = g.pipeline.gateSvitloRead(ctx, tx)
 	var payload frozenBoundaryPayload
 	if err := json.Unmarshal([]byte(request.Payload), &payload); err != nil {
 		return delivery.BoundaryVerdict{}, fmt.Errorf("decode frozen boundary: %w", err)
@@ -554,16 +570,41 @@ func (g *quietBoundaryGuard) CheckBoundary(ctx context.Context, tx *sql.Tx, requ
 	if success.Valid {
 		fresh.LastSuccessAt = parseTime(success.String)
 	}
-	var total int
-	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM snapshots WHERE source_id=? AND region_id=? AND operator_id=? AND queue_key=?`, request.SourceID, region, operator, queue).Scan(&total); err != nil {
-		return delivery.BoundaryVerdict{}, fmt.Errorf("count boundary revisions: %w", err)
-	}
-	if total < len(payload.Revisions) {
-		// Live schedule evidence is missing against the frozen basis.
+	// Validate the frozen basis against the live authoritative operator
+	// observation. Authority-projected revisions are named journal-<seq> and
+	// live in the operator observation journal rather than the legacy snapshots
+	// table; stored historical revisions (such as the previous-day coverage
+	// snapshot) are still validated against snapshots below.
+	authority, authorityErr := readOperatorAuthorityAny(ctx, tx, region, operator)
+	if errors.Is(authorityErr, store.ErrUnsupportedRegionalPolicy) {
 		return delivery.BoundaryVerdict{}, nil
 	}
-	if total > len(payload.Revisions) {
-		// Newer revisions exist beyond the frozen basis; the attempt is obsolete.
+	if authorityErr != nil {
+		return delivery.BoundaryVerdict{}, fmt.Errorf("read boundary authority: %w", store.Translate(authorityErr))
+	}
+	live := make(map[int64]store.OperatorPublication)
+	if authority.Activation != nil && authority.Activation.Eligible && authority.Observation != nil &&
+		authority.Activation.SourceID == request.SourceID {
+		for _, publication := range authority.Observation.Publications {
+			if publication.Source != request.SourceID || publication.Region != region ||
+				publication.Operator != operator || publication.Queue != queue {
+				continue
+			}
+			live[publication.JournalSeq] = publication
+		}
+	}
+	frozenJournal := 0
+	for _, revision := range payload.Revisions {
+		if strings.HasPrefix(revision.ID, "journal-") {
+			frozenJournal++
+		}
+	}
+	if len(live) < frozenJournal {
+		// Live authoritative schedule evidence is missing against the frozen basis.
+		return delivery.BoundaryVerdict{}, nil
+	}
+	if len(live) > frozenJournal {
+		// Newer authoritative revisions exist beyond the frozen basis; obsolete.
 		return delivery.BoundaryVerdict{Superseded: true}, nil
 	}
 	todayUsable := false
@@ -571,14 +612,32 @@ func (g *quietBoundaryGuard) CheckBoundary(ctx context.Context, tx *sql.Tx, requ
 		var digest, state, label, fetched, first string
 		var published sql.NullString
 		var hasPublished int
-		err := tx.QueryRowContext(ctx, `SELECT canonical_digest,publication_state,date_label,fetched_at,first_observed_at,published_at,has_published_at FROM snapshots WHERE id=? AND source_id=? AND region_id=? AND operator_id=? AND queue_key=?`, revision.ID, request.SourceID, region, operator, queue).Scan(&digest, &state, &label, &fetched, &first, &published, &hasPublished)
-		if errors.Is(err, sql.ErrNoRows) {
-			// The captured revision no longer exists at the same count, so a
-			// newer revision replaced it.
-			return delivery.BoundaryVerdict{Superseded: true}, nil
-		}
-		if err != nil {
-			return delivery.BoundaryVerdict{}, fmt.Errorf("read boundary revision: %w", err)
+		if seqText, ok := strings.CutPrefix(revision.ID, "journal-"); ok {
+			seq, parseErr := strconv.ParseInt(seqText, 10, 64)
+			if parseErr != nil {
+				return delivery.BoundaryVerdict{}, fmt.Errorf("parse boundary journal revision %q: %w", revision.ID, parseErr)
+			}
+			publication, found := live[seq]
+			if !found {
+				// The captured authoritative revision no longer exists, so a
+				// newer revision replaced it.
+				return delivery.BoundaryVerdict{Superseded: true}, nil
+			}
+			digest, state, label, fetched, first = publication.Digest, publication.State, publication.DateLabel, publication.FetchedAt, publication.CreatedAt
+			published = publication.PublishedAt
+			if publication.PublishedAt.Valid {
+				hasPublished = 1
+			}
+		} else {
+			err := tx.QueryRowContext(ctx, `SELECT canonical_digest,publication_state,date_label,fetched_at,first_observed_at,published_at,has_published_at FROM snapshots WHERE id=? AND source_id=? AND region_id=? AND operator_id=? AND queue_key=?`, revision.ID, request.SourceID, region, operator, queue).Scan(&digest, &state, &label, &fetched, &first, &published, &hasPublished)
+			if errors.Is(err, sql.ErrNoRows) {
+				// The captured revision no longer exists at the same count, so a
+				// newer revision replaced it.
+				return delivery.BoundaryVerdict{Superseded: true}, nil
+			}
+			if err != nil {
+				return delivery.BoundaryVerdict{}, fmt.Errorf("read boundary revision: %w", err)
+			}
 		}
 		if digest != revision.Digest || state != string(revision.State) {
 			return delivery.BoundaryVerdict{Superseded: true}, nil

@@ -16,19 +16,23 @@ import (
 // fallbackSelectionRound builds one usable miyinvertor fallback result for
 // mykolaiv, a genuine selection change whenever the region is on official.
 func fallbackSelectionRound(now time.Time) OperatorPollRound {
-	return OperatorPollRound{Results: []OperatorResult{{
-		Region: "mykolaiv", Source: "miyinvertor", Operator: "mykolaivoblenergo",
-		Role: source.OperatorRoleFallback,
-		Snapshots: []model.Snapshot{miySnapshot("cancel-selection", "cancel-digest", now,
-			miyInterval("cancel-interval", now.Add(-time.Minute), now.Add(time.Minute)))},
-	}}}
+	return OperatorPollRound{
+		Results: []OperatorResult{{
+			Region: "mykolaiv", Source: "miyinvertor", Operator: "mykolaivoblenergo",
+			Role: source.OperatorRoleFallback,
+			Snapshots: []model.Snapshot{miySnapshot("cancel-selection", "cancel-digest", now,
+				miyInterval("cancel-interval", now.Add(-time.Minute), now.Add(time.Minute)))},
+		}},
+		Failures: []OperatorFailure{{
+			Region: "mykolaiv", Source: "official", Operator: "mykolaivoblenergo",
+			Role: source.OperatorRolePrimary, ErrorClass: "payload_incompatible",
+		}},
+	}
 }
 
 func seedOfficialMykolaiv(t *testing.T, f *pipelineFixture) {
 	t.Helper()
-	if err := f.pipe.ensureActivation(context.Background()); err != nil {
-		t.Fatalf("ensure activation: %v", err)
-	}
+	commitTestSelection(t, f.db, f.now.Now(), "mykolaiv", "mykolaivoblenergo", "official", "seed-official-mykolaiv")
 	if got := f.pipe.selectedSource("mykolaiv"); got != "official" {
 		t.Fatalf("seeded mykolaiv source = %q, want official", got)
 	}
@@ -44,7 +48,7 @@ func TestPollSelectionCancellationEmitsNothing(t *testing.T) {
 	resetBuffer(buf)
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	err := f.pipe.adoptPollSelections(ctx, fallbackSelectionRound(f.now.Now()))
+	err := adoptTestSelectionsCtx(t, f, ctx, fallbackSelectionRound(f.now.Now()))
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("cancelled adoption error = %v, want context.Canceled", err)
 	}
@@ -67,22 +71,22 @@ func TestPollSelectionCommitFailureIsClassOnly(t *testing.T) {
 	f, buf := newDiagnosticPipelineFixture(t, config.ScheduleSourceOfficialMiyinvertor, "debug")
 	seedOfficialMykolaiv(t, f)
 	var epochBefore int64
-	if err := f.db.QueryRow(`SELECT epoch FROM source_activation WHERE region_id='mykolaiv'`).Scan(&epochBefore); err != nil {
+	if err := f.db.QueryRow(`SELECT epoch FROM operator_activation WHERE region_id='mykolaiv'`).Scan(&epochBefore); err != nil {
 		t.Fatalf("read seeded epoch: %v", err)
 	}
-	if _, err := f.db.Exec(`CREATE TRIGGER selection_fail AFTER UPDATE ON source_activation
+	if _, err := f.db.Exec(`CREATE TRIGGER selection_fail AFTER UPDATE OF source_id ON operator_activation
 WHEN NEW.region_id = 'mykolaiv' BEGIN SELECT RAISE(ABORT, 'injected selection failure'); END`); err != nil {
 		t.Fatalf("create failure trigger: %v", err)
 	}
 
 	resetBuffer(buf)
-	err := f.pipe.adoptPollSelections(context.Background(), fallbackSelectionRound(f.now.Now()))
+	err := adoptTestSelections(t, f, fallbackSelectionRound(f.now.Now()))
 	if err == nil {
 		t.Fatal("adoption succeeded despite the injected activation failure")
 	}
 	var durable string
 	var epochAfter int64
-	if err := f.db.QueryRow(`SELECT source_id, epoch FROM source_activation WHERE region_id='mykolaiv'`).
+	if err := f.db.QueryRow(`SELECT source_id, epoch FROM operator_activation WHERE region_id='mykolaiv'`).
 		Scan(&durable, &epochAfter); err != nil {
 		t.Fatalf("read durable activation: %v", err)
 	}
@@ -122,7 +126,7 @@ func TestPollSelectionCommittedSwitchEmitsOneInfoRecord(t *testing.T) {
 	seedOfficialMykolaiv(t, f)
 	resetBuffer(buf)
 
-	if err := f.pipe.adoptPollSelections(context.Background(), fallbackSelectionRound(f.now.Now())); err != nil {
+	if err := adoptTestSelections(t, f, fallbackSelectionRound(f.now.Now())); err != nil {
 		t.Fatalf("adopt fallback: %v", err)
 	}
 	if records := diagnosticRecordsWithMessage(t, buf, "schedule source selection changed"); len(records) != 1 {
@@ -152,7 +156,7 @@ func TestPollSelectionCommittedSwitchEmitsOneInfoRecord(t *testing.T) {
 	}
 
 	resetBuffer(buf)
-	if err := f.pipe.adoptPollSelections(context.Background(), fallbackSelectionRound(f.now.Now())); err != nil {
+	if err := adoptTestSelections(t, f, fallbackSelectionRound(f.now.Now())); err != nil {
 		t.Fatalf("re-adopt same fallback: %v", err)
 	}
 	if records := diagnosticRecordsWithMessage(t, buf, logging.MsgSourceSwitchCommitted); len(records) != 0 {
@@ -165,47 +169,34 @@ func TestPollSelectionCommittedSwitchEmitsOneInfoRecord(t *testing.T) {
 // never repeats the raw failure text in the log.
 func TestActivationFailureEmitsOneBoundedError(t *testing.T) {
 	f, buf := newDiagnosticPipelineFixture(t, config.ScheduleSourceOfficialMiyinvertor, "debug")
-	if _, err := f.db.Exec(`CREATE TRIGGER selection_fail AFTER INSERT ON source_activation
-WHEN NEW.region_id = 'mykolaiv' BEGIN SELECT RAISE(ABORT, 'injected activation failure'); END`); err != nil {
+	if _, err := f.db.Exec(`CREATE TRIGGER selection_fail AFTER INSERT ON operator_observation_publications
+BEGIN SELECT RAISE(ABORT, 'injected activation failure'); END`); err != nil {
 		t.Fatalf("create failure trigger: %v", err)
 	}
 
 	resetBuffer(buf)
-	err := f.pipe.ensureActivation(context.Background())
+	err := adoptTestSelections(t, f, fallbackSelectionRound(f.now.Now()))
 	if err == nil {
-		t.Fatal("activation succeeded despite the injected failure")
+		t.Fatal("observation commit succeeded despite the injected failure")
 	}
-	if !strings.Contains(err.Error(), "injected activation failure") ||
-		!strings.Contains(err.Error(), "activate schedule source") {
+	if !strings.Contains(err.Error(), "injected activation failure") {
 		t.Fatalf("returned error changed: %v", err)
 	}
-	if f.pipe.activated {
-		t.Fatal("failed activation latched the pipeline as activated")
-	}
-	records := diagnosticRecordsWithMessage(t, buf, logging.MsgSourceSwitchFailed)
+	records := diagnosticRecordsWithMessage(t, buf, "selection_commit_unavailable")
 	if len(records) != 1 {
-		t.Fatalf("failed switch records = %d, want 1: %v", len(records), records)
+		t.Fatalf("unavailability records = %d, want 1: %v", len(records), records)
 	}
 	record := records[0]
-	if record["level"] != "ERROR" {
-		t.Fatalf("failed switch level = %v, want ERROR", record["level"])
-	}
-	if record["component"] != "pipeline" || record["stage"] != "activate" ||
-		record["operation"] != "switch" || record["reason"] != "source_switch" {
-		t.Fatalf("failed switch attribution = %v", record)
-	}
-	class, ok := record["error_class"].(string)
-	if !ok || class == "" || len(class) > 40 || strings.ContainsAny(class, " \t\n") {
-		t.Fatalf("failed switch error_class is not bounded: %v", record["error_class"])
-	}
-	if _, ok := record["region"]; ok {
-		t.Fatalf("failed startup switch fabricated a region: %v", record)
+	for _, key := range []string{"region", "previous_source", "source", "role", "epoch"} {
+		if _, ok := record[key]; ok {
+			t.Fatalf("unavailability record carries %q: %v", key, record)
+		}
 	}
 	if strings.Contains(buf.String(), "injected") {
-		t.Fatalf("failed switch leaked raw error text: %s", buf.String())
+		t.Fatalf("failed commit leaked raw error text: %s", buf.String())
 	}
 	if records := diagnosticRecordsWithMessage(t, buf, logging.MsgSourceSwitchCommitted); len(records) != 0 {
-		t.Fatalf("failed activation emitted committed records: %v", records)
+		t.Fatalf("failed commit emitted committed records: %v", records)
 	}
 }
 
@@ -213,14 +204,20 @@ WHEN NEW.region_id = 'mykolaiv' BEGIN SELECT RAISE(ABORT, 'injected activation f
 // no operational switch record, so startup does not report a fabricated switch.
 func TestSameTargetActivationIsQuiet(t *testing.T) {
 	f, buf := newDiagnosticPipelineFixture(t, config.ScheduleSourceMiyinvertor, "debug")
+	commitTestSelection(t, f.db, f.now.Now(), "mykolaiv", "mykolaivoblenergo", "miyinvertor", "seed-same-target")
 	resetBuffer(buf)
-	if err := f.pipe.ensureActivation(context.Background()); err != nil {
-		t.Fatalf("ensure activation: %v", err)
+	round := OperatorPollRound{Results: []OperatorResult{{
+		Region: "mykolaiv", Source: "miyinvertor", Operator: "mykolaivoblenergo", Role: source.OperatorRoleFallback,
+		Snapshots: []model.Snapshot{miySnapshot("seed-miyinvertor-mykolaiv-mykolaivoblenergo-1.1-2026-11-23", "same-target-digest", f.now.Now(),
+			miyInterval("same-target-i", f.now.Now().Add(-time.Minute), f.now.Now().Add(time.Minute)))},
+	}}}
+	if err := adoptTestSelections(t, f, round); err != nil {
+		t.Fatalf("re-adopt same source: %v", err)
 	}
 	if records := diagnosticRecordsWithMessage(t, buf, logging.MsgSourceSwitchCommitted); len(records) != 0 {
-		t.Fatalf("same-target activation emitted committed records: %v", records)
+		t.Fatalf("same-target adoption emitted committed records: %v", records)
 	}
 	if records := diagnosticRecordsWithMessage(t, buf, logging.MsgSourceSwitchFailed); len(records) != 0 {
-		t.Fatalf("same-target activation emitted failure records: %v", records)
+		t.Fatalf("same-target adoption emitted failure records: %v", records)
 	}
 }

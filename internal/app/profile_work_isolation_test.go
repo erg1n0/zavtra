@@ -19,7 +19,7 @@ import (
 // closes its digest generation; clearing the toggle later never releases that
 // backlog. Unaffected profiles keep their pending intents, deliveries, and
 // digest batches, silence never creates member-level pause evidence, and the
-// digest pause-policy boundary keeps deciding historical deadlines only.
+// digest policy does not use historical member-level pause evidence.
 
 func applyInteractiveTx(t *testing.T, f *intentFixture, change profile.InteractiveChange) {
 	t.Helper()
@@ -254,7 +254,7 @@ func TestSilenceClearedBeforeEvaluationNeverReleasesOldWork(t *testing.T) {
 	}
 }
 
-func TestScopeChangeAcrossPauseBoundaryClosesOnlyEditedDigestBatch(t *testing.T) {
+func TestScopeChangeClosesOnlyEditedDigestBatch(t *testing.T) {
 	f := newIntentFixture(t, nil)
 	ctx := context.Background()
 	work, err := f.service.CreateNamedProfile(ctx, 42, profile.Work, profile.Scope{
@@ -264,21 +264,9 @@ func TestScopeChangeAcrossPauseBoundaryClosesOnlyEditedDigestBatch(t *testing.T)
 		t.Fatalf("create work profile: %v", err)
 	}
 
-	var raw string
-	if err := f.db.QueryRow(`SELECT applied_at FROM schema_migrations WHERE version=?`, namedProfilesMigration).Scan(&raw); err != nil {
-		t.Fatalf("read migration boundary: %v", err)
-	}
-	boundary, err := time.Parse(time.RFC3339Nano, raw)
-	if err != nil {
-		t.Fatalf("parse boundary %q: %v", raw, err)
-	}
-	boundary = boundary.UTC()
-
-	// Both pending digests end after the boundary, so neither is suppressed by
-	// historical pause evidence; only the edited profile's batch may close.
-	afterBoundary := boundary.Add(time.Hour).Format(time.RFC3339)
-	insertChangeGeneration(t, f.db, f.profileID, "2026-11-17", "open", "", afterBoundary)
-	insertChangeGeneration(t, f.db, work.ID, "2026-11-17", "open", "", afterBoundary)
+	deadline := intentTestNow.Add(time.Hour).Format(time.RFC3339)
+	insertChangeGeneration(t, f.db, f.profileID, "2026-11-17", "open", "", deadline)
+	insertChangeGeneration(t, f.db, work.ID, "2026-11-17", "open", "", deadline)
 
 	homeIntent, homeDelivery := seedPrewarningWork(t, f, f.profileID, "home")
 	workIntent, workDelivery := seedPrewarningWork(t, f, work.ID, "work")
@@ -293,7 +281,7 @@ func TestScopeChangeAcrossPauseBoundaryClosesOnlyEditedDigestBatch(t *testing.T)
 		t.Fatalf("edited work batch = %s/%q, want closed/settings_off", state, reason.String)
 	}
 	if state, reason := generationState(t, f.db, f.profileID, "2026-11-17"); state != "open" || reason.Valid {
-		t.Fatalf("home batch = %s/%v, want open across the pause boundary", state, reason)
+		t.Fatalf("home batch = %s/%v, want open", state, reason)
 	}
 	for _, state := range []struct {
 		name string
@@ -314,25 +302,6 @@ func TestScopeChangeAcrossPauseBoundaryClosesOnlyEditedDigestBatch(t *testing.T)
 		}
 	}
 
-	// The boundary keeps historical pause evidence out of new digest verdicts
-	// and silence never becomes member-level pause state.
-	beforeBoundary, err := policyAsOf(ctx, f.db, 42, boundary.Add(-time.Second))
-	if err != nil {
-		t.Fatalf("policy before boundary: %v", err)
-	}
-	if beforeBoundary.PauseCovered {
-		t.Fatalf("pause covered before boundary: %+v", beforeBoundary)
-	}
-	atBoundary, err := policyAsOf(ctx, f.db, 42, boundary)
-	if err != nil {
-		t.Fatalf("policy at boundary: %v", err)
-	}
-	if !atBoundary.PauseCovered || atBoundary.PauseActive {
-		t.Fatalf("pause verdict at boundary = %+v, want covered and inactive", atBoundary)
-	}
-	if reason, suppressed := atBoundary.Suppression(); suppressed {
-		t.Fatalf("boundary deadline suppressed as %q, want eligibility decided by quiet hours", reason)
-	}
 }
 
 func TestSharedSettingWriteReevaluatesEveryProfileWithoutCancellingWork(t *testing.T) {

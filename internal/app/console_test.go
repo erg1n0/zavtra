@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"database/sql"
-	"errors"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -19,7 +18,9 @@ import (
 	"energy-mk/internal/clock"
 	"energy-mk/internal/config"
 	"energy-mk/internal/identity"
+	"energy-mk/internal/source"
 	"energy-mk/internal/store"
+	"energy-mk/internal/store/storetest"
 )
 
 type consoleFixture struct {
@@ -50,7 +51,7 @@ func newConsoleFixtureWithRefresh(t *testing.T, refresh admin.RefreshService) *c
 		AggregateRetention: 730 * 24 * time.Hour,
 		MinAggregateGroup:  5,
 	}
-	db, err := store.Open(context.Background(), cfg.DBPath)
+	db, err := storetest.Create(context.Background(), cfg.DBPath)
 	if err != nil {
 		t.Fatalf("open database: %v", err)
 	}
@@ -290,12 +291,202 @@ func TestConsoleLoginAndPages(t *testing.T) {
 	}
 }
 
+// loginPageMode reports the presentation advertised by the rendered form's
+// action. The two actions differ only by the recovery query marker.
+func loginPageMode(t *testing.T, body string) string {
+	t.Helper()
+	switch {
+	case strings.Contains(body, `action="`+admin.LoginPath+`?method=recovery"`):
+		return "recovery"
+	case strings.Contains(body, `action="`+admin.LoginPath+`"`):
+		return "login"
+	default:
+		t.Fatalf("login form action missing from response: %s", body)
+		return ""
+	}
+}
+
+func loginHasModeLink(body, target string) bool {
+	return strings.Contains(body, `href="`+target+`"`) || strings.Contains(body, `href='`+target+`'`)
+}
+
+func TestConsoleLoginPresentationModes(t *testing.T) {
+	fixture := newConsoleFixture(t)
+
+	login := fixture.do(http.MethodGet, "/admin/login", nil, "127.0.0.1:40000")
+	if login.Code != http.StatusOK {
+		t.Fatalf("GET login status = %d", login.Code)
+	}
+	if got := loginPageMode(t, login.Body.String()); got != "login" {
+		t.Fatalf("GET /admin/login mode = %q, want login", got)
+	}
+	if !loginHasModeLink(login.Body.String(), admin.LoginPath+"?method=recovery") {
+		t.Fatal("login presentation has no link to recovery mode")
+	}
+
+	recovery := fixture.do(http.MethodGet, "/admin/login?method=recovery", nil, "127.0.0.1:40000")
+	if recovery.Code != http.StatusOK {
+		t.Fatalf("GET recovery status = %d", recovery.Code)
+	}
+	if got := loginPageMode(t, recovery.Body.String()); got != "recovery" {
+		t.Fatalf("GET /admin/login?method=recovery mode = %q, want recovery", got)
+	}
+	if !loginHasModeLink(recovery.Body.String(), admin.LoginPath) {
+		t.Fatal("recovery presentation has no link back to login mode")
+	}
+
+	unknown := fixture.do(http.MethodGet, "/admin/login?method=other", nil, "127.0.0.1:40000")
+	if got := loginPageMode(t, unknown.Body.String()); got != "login" {
+		t.Fatalf("GET /admin/login?method=other mode = %q, want login", got)
+	}
+}
+
+func TestConsoleLoginRejectionKeepsModeAndDoesNotEcho(t *testing.T) {
+	const (
+		username = "unique-rejected-user"
+		password = "unique-rejected-password"
+		recovery = "99999999-aaaa-bbbb-cccc-dddddddddddd"
+	)
+	fixture := newConsoleFixture(t)
+
+	rejected := fixture.do(http.MethodPost, "/admin/login?method=recovery", url.Values{
+		"username": {username},
+		"password": {password},
+		"recovery": {recovery},
+	}, "127.0.0.1:40000")
+	if rejected.Code != http.StatusUnauthorized {
+		t.Fatalf("recovery rejection status = %d", rejected.Code)
+	}
+	body := rejected.Body.String()
+	if got := loginPageMode(t, body); got != "recovery" {
+		t.Fatalf("recovery rejection mode = %q, want recovery", got)
+	}
+	if !strings.Contains(body, loginInvalidCredentialsMessage) {
+		t.Fatalf("recovery rejection body = %q, want the generic rejection", body)
+	}
+	for _, secret := range []string{username, password, recovery} {
+		if strings.Contains(body, secret) {
+			t.Fatalf("recovery rejection echoed %q", secret)
+		}
+	}
+	if strings.Contains(body, "Збережіть одноразові коди") {
+		t.Fatal("recovery rejection disclosed enrollment codes")
+	}
+	for _, cookie := range rejected.Result().Cookies() {
+		if cookie.Name == auth.SessionCookieName {
+			t.Fatal("recovery rejection set a session cookie")
+		}
+	}
+
+	login := newConsoleFixture(t)
+	code, err := auth.TOTPCodeAt(login.secret, login.clock.Now())
+	if err != nil {
+		t.Fatalf("generate totp code: %v", err)
+	}
+	wrong := "000000"
+	if code == wrong {
+		wrong = "111111"
+	}
+	bad := login.do(http.MethodPost, "/admin/login", url.Values{
+		"username": {"operator"},
+		"password": {"a-strong-password-123"},
+		"totp":     {wrong},
+	}, "127.0.0.1:40000")
+	if bad.Code != http.StatusUnauthorized {
+		t.Fatalf("login rejection status = %d", bad.Code)
+	}
+	if got := loginPageMode(t, bad.Body.String()); got != "login" {
+		t.Fatalf("login rejection mode = %q, want login", got)
+	}
+}
+
+func TestConsoleLoginCredentialsComeFromPostOnly(t *testing.T) {
+	fixture := newConsoleFixture(t)
+	code, err := auth.TOTPCodeAt(fixture.secret, fixture.clock.Now())
+	if err != nil {
+		t.Fatalf("generate totp code: %v", err)
+	}
+	// The presentation query is never an authentication input: valid
+	// credentials placed there must not issue a session.
+	target := "/admin/login?method=recovery&username=operator&password=a-strong-password-123&totp=" + code
+	recorder := fixture.do(http.MethodPost, target, nil, "127.0.0.1:40000")
+	if recorder.Code != http.StatusUnauthorized {
+		t.Fatalf("query credentials status = %d, want %d", recorder.Code, http.StatusUnauthorized)
+	}
+	for _, cookie := range recorder.Result().Cookies() {
+		if cookie.Name == auth.SessionCookieName {
+			t.Fatal("query credentials obtained a session")
+		}
+	}
+}
+
+func TestConsoleFirstLoginShowsRecoveryCodesThenContinues(t *testing.T) {
+	fixture := newConsoleFixture(t)
+	code, err := auth.TOTPCodeAt(fixture.secret, fixture.clock.Now())
+	if err != nil {
+		t.Fatalf("generate totp code: %v", err)
+	}
+
+	first := fixture.do(http.MethodPost, "/admin/login?method=recovery", url.Values{
+		"username": {"operator"},
+		"password": {"a-strong-password-123"},
+		"totp":     {code},
+	}, "127.0.0.1:40000")
+	if first.Code != http.StatusOK {
+		t.Fatalf("first login status = %d, body = %s", first.Code, first.Body.String())
+	}
+	firstBody := first.Body.String()
+	if !strings.Contains(firstBody, "Збережіть одноразові коди") {
+		t.Fatal("first login did not display recovery codes")
+	}
+	if strings.Contains(firstBody, fixture.secret) {
+		t.Fatal("first login echoed the TOTP secret")
+	}
+	if !loginHasModeLink(firstBody, "/admin/") {
+		t.Fatal("enrollment page has no link onward to the console")
+	}
+	var enrolledCookie bool
+	for _, cookie := range first.Result().Cookies() {
+		if cookie.Name == auth.SessionCookieName {
+			enrolledCookie = true
+		}
+	}
+	if !enrolledCookie {
+		t.Fatal("first login did not set a session cookie")
+	}
+
+	// Enrollment is complete: a later TOTP step continues to the dashboard
+	// without showing the codes again.
+	fixture.clock.Advance(auth.TOTPPeriod)
+	later, err := auth.TOTPCodeAt(fixture.secret, fixture.clock.Now())
+	if err != nil {
+		t.Fatalf("generate later totp code: %v", err)
+	}
+	second := fixture.do(http.MethodPost, "/admin/login", url.Values{
+		"username": {"operator"},
+		"password": {"a-strong-password-123"},
+		"totp":     {later},
+	}, "127.0.0.1:40000")
+	if second.Code != http.StatusSeeOther {
+		t.Fatalf("second login status = %d, body = %s", second.Code, second.Body.String())
+	}
+	if strings.Contains(second.Body.String(), "Збережіть одноразові коди") {
+		t.Fatal("second login displayed recovery codes again")
+	}
+}
+
 func TestConsoleSourcesHealthShowsActiveOperatorsAndSuspension(t *testing.T) {
 	fixture := newConsoleFixture(t)
+	ctx := context.Background()
+	if err := store.ReconcileRegionalCatalogue(ctx, fixture.db, nil); err != nil {
+		t.Fatalf("seed regional catalogue: %v", err)
+	}
+	// Commit the confirmed selection first: the authority write upserts its own
+	// source-health row, which would otherwise clear the seeded suspension.
+	commitTestSelection(t, fixture.db, time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC),
+		"mykolaiv", "mykolaivoblenergo", "miyinvertor", "console-health-miy")
 	statements := []string{
-		`INSERT INTO regions(id,name) VALUES ('mykolaiv','Миколаївська область'),('dnipro','Дніпропетровська область')`,
-		`INSERT INTO source_activation(id,source_id,activated_at,epoch) VALUES (1,'miyinvertor','2026-11-23T00:00:00Z',1)`,
-		`INSERT INTO source_health(source_id,region_id,operator_id,last_success_at,consecutive_failures,error_class,
+		`INSERT OR REPLACE INTO source_health(source_id,region_id,operator_id,last_success_at,consecutive_failures,error_class,
  payload_version,declared,enabled,mapping_gaps,stale,incompatible,incompatible_count,unavailable_reason) VALUES
  ('miyinvertor','dnipro','dnem','2026-11-17T11:59:00Z',0,'','v2',1,1,'[]',0,0,0,''),
  ('miyinvertor','dnipro','tsek','2026-11-17T11:00:00Z',2,'timeout','v2',1,1,'["tsek/7.9"]',1,1,3,''),
@@ -303,7 +494,7 @@ func TestConsoleSourcesHealthShowsActiveOperatorsAndSuspension(t *testing.T) {
  ('ranok','mykolaiv','mykolaivoblenergo','2026-11-17T09:00:00Z',5,'timeout','v1',1,1,'[]',1,0,0,'')`,
 	}
 	for _, statement := range statements {
-		if _, err := fixture.db.Exec(statement); err != nil {
+		if _, err := fixture.db.ExecContext(ctx, statement); err != nil {
 			t.Fatalf("seed console health: %v", err)
 		}
 	}
@@ -326,28 +517,70 @@ func TestConsoleSourcesHealthShowsActiveOperatorsAndSuspension(t *testing.T) {
 	}
 }
 
-func TestConsoleHealthRoundTripsRoleAndCatalogueEvidence(t *testing.T) {
+func TestConsolePolicyUnconfiguredRegionsOmitControls(t *testing.T) {
 	fixture := newConsoleFixture(t)
-	statements := []string{
-		`INSERT INTO regions(id,name) VALUES ('mykolaiv','Миколаївська область')`,
-		`INSERT INTO source_activation(id,source_id,activated_at,epoch) VALUES (1,'official','2026-11-23T00:00:00Z',1)`,
-		`INSERT INTO source_health(source_id,region_id,operator_id,last_success_at,consecutive_failures,error_class,
- payload_version,declared,enabled,mapping_gaps,stale,incompatible,incompatible_count,unavailable_reason,
- source_role,fallback_reason,emergency_state,gav_state,sgav_state,
- gav_fetched_at,gav_first_observed_at,sgav_fetched_at,sgav_first_observed_at) VALUES
- ('official','mykolaiv','mykolaivoblenergo','2026-11-17T11:58:00Z',1,'timeout','v2',1,1,'["q/7.9"]',1,1,2,'unclassified_emergency',
-  'fallback','primary official unusable: source_unavailable','unknown','unknown','clear',
-  '2026-11-17T11:40:00Z','2026-11-17T10:00:00Z','2026-11-17T11:45:00Z','2026-11-17T10:30:00Z')`,
+	snapshot, err := (&consolePolicy{db: fixture.db}).Policy(context.Background())
+	if err != nil {
+		t.Fatalf("policy for unconfigured store: %v", err)
 	}
-	for _, statement := range statements {
-		if _, err := fixture.db.Exec(statement); err != nil {
-			t.Fatalf("seed console health: %v", err)
+	declared := make(map[string]bool, len(source.DefaultRegions()))
+	unsupportedDeclared := 0
+	for _, region := range source.DefaultRegions() {
+		declared[string(region.ID)] = region.Supported
+		if !region.Supported {
+			unsupportedDeclared++
 		}
 	}
+	if len(snapshot.Regions) != unsupportedDeclared {
+		t.Fatalf("regions = %d, want %d declared unsupported catalogue rows", len(snapshot.Regions), unsupportedDeclared)
+	}
+	informational := 0
+	for _, region := range snapshot.Regions {
+		wantSupported, ok := declared[region.ID]
+		if !ok {
+			t.Fatalf("undeclared policy region %q", region.ID)
+		}
+		if wantSupported {
+			t.Fatalf("unconfigured supported region %s fabricated a policy record: %+v", region.ID, region)
+		}
+		informational++
+		if region.Supported || region.Enabled || region.Revision != 0 || len(region.Operators) != 0 ||
+			region.StateKey != "unsupported" || region.State == "" {
+			t.Fatalf("unsupported region %s is not informational: %+v", region.ID, region)
+		}
+	}
+	if informational == 0 {
+		t.Fatal("no declared unsupported region was returned as informational")
+	}
+}
+
+func TestConsoleHealthRoundTripsRoleAndCatalogueEvidence(t *testing.T) {
+	fixture := newConsoleFixture(t)
 	ctx := context.Background()
+	// Real authority requires the reconciled catalogue; committing the selection
+	// also upserts the source-health row, so enrich it afterwards.
+	if err := store.ReconcileRegionalCatalogue(ctx, fixture.db, nil); err != nil {
+		t.Fatalf("seed regional catalogue: %v", err)
+	}
+	commitTestSelection(t, fixture.db, time.Date(2026, 11, 23, 0, 0, 0, 0, time.UTC),
+		"mykolaiv", "mykolaivoblenergo", "official", "console-health-official")
+	_, err := fixture.db.ExecContext(ctx, `UPDATE source_health SET
+ consecutive_failures=1, error_class='timeout', mapping_gaps='["q/7.9"]', stale=1, incompatible=1,
+ incompatible_count=2, unavailable_reason='unclassified_emergency', source_role='fallback',
+ fallback_reason='primary official unusable: source_unavailable', emergency_state='unknown',
+ gav_state='unknown', sgav_state='clear', gav_fetched_at='2026-11-17T11:40:00Z',
+ gav_first_observed_at='2026-11-17T10:00:00Z', sgav_fetched_at='2026-11-17T11:45:00Z',
+ sgav_first_observed_at='2026-11-17T10:30:00Z'
+ WHERE source_id='official' AND region_id='mykolaiv' AND operator_id='mykolaivoblenergo'`)
+	if err != nil {
+		t.Fatalf("enrich console health: %v", err)
+	}
 	snapshot, err := (&consoleHealth{db: fixture.db}).Health(ctx)
 	if err != nil {
 		t.Fatalf("read console health: %v", err)
+	}
+	if got := snapshot.ActiveByOperator["mykolaiv"]["mykolaivoblenergo"]; got != "official" {
+		t.Errorf("confirmed source for mykolaiv/mykolaivoblenergo = %q, want official", got)
 	}
 	if got := snapshot.ActiveByRegion["mykolaiv"]; got != "official" {
 		t.Errorf("active source for mykolaiv = %q, want official", got)
@@ -390,34 +623,37 @@ func TestConsoleHealthRoundTripsRoleAndCatalogueEvidence(t *testing.T) {
 
 func TestConsoleHealthResolvesRegionalActivations(t *testing.T) {
 	fixture := newConsoleFixture(t)
-	statements := []string{
-		`INSERT INTO regions(id,name) VALUES ('mykolaiv','Миколаївська область'),('dnipro','Дніпропетровська область')`,
-		`INSERT INTO source_activation(id,region_id,source_id,activated_at,epoch) VALUES
-(1,'','miyinvertor','2026-11-23T00:00:00Z',1),
-(2,'mykolaiv','official','2026-11-23T01:00:00Z',2),
-(3,'dnipro','miyinvertor','2026-11-23T02:00:00Z',2)`,
-		`INSERT INTO source_health(source_id,region_id,operator_id,last_success_at,consecutive_failures,error_class,
-payload_version,declared,enabled,mapping_gaps,stale,incompatible,incompatible_count,unavailable_reason) VALUES
-('official','mykolaiv','mykolaivoblenergo','2026-11-17T11:59:00Z',0,'','v2',1,1,'[]',0,0,0,''),
-('miyinvertor','dnipro','dnem','2026-11-17T11:59:00Z',0,'','v2',1,1,'[]',0,0,0,'')`,
+	ctx := context.Background()
+	if err := store.ReconcileRegionalCatalogue(ctx, fixture.db, nil); err != nil {
+		t.Fatalf("seed regional catalogue: %v", err)
 	}
-	for _, statement := range statements {
-		if _, err := fixture.db.Exec(statement); err != nil {
-			t.Fatalf("seed console health: %v", err)
-		}
-	}
-	snapshot, err := (&consoleHealth{db: fixture.db}).Health(context.Background())
+	commitTestSelection(t, fixture.db, time.Date(2026, 11, 23, 1, 0, 0, 0, time.UTC),
+		"mykolaiv", "mykolaivoblenergo", "official", "console-regional-official")
+	commitTestSelection(t, fixture.db, time.Date(2026, 11, 23, 2, 0, 0, 0, time.UTC),
+		"dnipro", "dnem", "miyinvertor", "console-regional-miy")
+	snapshot, err := (&consoleHealth{db: fixture.db}).Health(ctx)
 	if err != nil {
 		t.Fatalf("read console health: %v", err)
 	}
+	if got := snapshot.ActiveByOperator["mykolaiv"]["mykolaivoblenergo"]; got != "official" {
+		t.Errorf("confirmed source for mykolaiv/mykolaivoblenergo = %q, want official", got)
+	}
+	if got := snapshot.ActiveByOperator["dnipro"]["dnem"]; got != "miyinvertor" {
+		t.Errorf("confirmed source for dnipro/dnem = %q, want miyinvertor", got)
+	}
+	if _, ok := snapshot.ActiveByOperator["dnipro"]["tsek"]; ok {
+		t.Errorf("unconfirmed operator was shown as selected: %q", snapshot.ActiveByOperator["dnipro"]["tsek"])
+	}
+	// A single-operator region resolves to a shared regional value; a region
+	// with one confirmed operator stays per-operator instead of assuming one.
 	if got := snapshot.ActiveByRegion["mykolaiv"]; got != "official" {
 		t.Errorf("active source for mykolaiv = %q, want official", got)
 	}
-	if got := snapshot.ActiveByRegion["dnipro"]; got != "miyinvertor" {
-		t.Errorf("active source for dnipro = %q, want miyinvertor", got)
+	if _, ok := snapshot.ActiveByRegion["dnipro"]; ok {
+		t.Errorf("partly confirmed region was shown as active: %q", snapshot.ActiveByRegion["dnipro"])
 	}
-	if got := snapshot.ActiveByRegion["lviv"]; got != "miyinvertor" {
-		t.Errorf("legacy fallback for lviv = %q, want miyinvertor", got)
+	if _, ok := snapshot.ActiveByRegion["lviv"]; ok {
+		t.Errorf("unconfirmed region was shown as active: %q", snapshot.ActiveByRegion["lviv"])
 	}
 }
 
@@ -449,20 +685,6 @@ func TestConsoleHealthReadFailureReturnsZeroSnapshot(t *testing.T) {
 	}
 	if snapshot.ActiveByRegion != nil || len(snapshot.Sources) != 0 || len(snapshot.Regions) != 0 {
 		t.Errorf("Health returned a partial snapshot: %+v", snapshot)
-	}
-}
-
-type failingRegionActivationQuerier struct{ err error }
-
-func (q failingRegionActivationQuerier) QueryContext(context.Context, string, ...any) (*sql.Rows, error) {
-	return nil, q.err
-}
-
-func TestLoadRegionActivationQueryErrorPreservesCause(t *testing.T) {
-	sentinel := errors.New("sentinel activation read failure")
-	_, err := loadRegionActivation(context.Background(), failingRegionActivationQuerier{err: sentinel})
-	if !errors.Is(err, sentinel) {
-		t.Fatalf("loadRegionActivation error = %v, want errors.Is match for the internal cause", err)
 	}
 }
 

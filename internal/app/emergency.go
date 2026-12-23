@@ -45,6 +45,23 @@ func (s *emergencyEvidenceSource) forScope(ctx context.Context, region model.Reg
 	return s.forScopeReader(ctx, s.reader, region)
 }
 
+// emergencySourceData is the durable evidence input for one region: the
+// effective episode, its matching latest clear row, and each catalogue's
+// latest observation. The preview loads the same fields in its single
+// statement and resolves them through the shared rule below.
+type emergencySourceData struct {
+	Episode                  store.EmergencyEpisode
+	EpisodeFound             bool
+	ClearFound               bool
+	ClearEvidenceDigest      string
+	ClearGAVDigest           string
+	ClearSGAVDigest          string
+	GAVObservedAt            time.Time
+	GAVObservedFound        bool
+	SGAVObservedAt           time.Time
+	SGAVObservedFound       bool
+}
+
 // forScopeReader reads the effective evidence through the caller's own query
 // surface. The final digest pre-send check runs inside the outbox transaction
 // and must pass that transaction: the pool has a single connection, so reading
@@ -54,34 +71,77 @@ func (s *emergencyEvidenceSource) forScopeReader(ctx context.Context, reader sto
 	if region != alert.MykolaivRegion {
 		return unknown, nil
 	}
+	data := emergencySourceData{}
 	episode, found, err := store.LoadEmergencyEpisode(ctx, reader,
 		offenergy.SourceID, model.RegionID(alert.MykolaivRegion), mykolaivEmergencyOperator)
 	if err != nil {
 		return alert.EmergencyEvidence{}, fmt.Errorf("app: load emergency evidence: %w", err)
 	}
+	data.Episode, data.EpisodeFound = episode, found
 	if !found || episode.UpdatedAt.IsZero() {
 		return unknown, nil
 	}
+	if episode.State == store.EmergencyClear {
+		query := `
+SELECT gav_digest, sgav_digest FROM emergency_evidence
+WHERE source_id=? AND region_id=? AND operator_id=? AND state='clear'`
+		args := []any{string(offenergy.SourceID), string(region), string(mykolaivEmergencyOperator)}
+		if episode.EvidenceDigest != "" {
+			query += ` AND evidence_digest=?`
+			args = append(args, episode.EvidenceDigest)
+		}
+		query += ` ORDER BY seq DESC LIMIT 1`
+		var gavDigest, sgavDigest string
+		err := reader.QueryRowContext(ctx, query, args...).Scan(&gavDigest, &sgavDigest)
+		switch {
+		case errors.Is(err, sql.ErrNoRows):
+		case err != nil:
+			return alert.EmergencyEvidence{}, fmt.Errorf("app: load clear emergency evidence: %w", err)
+		default:
+			data.ClearFound = true
+			data.ClearEvidenceDigest = episode.EvidenceDigest
+			data.ClearGAVDigest, data.ClearSGAVDigest = gavDigest, sgavDigest
+			now := s.clock.Now().UTC()
+			gavObserved, found, err := s.catalogueLastObserved(ctx, reader, region, offenergy.CatalogueGAV.Label(), gavDigest)
+			if err != nil {
+				return alert.EmergencyEvidence{}, err
+			}
+			data.GAVObservedAt, data.GAVObservedFound = gavObserved, found
+			sgavObserved, found, err := s.catalogueLastObserved(ctx, reader, region, offenergy.CatalogueSGAV.Label(), sgavDigest)
+			if err != nil {
+				return alert.EmergencyEvidence{}, err
+			}
+			data.SGAVObservedAt, data.SGAVObservedFound = sgavObserved, found
+			_ = now
+		}
+	}
+	return s.resolve(region, data), nil
+}
 
-	switch episode.State {
+// resolve applies the production fail-closed evidence rules to already loaded
+// durable inputs, so live reads and the preview single-statement read share one
+// decision path.
+func (s *emergencyEvidenceSource) resolve(region model.RegionID, data emergencySourceData) alert.EmergencyEvidence {
+	unknown := alert.EmergencyEvidence{State: alert.EmergencyUnknown}
+	if region != alert.MykolaivRegion {
+		return unknown
+	}
+	if !data.EpisodeFound || data.Episode.UpdatedAt.IsZero() {
+		return unknown
+	}
+	switch data.Episode.State {
 	case store.EmergencyActive:
-		if episode.EpisodeID == "" {
-			return unknown, nil
+		if data.Episode.EpisodeID == "" {
+			return unknown
 		}
-		// A confirmed active emergency is retained until a verified clear;
-		// an expired observation cannot downgrade it to unknown.
-		return alert.EmergencyEvidence{State: alert.EmergencyActive, EpisodeID: episode.EpisodeID}, nil
+		return alert.EmergencyEvidence{State: alert.EmergencyActive, EpisodeID: data.Episode.EpisodeID}
 	case store.EmergencyClear:
-		current, err := s.clearCatalogueCurrent(ctx, reader, region, episode.EvidenceDigest)
-		if err != nil {
-			return alert.EmergencyEvidence{}, err
+		if !data.ClearFound || !s.clearCatalogueCurrent(data) {
+			return unknown
 		}
-		if !current {
-			return unknown, nil
-		}
-		return alert.EmergencyEvidence{State: alert.EmergencyClear}, nil
+		return alert.EmergencyEvidence{State: alert.EmergencyClear}
 	default:
-		return unknown, nil
+		return unknown
 	}
 }
 
@@ -91,41 +151,23 @@ func (s *emergencyEvidenceSource) forScopeReader(ctx context.Context, reader sto
 // future, or older instant is not current and never clears. Lookups are tied
 // to the episode's own evidence digest, so an older recurring combination
 // cannot borrow a newer one.
-func (s *emergencyEvidenceSource) clearCatalogueCurrent(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, evidenceDigest string) (bool, error) {
-	if s.fetchRecency <= 0 {
-		return false, nil
-	}
-	query := `
-SELECT gav_digest, sgav_digest FROM emergency_evidence
-WHERE source_id=? AND region_id=? AND operator_id=? AND state='clear'`
-	args := []any{string(offenergy.SourceID), string(region), string(mykolaivEmergencyOperator)}
-	if evidenceDigest != "" {
-		query += ` AND evidence_digest=?`
-		args = append(args, evidenceDigest)
-	}
-	query += ` ORDER BY seq DESC LIMIT 1`
-	var gavDigest, sgavDigest string
-	err := reader.QueryRowContext(ctx, query, args...).Scan(&gavDigest, &sgavDigest)
-	if errors.Is(err, sql.ErrNoRows) {
-		return false, nil
-	}
-	if err != nil {
-		return false, fmt.Errorf("app: load clear emergency evidence: %w", err)
+func (s *emergencyEvidenceSource) clearCatalogueCurrent(data emergencySourceData) bool {
+	if s.fetchRecency <= 0 || !data.ClearFound {
+		return false
 	}
 	now := s.clock.Now().UTC()
-	for _, catalogue := range []struct{ kind, digest string }{
-		{kind: offenergy.CatalogueGAV.Label(), digest: gavDigest},
-		{kind: offenergy.CatalogueSGAV.Label(), digest: sgavDigest},
+	for _, catalogue := range []struct {
+		observed time.Time
+		found    bool
+	}{
+		{observed: data.GAVObservedAt, found: data.GAVObservedFound},
+		{observed: data.SGAVObservedAt, found: data.SGAVObservedFound},
 	} {
-		observed, found, err := s.catalogueLastObserved(ctx, reader, region, catalogue.kind, catalogue.digest)
-		if err != nil {
-			return false, err
-		}
-		if !found || observed.IsZero() || observed.After(now) || now.Sub(observed) > s.fetchRecency {
-			return false, nil
+		if !catalogue.found || catalogue.observed.IsZero() || catalogue.observed.After(now) || now.Sub(catalogue.observed) > s.fetchRecency {
+			return false
 		}
 	}
-	return true, nil
+	return true
 }
 
 func (s *emergencyEvidenceSource) catalogueLastObserved(ctx context.Context, reader store.EmergencyEpisodeReader, region model.RegionID, kind, digest string) (time.Time, bool, error) {

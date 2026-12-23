@@ -171,7 +171,7 @@ func runPreview(ctx context.Context, args []string, getenv func(string) string, 
 
 	ro, err := store.OpenReadOnly(ctx, cfg.DBPath)
 	if err != nil {
-		fmt.Fprintln(stderr, "adminctl: cannot open read-only database")
+		reportOpenFailure(stderr, err)
 		return 1
 	}
 	defer closeDatabase(ro, deps, stderr, "read-only database")

@@ -43,6 +43,7 @@ var (
 	deliveryCancellationReasons = setOf(
 		"recipient_missing", "deletion_requested", "stale_schedule",
 		"cancelled_at_dispatch", "scope_changed", "boundary_superseded",
+		"prewindow_retired",
 		"digest_superseded", "publication_superseded", "publication_unavailable",
 		"source_epoch_changed", "source_switch", "unusable_schedule",
 		"incompatible_source", "unknown_applicability", "missing_fetch",

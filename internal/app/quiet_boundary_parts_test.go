@@ -34,10 +34,7 @@ func boundaryPartFixture(t *testing.T) (*pipelineFixture, []store.FrozenIntent) 
 	if err := f.pipe.PollRound(ctx); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := f.db.ExecContext(ctx, `UPDATE profiles SET dnd_start='07:25',dnd_end='08:25' WHERE id='profile-4242'`); err != nil {
-		t.Fatal(err)
-	}
-	if err := f.pipe.ensureActivation(ctx); err != nil {
+	if _, err := f.db.ExecContext(ctx, `UPDATE profiles SET dnd_start='06:15',dnd_end='07:15' WHERE id='profile-4242'`); err != nil {
 		t.Fatal(err)
 	}
 	profiles, err := (&alertProfiles{db: f.db}).ActiveProfiles(ctx)
@@ -45,12 +42,12 @@ func boundaryPartFixture(t *testing.T) (*pipelineFixture, []store.FrozenIntent) 
 		t.Fatalf("profiles=%v err=%v", profiles, err)
 	}
 	profiles[0].Source = f.pipe.source
-	start := time.Date(2026, 11, 23, 5, 25, 0, 0, time.UTC)
-	view := alert.BoundaryView{Profile: profiles[0], Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-23", Pre: true}
+	start := time.Date(2026, 11, 23, 4, 15, 0, 0, time.UTC)
+	view := alert.BoundaryView{Profile: profiles[0], Start: start, End: start.Add(time.Hour), DateLabel: "2026-11-23", Pre: false}
 	if err := (&quietBoundaryMaterializer{pipeline: f.pipe, pacer: immediatePacer{}}).Materialize(ctx, view); err != nil {
 		t.Fatal(err)
 	}
-	group := fmt.Sprintf("quiet|%s|pre|%s|%s", profiles[0].ID, start.Format(time.RFC3339Nano), view.DateLabel)
+	group := fmt.Sprintf("quiet|%s|end|%s|%s", profiles[0].ID, start.Format(time.RFC3339Nano), view.DateLabel)
 	parts, found, err := store.LoadFrozenIntents(ctx, f.db, group)
 	if err != nil || !found || len(parts) != 1 {
 		t.Fatalf("load source part: %v found=%v err=%v", parts, found, err)
@@ -231,7 +228,7 @@ func TestBoundaryQuietChangeDuringPacingCancelsClaimAndRemainder(t *testing.T) {
 		if _, err := service.SetQuietHours(ctx, 4242, &window); err != nil {
 			t.Fatal(err)
 		}
-		window, err = profile.ParseQuietHours("07:25", "08:25")
+		window, err = profile.ParseQuietHours("06:15", "07:15")
 		if err != nil {
 			t.Fatal(err)
 		}
