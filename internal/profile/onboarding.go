@@ -21,57 +21,71 @@ func (s *Service) Start(ctx context.Context, contact Contact) (OnboardingView, e
 
 // View returns the current onboarding or configuration state.
 func (s *Service) View(ctx context.Context, userID identity.UserID) (OnboardingView, error) {
+	view, _, err := s.onboardingView(ctx, userID, true)
+	return view, err
+}
+
+// ReadOnlyView returns the current onboarding or configuration state without
+// executing any write. writeRequired reports whether View would clear, apply,
+// or save the setup draft for this state.
+func (s *Service) ReadOnlyView(ctx context.Context, userID identity.UserID) (OnboardingView, bool, error) {
+	return s.onboardingView(ctx, userID, false)
+}
+
+func (s *Service) onboardingView(ctx context.Context, userID identity.UserID, persist bool) (OnboardingView, bool, error) {
 	user, err := s.User(ctx, userID)
 	if err != nil {
-		return OnboardingView{}, err
+		return OnboardingView{}, false, err
 	}
 	view := OnboardingView{User: user}
 	regions, err := s.EnabledRegions(ctx)
 	if err != nil {
-		return OnboardingView{}, err
+		return OnboardingView{}, false, err
 	}
 	view.Regions = regions
 
 	active, err := s.ActiveProfile(ctx, userID)
 	if err != nil && !errors.Is(err, apperr.ErrNotFound) {
-		return OnboardingView{}, err
+		return OnboardingView{}, false, err
 	}
 	if err == nil {
 		view.Profile = &active
 		view.Step = StepComplete
 		view.Draft, err = s.loadDraft(ctx, userID)
 		if err != nil {
-			return OnboardingView{}, err
+			return OnboardingView{}, false, err
 		}
 		view.Localities, err = s.Localities(ctx, active.Region)
 		if err != nil {
-			return OnboardingView{}, err
+			return OnboardingView{}, false, err
 		}
 		view.LookupSupported = s.LookupSupported(active.Region)
-		return view, nil
+		return view, false, nil
 	}
 
 	draft, err := s.loadDraft(ctx, userID)
 	if err != nil {
-		return OnboardingView{}, err
+		return OnboardingView{}, false, err
 	}
 	view.Draft = draft
 	if draft.Region == "" {
 		view.Step = StepNew
-		return view, nil
+		return view, false, nil
 	}
 	if _, err := s.enabledRegion(ctx, draft.Region); err != nil {
 		// A previously selected region is no longer enabled.
-		if clearErr := s.clearDraft(ctx, userID); clearErr != nil {
-			return OnboardingView{}, clearErr
+		if persist {
+			if clearErr := s.clearDraft(ctx, userID); clearErr != nil {
+				return OnboardingView{}, false, clearErr
+			}
 		}
 		view.Draft = Draft{}
 		view.Step = StepNew
-		return view, nil
+		return view, true, nil
 	}
 	operators, err := s.Operators(ctx, draft.Region)
 	if err != nil {
-		return OnboardingView{}, err
+		return OnboardingView{}, false, err
 	}
 	view.Operators = operators
 	switch {
@@ -81,32 +95,45 @@ func (s *Service) View(ctx context.Context, userID identity.UserID) (OnboardingV
 		view.Step = StepOperator
 	default:
 		if draft.Operator == "" {
-			if err := s.applyOperator(ctx, userID, operators[0].ID, &view); err != nil {
-				return OnboardingView{}, err
-			}
-		} else {
-			exists, err := s.operatorExists(ctx, draft.Region, draft.Operator)
-			if err != nil {
-				return OnboardingView{}, err
-			}
-			if !exists {
-				draft.Operator = ""
-				if err := s.saveDraft(ctx, userID, draft); err != nil {
-					return OnboardingView{}, err
+			if persist {
+				if err := s.applyOperator(ctx, userID, operators[0].ID, &view); err != nil {
+					return OnboardingView{}, false, err
 				}
+			} else {
+				draft.Operator = operators[0].ID
 				view.Draft = draft
-				view.Step = StepOperator
-				return view, nil
+				queues, err := s.Queues(ctx, draft.Region, draft.Operator)
+				if err != nil {
+					return OnboardingView{}, false, err
+				}
+				view.Queues = queues
+				view.Step = StepQueue
 			}
-			queues, err := s.Queues(ctx, draft.Region, draft.Operator)
-			if err != nil {
-				return OnboardingView{}, err
-			}
-			view.Queues = queues
-			view.Step = StepQueue
+			return view, true, nil
 		}
+		exists, err := s.operatorExists(ctx, draft.Region, draft.Operator)
+		if err != nil {
+			return OnboardingView{}, false, err
+		}
+		if !exists {
+			draft.Operator = ""
+			if persist {
+				if err := s.saveDraft(ctx, userID, draft); err != nil {
+					return OnboardingView{}, false, err
+				}
+			}
+			view.Draft = draft
+			view.Step = StepOperator
+			return view, true, nil
+		}
+		queues, err := s.Queues(ctx, draft.Region, draft.Operator)
+		if err != nil {
+			return OnboardingView{}, false, err
+		}
+		view.Queues = queues
+		view.Step = StepQueue
 	}
-	return view, nil
+	return view, false, nil
 }
 
 func (s *Service) applyOperator(ctx context.Context, userID identity.UserID, operator model.OperatorID, view *OnboardingView) error {
