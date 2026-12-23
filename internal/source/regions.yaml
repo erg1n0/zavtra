@@ -1,0 +1,178 @@
+version: 1
+regions:
+  - id: vinnytsia
+    name: Вінницька область
+    supported: false
+    enabled: false
+    operators: []
+  - id: volyn
+    name: Волинська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: dnipro
+    name: Дніпропетровська область
+    supported: true
+    enabled: true
+    operators:
+      - id: dnem
+        name: ДнЕМ (ДТЕК)
+        source_name: ДнЕМ (ДТЕК)
+        queue_catalogue:
+          mode: dynamic
+          rule: dnem-exact
+        bindings:
+          - source: miyinvertor
+            slug: dnipro
+        schedule_providers: [miyinvertor]
+        emergency_authorities: []
+      - id: tsek
+        name: ЦЕК
+        source_name: ЦЕК
+        queue_catalogue:
+          mode: static
+          keys: ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"]
+        bindings:
+          - source: miyinvertor
+            slug: dnipro-cek
+        schedule_providers: [miyinvertor]
+        emergency_authorities: []
+  - id: donetsk
+    name: Донецька область
+    supported: false
+    enabled: false
+    operators: []
+  - id: zhytomyr
+    name: Житомирська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: zakarpattia
+    name: Закарпатська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: zaporizhzhia
+    name: Запорізька область
+    supported: false
+    enabled: false
+    operators: []
+  - id: ivano-frankivsk
+    name: Івано-Франківська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: kyiv-oblast
+    name: Київська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: kirovohrad
+    name: Кіровоградська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: luhansk
+    name: Луганська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: lviv
+    name: Львівська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: mykolaiv
+    name: Миколаївська область
+    supported: true
+    enabled: true
+    operators:
+      - id: mykolaivoblenergo
+        name: Миколаївобленерго
+        source_name: Миколаївобленерго
+        queue_catalogue:
+          mode: static
+          keys: ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"]
+        bindings:
+          - source: official
+            slug: mykolaivoblenergo
+          - source: miyinvertor
+            slug: mykolaiv
+        schedule_providers: [official, miyinvertor]
+        emergency_authorities: [official]
+  - id: odesa
+    name: Одеська область
+    supported: true
+    enabled: true
+    operators:
+      - id: dtek-odesa
+        name: ДТЕК Одеські електромережі
+        source_name: ДТЕК Одеські електромережі
+        queue_catalogue:
+          mode: static
+          keys: ["1.1", "1.2", "2.1", "2.2", "3.1", "3.2", "4.1", "4.2", "5.1", "5.2", "6.1", "6.2"]
+        bindings:
+          - source: miyinvertor
+            slug: odesa
+        schedule_providers: [miyinvertor]
+        emergency_authorities: []
+  - id: poltava
+    name: Полтавська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: rivne
+    name: Рівненська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: sumy
+    name: Сумська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: ternopil
+    name: Тернопільська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: kharkiv
+    name: Харківська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: kherson
+    name: Херсонська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: khmelnytskyi
+    name: Хмельницька область
+    supported: false
+    enabled: false
+    operators: []
+  - id: cherkasy
+    name: Черкаська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: chernivtsi
+    name: Чернівецька область
+    supported: false
+    enabled: false
+    operators: []
+  - id: chernihiv
+    name: Чернігівська область
+    supported: false
+    enabled: false
+    operators: []
+  - id: kyiv
+    name: Київ
+    supported: false
+    enabled: false
+    operators: []
+  - id: crimea
+    name: Автономна Республіка Крим
+    supported: false
+    enabled: false
+    operators: []

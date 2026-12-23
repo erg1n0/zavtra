@@ -59,6 +59,9 @@ const (
 	// DaySegmentPowerGap marks a gap between scheduled outages. It describes
 	// published schedule coverage only, never measured supply.
 	DaySegmentPowerGap DaySegmentKind = "power_gap"
+	// DaySegmentUnknown marks an explicit unknown or clearance-only coverage
+	// period. It never represents green, definite, possible or all-clear state.
+	DaySegmentUnknown DaySegmentKind = "unknown"
 )
 
 // DaySegment is one chronological entry in a resolved day view. Certainty is
@@ -73,6 +76,9 @@ type DaySegment struct {
 	Certainty  model.Certainty
 	Position   Position
 	Snapshot   model.SnapshotRef
+	// CoverageKind carries the originating explicit coverage atom kind when the
+	// segment comes from unknown or clearance coverage; otherwise empty.
+	CoverageKind model.CoverageKind
 }
 
 // DayView is the resolved schedule for one queue and one literal Kyiv date
@@ -94,7 +100,13 @@ type DayView struct {
 	// means no snapshot supplied the view.
 	Snapshot           model.SnapshotRef
 	PreviousDayCovered bool
-	Segments           []DaySegment
+	// ExplicitCoverage reports that the selected snapshot carried an explicit
+	// coverage partition. CoverageUnknown reports that the conclusion touches
+	// unknown or clearance-only coverage, forbidding all-clear and day-level
+	// summary claims.
+	ExplicitCoverage bool
+	CoverageUnknown  bool
+	Segments         []DaySegment
 }
 
 // NowView is the resolved current and next schedule state for one queue.
@@ -116,6 +128,10 @@ type NowView struct {
 	// Snapshot is the identity of today's snapshot; the zero value means no
 	// today snapshot supplied the view.
 	Snapshot        model.SnapshotRef
+	// ExplicitCoverage and CoverageUnknown mirror DayView's coverage state for
+	// the current-state conclusion.
+	ExplicitCoverage bool
+	CoverageUnknown  bool
 	Current         *IntervalView
 	PossibleCurrent *IntervalView
 	// ClearCovered reports that a current power-gap segment covers the
@@ -238,6 +254,8 @@ func (r *Resolver) Current(snapshots []model.Snapshot, queue model.QueueKey) Now
 		Stale:              day.Stale,
 		UnavailableReason:  day.UnavailableReason,
 		PreviousDayCovered: day.PreviousDayCovered,
+		ExplicitCoverage:   day.ExplicitCoverage,
+		CoverageUnknown:    day.CoverageUnknown,
 		Snapshot:           day.Snapshot,
 	}
 	for _, entry := range timeline {
@@ -277,14 +295,33 @@ func (r *Resolver) resolveDay(snapshots []model.Snapshot, queue model.QueueKey, 
 		view.Snapshot = snap.Ref()
 	}
 	state, stale := resolvedState(snap, ok)
+	cov, explicit, covValid := effectiveCoverage(snap)
+	view.ExplicitCoverage = explicit
+	if explicit {
+		if !covValid {
+			state, stale = model.StateUnknown, false
+			view.CoverageUnknown = true
+		} else if state == model.StateNoScheduledOutages {
+			// Explicit coverage has no known all-clear atom; clearance-only
+			// evidence never becomes no_scheduled_outages.
+			state = model.StateUnknown
+			view.CoverageUnknown = true
+		} else {
+			view.CoverageUnknown = cov.HasUnknownOrClearance()
+		}
+	}
 	view.State = state
 	view.Stale = stale
+	if explicit && !covValid {
+		return view, nil
+	}
 
 	// Coverage of the previous Kyiv day is projected before the state early
 	// return so published-empty and unpublished days still distinguish a
-	// trustworthy previous day from a missing or unusable one.
+	// trustworthy previous day from a missing or unusable one. The previous
+	// day is selected only from the same source as the selected today snapshot.
 	previousSnap, previousScheduled, previousTrusted := r.previousDay(func(label string) (model.Snapshot, bool) {
-		return latestFor(snapshots, queue, label)
+		return latestForSource(snapshots, queue, label, snap.Source)
 	}, label)
 	view.PreviousDayCovered = previousTrusted
 
@@ -298,15 +335,25 @@ func (r *Resolver) resolveDay(snapshots []model.Snapshot, queue model.QueueKey, 
 
 	dayStart := r.midnight(label)
 	dayEnd := r.midnight(r.shiftLabel(label, 1))
-
 	var selected []model.Interval
 	if state == model.StateScheduled {
 		selected = overlappingIntervals(snap.Intervals, dayStart, dayEnd)
 	}
+	if explicit {
+		selected = filterVerifiedIntervals(selected, cov, dayStart, dayEnd, r.kyiv)
+	}
 	var crossing []model.Interval
 	if previousScheduled {
+		prevCov, prevExplicit, prevValid := effectiveCoverage(previousSnap)
+		prevStart := r.midnight(r.shiftLabel(label, -1))
+		prevEnd := dayStart
 		for _, iv := range previousSnap.Intervals {
 			if !iv.Start.After(dayStart) && iv.End.After(dayStart) {
+				if prevExplicit {
+					if !prevValid || !intervalSupported(iv, prevCov, prevStart, prevEnd, r.kyiv) {
+						continue
+					}
+				}
 				crossing = append(crossing, iv)
 			}
 		}
@@ -315,16 +362,28 @@ func (r *Resolver) resolveDay(snapshots []model.Snapshot, queue model.QueueKey, 
 	// A published-empty day without a crossing keeps no timeline: the green
 	// complement of an empty union would claim the whole day, which the
 	// renderer owns as the explicit no-outage sentence instead.
-	if state != model.StateScheduled && len(crossing) == 0 {
+	if !explicit && state != model.StateScheduled && len(crossing) == 0 {
+		return view, nil
+	}
+	if explicit && len(selected) == 0 && len(crossing) == 0 {
+		// No verified interval survives the explicit partition; fail closed to
+		// unknown rather than fabricate a clear or outage claim.
+		state = model.StateUnknown
+		view.State = state
+		view.CoverageUnknown = true
 		return view, nil
 	}
 
 	timeline := outageSegments(selected, now, r.kyiv, snap.Ref())
 	timeline = append(timeline, outageSegments(crossing, now, r.kyiv, previousSnap.Ref())...)
-	union := make([]model.Interval, 0, len(selected)+len(crossing))
-	union = append(union, selected...)
-	union = append(union, crossing...)
-	timeline = append(timeline, gapSegments(union, dayStart, dayEnd, now, r.kyiv, previousTrusted, snap.Ref())...)
+	if explicit {
+		timeline = append(timeline, unknownSegments(cov, dayStart, now, r.kyiv, snap.Ref())...)
+	} else {
+		union := make([]model.Interval, 0, len(selected)+len(crossing))
+		union = append(union, selected...)
+		union = append(union, crossing...)
+		timeline = append(timeline, gapSegments(union, dayStart, dayEnd, now, r.kyiv, previousTrusted, snap.Ref())...)
+	}
 	sortTimeline(timeline)
 	view.Segments = make([]DaySegment, 0, len(timeline))
 	for _, entry := range timeline {
@@ -340,8 +399,25 @@ func (r *Resolver) resolveDay(snapshots []model.Snapshot, queue model.QueueKey, 
 func (r *Resolver) previousDay(selectSnapshot func(label string) (model.Snapshot, bool), label string) (previous model.Snapshot, scheduled bool, covered bool) {
 	previousSnap, previousOK := selectSnapshot(r.shiftLabel(label, -1))
 	previousState, _ := resolvedState(previousSnap, previousOK)
+	if previousOK {
+		if cov, explicit, valid := effectiveCoverage(previousSnap); explicit {
+			if !valid {
+				return previousSnap, false, false
+			}
+			if cov.HasUnknownOrClearance() {
+				covered = false
+			}
+		}
+	}
 	scheduled = previousState == model.StateScheduled
 	covered = scheduled || previousState == model.StateNoScheduledOutages
+	if previousOK {
+		if cov, explicit, valid := effectiveCoverage(previousSnap); explicit {
+			if !valid || cov.HasUnknownOrClearance() || previousState == model.StateNoScheduledOutages {
+				covered = false
+			}
+		}
+	}
 	return previousSnap, scheduled, covered
 }
 
@@ -373,14 +449,30 @@ func (r *Resolver) nowSelected(selectSnapshot func(label string) (model.Snapshot
 		view.Snapshot = todaySnap.Ref()
 	}
 	state, stale := resolvedState(todaySnap, todayOK)
+	cov, explicit, covValid := effectiveCoverage(todaySnap)
+	view.ExplicitCoverage = explicit
+	if explicit {
+		if !covValid {
+			state, stale = model.StateUnknown, false
+			view.CoverageUnknown = true
+		} else if state == model.StateNoScheduledOutages {
+			state = model.StateUnknown
+			view.CoverageUnknown = true
+		} else {
+			view.CoverageUnknown = cov.HasUnknownOrClearance()
+		}
+	}
 	view.State = state
 	view.Stale = stale
+	if explicit && !covValid {
+		return view
+	}
 
-	// Coverage of the previous Kyiv day is projected from the snapshots already
-	// loaded: only a trustworthy publication (fresh with usable intervals or an
-	// explicit no-outage day) counts. It is computed before any early return so
-	// callers can tell a missing previous day from a genuinely clear one.
-	previousSnap, previousScheduled, previousCovered := r.previousDay(selectSnapshot, label)
+	// Coverage of the previous Kyiv day is projected from the same selected
+	// source already loaded, so another source can never fill yesterday.
+	previousSnap, previousScheduled, previousCovered := r.previousDay(func(label string) (model.Snapshot, bool) {
+		return latestForSource(r.snapshotsForSelection(selectSnapshot, label), queue, label, todaySnap.Source)
+	}, label)
 	view.PreviousDayCovered = previousCovered
 
 	// Unknown or stale today data means no current or upcoming schedule is
@@ -392,15 +484,38 @@ func (r *Resolver) nowSelected(selectSnapshot func(label string) (model.Snapshot
 	var todayIntervals []model.Interval
 	if state == model.StateScheduled {
 		todayIntervals = todaySnap.Intervals
+		if explicit {
+			dayStart := r.midnight(label)
+			dayEnd := r.midnight(r.shiftLabel(label, 1))
+			todayIntervals = filterVerifiedIntervals(overlappingIntervals(todayIntervals, dayStart, dayEnd), cov, dayStart, dayEnd, r.kyiv)
+		}
 	}
 
-	// An interval labelled yesterday can still be running after Kyiv midnight.
+	// An interval labelled yesterday can still be running after Kyiv midnight,
+	// but only from the same selected source and verified by its coverage.
+	var previousIntervals []model.Interval
+	if previousScheduled {
+		prevCov, prevExplicit, prevValid := effectiveCoverage(previousSnap)
+		prevStart := r.midnight(r.shiftLabel(label, -1))
+		prevEnd := r.midnight(label)
+		for _, iv := range previousSnap.Intervals {
+			if !iv.Start.After(prevEnd) && iv.End.After(prevEnd) {
+				if prevExplicit {
+					if !prevValid || !intervalSupported(iv, prevCov, prevStart, prevEnd, r.kyiv) {
+						continue
+					}
+				}
+				previousIntervals = append(previousIntervals, iv)
+			}
+		}
+	}
+
 	var currentPool []IntervalView
-	if state == model.StateScheduled {
+	if len(todayIntervals) > 0 {
 		currentPool = append(currentPool, renderIntervals(todayIntervals, now, r.kyiv, todaySnap.Ref())...)
 	}
-	if previousScheduled {
-		currentPool = append(currentPool, renderIntervals(previousSnap.Intervals, now, r.kyiv, previousSnap.Ref())...)
+	if len(previousIntervals) > 0 {
+		currentPool = append(currentPool, renderIntervals(previousIntervals, now, r.kyiv, previousSnap.Ref())...)
 	}
 
 	view.Current = firstWhere(currentPool, func(v IntervalView) bool {
@@ -413,6 +528,9 @@ func (r *Resolver) nowSelected(selectSnapshot func(label string) (model.Snapshot
 	upcoming := renderIntervals(todayIntervals, now, r.kyiv, todaySnap.Ref())
 	view.Next = earliestStarting(upcoming, now, false)
 	view.NextPossible = earliestStarting(upcoming, now, true)
+	if explicit && view.Current == nil && view.PossibleCurrent == nil && !view.CoverageUnknown {
+		view.CoverageUnknown = true
+	}
 	return view
 }
 
@@ -723,4 +841,131 @@ func earliestStarting(views []IntervalView, now time.Time, possible bool) *Inter
 		}
 	}
 	return best
+}
+
+// effectiveCoverage classifies explicit coverage for one snapshot. explicit is
+// true for Svitlo snapshots and any snapshot carrying a coverage partition;
+// valid is false when required coverage is missing or malformed.
+func effectiveCoverage(snap model.Snapshot) (cov *model.Coverage, explicit bool, valid bool) {
+	if snap.Source == model.SourceID("svitlo") {
+		if snap.Coverage == nil || snap.Coverage.Validate() != nil {
+			return nil, true, false
+		}
+		return snap.Coverage, true, true
+	}
+	if snap.Coverage != nil {
+		if snap.Coverage.Validate() != nil {
+			return nil, true, false
+		}
+		return snap.Coverage, true, true
+	}
+	return nil, false, true
+}
+
+func latestForSource(snapshots []model.Snapshot, queue model.QueueKey, label string, source model.SourceID) (model.Snapshot, bool) {
+	if source == "" {
+		return latestFor(snapshots, queue, label)
+	}
+	var best model.Snapshot
+	found := false
+	for _, snap := range snapshots {
+		if snap.Queue != queue || snap.DateLabel != label || snap.Source != source {
+			continue
+		}
+		if !found || newer(snap, best) {
+			best, found = snap, true
+		}
+	}
+	return best, found
+}
+
+// snapshotsForSelection returns the already-loaded snapshots for a label from
+// a selection function, then the same source restriction is applied by the
+// caller. This keeps previous-day selection on the selected source only.
+func (r *Resolver) snapshotsForSelection(selectSnapshot func(label string) (model.Snapshot, bool), label string) []model.Snapshot {
+	if snap, ok := selectSnapshot(label); ok {
+		return []model.Snapshot{snap}
+	}
+	return nil
+}
+
+func localMinute(dayStart, t time.Time, kyiv *time.Location) (int, bool) {
+	if dayStart.IsZero() {
+		return 0, false
+	}
+	start := dayStart.In(kyiv)
+	next := time.Date(start.Year(), start.Month(), start.Day()+1, 0, 0, 0, 0, kyiv)
+	at := t.In(kyiv)
+	if at.Before(start) {
+		return 0, false
+	}
+	if !at.Before(next) {
+		if at.Equal(next) {
+			return 1440, true
+		}
+		return 0, false
+	}
+	return at.Hour()*60 + at.Minute(), true
+}
+
+func intervalSupported(iv model.Interval, cov *model.Coverage, dayStart, dayEnd time.Time, kyiv *time.Location) bool {
+	if cov == nil {
+		return false
+	}
+	start, ok := localMinute(dayStart, iv.Start, kyiv)
+	if !ok {
+		if iv.Start.Before(dayStart) {
+			start = 0
+		} else {
+			return false
+		}
+	}
+	end, ok := localMinute(dayStart, iv.End, kyiv)
+	if !ok {
+		if !iv.End.Before(dayEnd) {
+			end = 1440
+		} else {
+			return false
+		}
+	}
+	if !iv.End.After(dayStart) || !iv.Start.Before(dayEnd) {
+		return false
+	}
+	if start < 0 {
+		start = 0
+	}
+	if end > 1440 {
+		end = 1440
+	}
+	return cov.SupportsInterval(iv.Certainty, start, end)
+}
+
+func filterVerifiedIntervals(intervals []model.Interval, cov *model.Coverage, dayStart, dayEnd time.Time, kyiv *time.Location) []model.Interval {
+	kept := make([]model.Interval, 0, len(intervals))
+	for _, iv := range intervals {
+		if intervalSupported(iv, cov, dayStart, dayEnd, kyiv) {
+			kept = append(kept, iv)
+		}
+	}
+	return kept
+}
+
+func unknownSegments(cov *model.Coverage, dayStart time.Time, now time.Time, kyiv *time.Location, ref model.SnapshotRef) []timedSegment {
+	if cov == nil {
+		return nil
+	}
+	segments := make([]timedSegment, 0)
+	base := dayStart.In(kyiv)
+	atMinute := func(minute int) time.Time {
+		return time.Date(base.Year(), base.Month(), base.Day(), 0, minute, 0, 0, kyiv)
+	}
+	for _, atom := range cov.Atoms {
+		if atom.Kind != model.CoverageUnknown && atom.Kind != model.CoverageClearance {
+			continue
+		}
+		seg := newTimedSegment(DaySegmentUnknown, "", atMinute(atom.StartMinute), atMinute(atom.EndMinute), now, kyiv, ref)
+		seg.segment.CoverageKind = atom.Kind
+		segments = append(segments, seg)
+	}
+	return segments
 }

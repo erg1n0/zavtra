@@ -99,8 +99,8 @@ func WithLogger(log *slog.Logger) Option {
 // Client is the narrow, operator-isolated reader of the five observed public
 // endpoints. It implements source.OperatorSource and issues bounded, idempotent
 // GETs: one retry for a transport error or 5xx, never for a 4xx, parse
-// failure, oversized body, or cancellation, and it never follows another
-// source.
+// failure, oversized body, or cancellation, and it follows redirects only
+// within its configured origin.
 type Client struct {
 	baseURL      string
 	httpClient   *http.Client
@@ -129,6 +129,22 @@ func NewClient(baseURL string, options ...Option) (*Client, error) {
 	for _, option := range options {
 		option(client)
 	}
+	httpClient := *client.httpClient
+	previousCheck := httpClient.CheckRedirect
+	origin := parsed.Scheme + "://" + parsed.Host
+	httpClient.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("%w: too many redirects", apperr.ErrSourceUnavailable)
+		}
+		if request.URL.Scheme+"://"+request.URL.Host != origin {
+			return fmt.Errorf("%w: redirect outside configured origin", apperr.ErrSourceUnavailable)
+		}
+		if previousCheck != nil {
+			return previousCheck(request, via)
+		}
+		return nil
+	}
+	client.httpClient = &httpClient
 	return client, nil
 }
 
@@ -173,6 +189,19 @@ func (c *Client) Fetch(ctx context.Context, request source.FetchRequest) ([]sour
 	return []source.OperatorFetch{outcome}, nil
 }
 
+// FetchOperator fetches the single approved schedule route for the official
+// operator. Any other endpoint, region, or operator is rejected before any
+// request is issued.
+func (c *Client) FetchOperator(ctx context.Context, request source.OperatorEndpointRequest) ([]source.OperatorFetch, error) {
+	if request.Kind != source.CapabilitySchedules {
+		return nil, fmt.Errorf("%w: official source does not provide %q", apperr.ErrRegionUnsupported, request.Kind)
+	}
+	if request.Region != Region || request.Operator != Operator || request.Endpoint != "gpv" {
+		return nil, fmt.Errorf("%w: official route %s does not belong to %s/%s", apperr.ErrRegionUnsupported, request.Endpoint, request.Region, request.Operator)
+	}
+	return c.Fetch(ctx, source.FetchRequest{Region: request.Region, Kind: request.Kind})
+}
+
 // PartialBundleError carries independently fetched catalogue evidence even
 // when a required schedule endpoint failed the same round.
 type PartialBundleError struct {
@@ -192,6 +221,27 @@ func (c *Client) FetchBundle(ctx context.Context) (Bundle, error) {
 		return Bundle{}, err
 	}
 	return ParseBundle(body, fetchedAt)
+}
+
+// FetchScheduleOnly fetches only the GPV schedule endpoints for a recovery
+// validation. It never re-fetches GAV/SGAV catalogues that were already
+// observed independently in the same round.
+func (c *Client) FetchScheduleOnly(ctx context.Context) ([]source.OperatorFetch, error) {
+	body, fetchedAt, err := c.fetchRoundEndpoints(ctx, scheduleEndpoints())
+	outcome := source.OperatorFetch{Operator: Operator, OperatorName: OperatorName}
+	if err != nil {
+		outcome.Err = err
+		return []source.OperatorFetch{outcome}, nil
+	}
+	outcome.Payload = source.RawPayload{
+		Source:           SourceID,
+		Region:           Region,
+		Kind:             source.CapabilitySchedules,
+		StructureVersion: PayloadVersion,
+		Body:             body,
+		FetchedAt:        fetchedAt,
+	}
+	return []source.OperatorFetch{outcome}, nil
 }
 
 // FetchEvidence fetches only the independent GAV/SGAV catalogue endpoints.
@@ -241,6 +291,14 @@ func roundEndpoints() []endpoint {
 	}
 }
 
+func scheduleEndpoints() []endpoint {
+	return []endpoint{
+		{name: pathGPMID, path: PathGPVQueues, required: true},
+		{name: pathTimeSeriesID, path: PathTimeSeries, required: true},
+		{name: pathActiveID, path: PathActiveDays, required: true},
+	}
+}
+
 // ParseEvidence reads only the independent GAV/SGAV catalogues from a round
 // envelope, without requiring the schedule endpoints to be present.
 func ParseEvidence(body []byte, fetchedAt time.Time) (Catalogue, Catalogue, error) {
@@ -256,8 +314,11 @@ func ParseEvidence(body []byte, fetchedAt time.Time) (Catalogue, Catalogue, erro
 }
 
 func (c *Client) fetchRound(ctx context.Context) ([]byte, time.Time, error) {
+	return c.fetchRoundEndpoints(ctx, roundEndpoints())
+}
+
+func (c *Client) fetchRoundEndpoints(ctx context.Context, endpoints []endpoint) ([]byte, time.Time, error) {
 	fetchedAt := c.now().UTC()
-	endpoints := roundEndpoints()
 	bodies := make([]json.RawMessage, len(endpoints))
 	captures := make([]func(), len(endpoints))
 	failures := make([]error, len(endpoints))

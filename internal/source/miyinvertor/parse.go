@@ -146,6 +146,21 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 	if err != nil {
 		return nil, err
 	}
+	if page == PageOdesa {
+		lower := strings.ToLower(identity)
+		bodyStart, bodyEnd := strings.Index(lower, "<body"), strings.LastIndex(lower, "</body>")
+		if bodyStart < 0 || bodyEnd <= bodyStart {
+			return nil, incompatible("odesa page has no body")
+		}
+		visibleBody := removeHiddenDescendants(identity[bodyStart:bodyEnd])
+		scope, scopeErr := ScopeForPage(page)
+		if scopeErr != nil {
+			return nil, scopeErr
+		}
+		if err := validateOdesaAttribution(visibleBody, scope.OperatorName); err != nil {
+			return nil, err
+		}
+	}
 	if page == PageDnipro {
 		lower := strings.ToLower(identity)
 		htmlStart, headStart, headEnd := strings.Index(lower, "<html"), strings.Index(lower, "<head"), strings.Index(lower, "</head>")
@@ -166,7 +181,7 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 		}
 	}
 
-	if page == PageDnipro {
+	if page == PageDnipro || page == PageOdesa {
 		text = removeHiddenDescendants(identity)
 	}
 
@@ -210,6 +225,69 @@ func Parse(body []byte, fetchedAt time.Time) (*Publication, error) {
 	return publication, nil
 }
 
+// validateOdesaAttribution requires the page's actual attribution element:
+// one <p class="meta"><span>Джерело: сайт …</span></p> source statement in the
+// visible body whose source name exactly matches the catalogue operator. Other
+// page text, such as FAQ mentions of operator names, is not attribution.
+func validateOdesaAttribution(body, operatorName string) error {
+	const attributionPrefix = "Джерело: сайт "
+	sources := make([]string, 0, 1)
+	for _, block := range metaBlocks(body) {
+		for _, span := range spanInnerHTML(block) {
+			text := visibleText(span)
+			if !strings.HasPrefix(text, "Джерело:") {
+				continue
+			}
+			if !strings.HasPrefix(text, attributionPrefix) {
+				return incompatible("odesa page has malformed operator attribution")
+			}
+			source := strings.TrimSpace(strings.TrimPrefix(text, attributionPrefix))
+			if source == "" {
+				return incompatible("odesa page has malformed operator attribution")
+			}
+			sources = append(sources, source)
+		}
+	}
+	if len(sources) == 0 {
+		return incompatible("odesa page has no operator attribution")
+	}
+	if len(sources) > 1 {
+		return incompatible("odesa page has ambiguous operator attribution")
+	}
+	if sources[0] != operatorName {
+		return incompatible("odesa page operator attribution does not match")
+	}
+	return nil
+}
+
+var spanPattern = regexp.MustCompile(`(?is)<span(?:\s[^>]*)?>(.*?)</span\s*>`)
+
+// metaBlocks returns the inner HTML of every <p class="meta"> element. The
+// input is already non-hidden visible body markup.
+func metaBlocks(body string) []string {
+	blocks := make([]string, 0, 1)
+	for _, match := range paragraphPattern.FindAllStringSubmatch(body, -1) {
+		full := match[0]
+		openEnd := strings.Index(full, ">")
+		if openEnd < 0 {
+			continue
+		}
+		if !hasClassToken(full[:openEnd+1], "meta") {
+			continue
+		}
+		blocks = append(blocks, match[1])
+	}
+	return blocks
+}
+
+func spanInnerHTML(fragment string) []string {
+	spans := make([]string, 0, 2)
+	for _, match := range spanPattern.FindAllStringSubmatch(fragment, -1) {
+		spans = append(spans, match[1])
+	}
+	return spans
+}
+
 func classifyEmergency(text string, publication *Publication) error {
 	if publication.Page == PageDnipro {
 		// Only visible body content can be advisory statements. Metadata,
@@ -229,7 +307,14 @@ func classifyEmergency(text string, publication *Publication) error {
 		}
 		text = remaining
 		for _, match := range paragraphPattern.FindAllStringSubmatch(text, -1) {
-			if isApprovedAdvisory(visibleText(match[1])) {
+			sentence := visibleText(match[1])
+			if sentence == suspensionStatement {
+				publication.Suspended = true
+				publication.SuspensionReason = suspensionStatement
+				text = strings.Replace(text, match[0], "", 1)
+				continue
+			}
+			if isApprovedAdvisory(sentence) {
 				publication.ApplicabilityUnknown = true
 				text = strings.Replace(text, match[0], "", 1)
 			}
@@ -245,7 +330,7 @@ func classifyEmergency(text string, publication *Publication) error {
 				return incompatible("unrecognized emergency wording")
 			}
 		}
-		if publication.EmergencyCancelled && publication.ApplicabilityUnknown {
+		if publication.EmergencyCancelled && (publication.ApplicabilityUnknown || publication.Suspended) {
 			return incompatible("dnem cancellation conflicts with an applicability warning")
 		}
 	}

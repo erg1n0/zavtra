@@ -35,38 +35,11 @@ const (
 	TrustApplicabilityUnknown Trust = "applicability_unknown"
 )
 
-// NowTrust applies the one trust gate to a current-state view. Active regional
-// evidence wins over every source-local color; unresolved evidence and any
-// view that cannot establish a trustworthy current state suppress colors.
-// A clear color additionally requires the previous Kyiv day's coverage or a
-// resolver-established current power gap.
+// NowTrust is a compatibility adapter over NowDecision for callers that still
+// consume the Trust enum. Qualified decisions map to TrustApplicabilityUnknown;
+// new code should inspect the structured Decision directly.
 func NowTrust(view NowView, emergency EmergencyState) Trust {
-	switch emergency {
-	case EmergencyActive:
-		return TrustEmergency
-	case EmergencyUnresolved:
-		if retainedNow(view) {
-			return TrustHistorical
-		}
-		return TrustUnavailable
-	}
-	if view.Stale || view.State == model.StateUnknown || view.State == model.StateUnpublished {
-		return TrustUnavailable
-	}
-	if view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages {
-		return TrustUnavailable
-	}
-	// The displayed state must be traceable to today's supplying snapshot.
-	if view.Snapshot == (model.SnapshotRef{}) {
-		return TrustUnavailable
-	}
-	if view.UnavailableReason == "schedule_may_not_apply" {
-		return TrustApplicabilityUnknown
-	}
-	if view.Current == nil && view.PossibleCurrent == nil && !view.ClearCovered && !view.PreviousDayCovered {
-		return TrustUnavailable
-	}
-	return TrustTrusted
+	return trustForDecision(NowDecision(view, emergency))
 }
 
 // RegionTrust applies the trust gate to region-summary rows. Unlike /now, a
@@ -107,30 +80,27 @@ func retainedNow(view NowView) bool {
 	return view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages
 }
 
-// DayTrust applies the same gate to a day view. Only a fresh published day may
-// carry outage colors; active or unresolved emergency evidence suppresses them
-// for every queue of the affected region.
+// DayTrust is a compatibility adapter over DayDecision for callers that still
+// consume the Trust enum. Qualified decisions map to TrustApplicabilityUnknown;
+// new code should inspect the structured Decision directly.
 func DayTrust(view DayView, emergency EmergencyState) Trust {
-	switch emergency {
-	case EmergencyActive:
-		return TrustEmergency
-	case EmergencyUnresolved:
-		if !view.Stale && view.Source != "" &&
-			(view.State == model.StateScheduled || view.State == model.StateNoScheduledOutages) {
-			return TrustHistorical
-		}
-		return TrustUnavailable
-	}
-	if view.Stale || view.State == model.StateUnknown || view.State == model.StateUnpublished {
-		return TrustUnavailable
-	}
-	if view.State != model.StateScheduled && view.State != model.StateNoScheduledOutages {
-		return TrustUnavailable
-	}
-	if view.UnavailableReason == "schedule_may_not_apply" {
+	return trustForDecision(DayDecision(view, emergency))
+}
+
+// trustForDecision maps a structured Decision onto the legacy Trust enum.
+func trustForDecision(decision Decision) Trust {
+	switch decision.Mode {
+	case ModeQualified:
 		return TrustApplicabilityUnknown
+	case ModeHistorical:
+		return TrustHistorical
+	case ModeEmergency:
+		return TrustEmergency
+	case ModeUnavailable:
+		return TrustUnavailable
+	default:
+		return TrustTrusted
 	}
-	return TrustTrusted
 }
 
 // RegionalEmergency reports whether a region-wide listing must show the

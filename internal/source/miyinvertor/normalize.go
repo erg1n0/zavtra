@@ -132,8 +132,11 @@ func Normalize(raw source.RawPayload, registry *source.RegionRegistry) (Result, 
 	// Gaps are computed before structural checks. Structural completeness
 	// outranks a mapping gap, but the gap observed on the same page still has
 	// to reach failure health, so every rejection below carries it.
-	dynamic := raw.Region == "dnipro" && scope.Operator == "dnem"
+	dynamic := operator.DynamicRule != ""
 	if dynamic {
+		if operator.DynamicRule != source.DynamicQueueDNEMExact {
+			return Result{}, incompatible("unsupported dynamic queue rule for operator %s", scope.Operator)
+		}
 		operator.Queues = make([]source.Queue, 0, len(publication.Queues))
 		for _, queue := range publication.Queues {
 			operator.Queues = append(operator.Queues, source.Queue{External: queue.External, Key: model.QueueKey(queue.External)})

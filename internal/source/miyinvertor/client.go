@@ -118,6 +118,22 @@ func NewClient(baseURL string, options ...Option) (*Client, error) {
 	for _, option := range options {
 		option(client)
 	}
+	httpClient := *client.httpClient
+	previousCheck := httpClient.CheckRedirect
+	origin := parsed.Scheme + "://" + parsed.Host
+	httpClient.CheckRedirect = func(request *http.Request, via []*http.Request) error {
+		if len(via) >= 10 {
+			return fmt.Errorf("%w: too many redirects", apperr.ErrSourceUnavailable)
+		}
+		if request.URL.Scheme+"://"+request.URL.Host != origin {
+			return fmt.Errorf("%w: redirect outside configured origin", apperr.ErrSourceUnavailable)
+		}
+		if previousCheck != nil {
+			return previousCheck(request, via)
+		}
+		return nil
+	}
+	client.httpClient = &httpClient
 	return client, nil
 }
 
@@ -184,6 +200,45 @@ func (c *Client) Fetch(ctx context.Context, request source.FetchRequest) ([]sour
 		})
 	}
 	return fetches, nil
+}
+
+// FetchOperator fetches exactly one approved operator page endpoint. A route
+// that does not match the page's declared region and operator is rejected
+// before any HTTP request, so a policy cannot redirect one operator's route to
+// another page or origin.
+func (c *Client) FetchOperator(ctx context.Context, request source.OperatorEndpointRequest) ([]source.OperatorFetch, error) {
+	if request.Kind != source.CapabilitySchedules {
+		return nil, fmt.Errorf("%w: miyinvertor does not provide %q", apperr.ErrRegionUnsupported, request.Kind)
+	}
+	scope, err := ScopeForPage(Page(request.Endpoint))
+	if err != nil {
+		return nil, err
+	}
+	if scope.Region != request.Region || scope.Operator != request.Operator {
+		return nil, fmt.Errorf("%w: miyinvertor route %s does not belong to %s/%s", apperr.ErrRegionUnsupported, request.Endpoint, request.Region, request.Operator)
+	}
+	page, err := c.FetchPage(ctx, Page(request.Endpoint))
+	if err != nil {
+		return []source.OperatorFetch{{
+			Operator:     scope.Operator,
+			OperatorName: scope.OperatorName,
+			Err:          fmt.Errorf("operator %s page %s: %w", scope.Operator, scope.Page, err),
+		}}, nil
+	}
+	return []source.OperatorFetch{{
+		Operator:     scope.Operator,
+		OperatorName: scope.OperatorName,
+		Payload: source.RawPayload{
+			Source:           SourceID,
+			Region:           request.Region,
+			Kind:             request.Kind,
+			StructureVersion: PayloadStructureVersion,
+			Body:             page.Body,
+			FetchedAt:        page.FetchedAt,
+			CacheMaxAge:      page.CacheMaxAge,
+			HasCacheMaxAge:   page.HasCacheMaxAge,
+		},
+	}}, nil
 }
 
 func (c *Client) fetchPage(ctx context.Context, scope OperatorScope) (PagePayload, error) {

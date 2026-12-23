@@ -57,6 +57,64 @@ type Timeline struct {
 // truncated, omitted, or replaced by a compact shape.
 var ErrTooLong = errors.New("presentation: timeline exceeds the message bound")
 
+// Qualification frame wording shared by every qualified schedule presentation.
+const (
+	QualificationStatusLabel  = "🟡 Стан невідомий"
+	QualificationNotice       = "Опублікований графік може не застосовуватися."
+	QualificationPlannedLabel = "За графіком"
+	QualificationFrameID      = "qualified-v1"
+)
+
+// QualificationFrame returns the canonical three-line qualification frame in
+// display order as a fresh slice.
+func QualificationFrame() []string {
+	return []string{QualificationStatusLabel, QualificationNotice, QualificationPlannedLabel}
+}
+
+// WithQualification returns a new Timeline carrying the canonical
+// qualification frame in its context. It prepends the frame unless it is
+// already present, never mutates or aliases the input context, and does not
+// duplicate the frame.
+func WithQualification(t Timeline) Timeline {
+	frame := QualificationFrame()
+	context := make([]string, 0, len(t.Context)+len(frame))
+	if hasExactLines(t.Context, frame) {
+		context = append(context, t.Context...)
+	} else {
+		context = append(context, frame...)
+		context = append(context, t.Context...)
+	}
+	t.Context = context
+	return t
+}
+
+// HasQualificationFrameText reports whether text contains the exact three
+// qualification frame lines consecutively in order.
+func HasQualificationFrameText(text string) bool {
+	return hasExactLines(strings.Split(text, "\n"), QualificationFrame())
+}
+
+// hasExactLines reports whether frame occurs as a contiguous sequence in
+// lines with exact line equality.
+func hasExactLines(lines, frame []string) bool {
+	if len(frame) == 0 || len(lines) < len(frame) {
+		return false
+	}
+	for i := 0; i+len(frame) <= len(lines); i++ {
+		match := true
+		for j := range frame {
+			if lines[i+j] != frame[j] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
+}
+
 // Row renders one coloured day-timeline row: bullet, certainty circle,
 // position marker, and the escaped range. Outages keep 🔴 for definite and 🟡
 // for possible; a power gap is green and carries no certainty, because green
@@ -65,7 +123,9 @@ var ErrTooLong = errors.New("presentation: timeline exceeds the message bound")
 // upcoming row marks +.
 func Row(seg Segment) string {
 	circle := "🟢"
-	if seg.Kind == status.DaySegmentOutage {
+	if seg.Kind == status.DaySegmentUnknown {
+		circle = "⚪"
+	} else if seg.Kind == status.DaySegmentOutage {
 		circle = "🔴"
 		if seg.Certainty == model.CertaintyPossible {
 			circle = "🟡"

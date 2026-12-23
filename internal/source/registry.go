@@ -113,6 +113,23 @@ const (
 	OperatorRoleFallback OperatorRole = "fallback"
 )
 
+// OperatorEndpointRequest identifies one operator route endpoint within a
+// region capability. Endpoint is the approved provider-local endpoint identity
+// (a page slug for MiyInvertor or a canonical schedule route such as gpv).
+type OperatorEndpointRequest struct {
+	Region   model.RegionID
+	Kind     CapabilityKind
+	Operator model.OperatorID
+	Endpoint string
+}
+
+// OperatorEndpointSource is implemented by an active-pipeline source that can
+// fetch one operator route endpoint without contacting sibling operators.
+type OperatorEndpointSource interface {
+	OperatorSource
+	FetchOperator(ctx context.Context, request OperatorEndpointRequest) ([]OperatorFetch, error)
+}
+
 // OperatorSelection is the registry's decision for one capability of an
 // active-pipeline source, including the slot it occupies. Logger receives the
 // operational request and operator failure records; a nil logger is safe.
@@ -152,6 +169,91 @@ func (s OperatorSelection) Fetch(ctx context.Context) ([]OperatorFetch, error) {
 		outcome.Payload.Kind = s.Capability.Kind
 	}
 	return fetches, nil
+}
+
+// FetchEndpoint calls the selected source for one route endpoint and returns
+// the complete response without per-operator filtering. Endpoint-capable
+// adapters fetch only that endpoint; legacy sources are fetched once.
+// Provenance is stamped on every successful payload and each per-operator
+// error is wrapped independently, so callers can cache the complete response
+// and filter by operator afterward.
+func (s OperatorSelection) FetchEndpoint(ctx context.Context, operator model.OperatorID, endpoint string) ([]OperatorFetch, error) {
+	if s.Source == nil {
+		return nil, fmt.Errorf("%w: no source selected", apperr.ErrSourceUnavailable)
+	}
+	var (
+		fetches []OperatorFetch
+		err     error
+	)
+	if endpointSource, ok := s.Source.(OperatorEndpointSource); ok {
+		fetches, err = endpointSource.FetchOperator(ctx, OperatorEndpointRequest{
+			Region: s.Capability.Region, Kind: s.Capability.Kind, Operator: operator, Endpoint: endpoint,
+		})
+	} else {
+		fetches, err = s.Source.Fetch(ctx, FetchRequest{Region: s.Capability.Region, Kind: s.Capability.Kind})
+	}
+	if err != nil {
+		wrapped := apperr.WrapSource(string(s.Source.ID()), string(s.Capability.Region), "fetch", err)
+		if ctx.Err() == nil {
+			s.emitRequestFailure(wrapped)
+		}
+		return nil, wrapped
+	}
+	id := s.Source.ID()
+	for index := range fetches {
+		outcome := &fetches[index]
+		if outcome.Err != nil {
+			outcome.Err = apperr.WrapSource(string(id), string(s.Capability.Region), "fetch", outcome.Err)
+			s.emitOperatorFailure(outcome.Operator, outcome.Err)
+			continue
+		}
+		outcome.Payload.Source = id
+		outcome.Payload.Region = s.Capability.Region
+		outcome.Payload.Kind = s.Capability.Kind
+	}
+	return fetches, nil
+}
+
+// FetchOperator calls the selected source for one operator route endpoint.
+// Endpoint-capable adapters fetch only that endpoint; legacy sources are
+// fetched once and filtered to the requested operator. Provenance is stamped
+// identically to Fetch, and per-operator failures stay independent.
+func (s OperatorSelection) FetchOperator(ctx context.Context, operator model.OperatorID, endpoint string) ([]OperatorFetch, error) {
+	fetches, err := s.FetchEndpoint(ctx, operator, endpoint)
+	if err != nil {
+		return nil, err
+	}
+	return FilterOperatorFetch(fetches, operator), nil
+}
+
+// FilterOperatorFetch returns only the outcomes for one operator, preserving
+// their order, provenance, and errors.
+func FilterOperatorFetch(outcomes []OperatorFetch, operator model.OperatorID) []OperatorFetch {
+	filtered := make([]OperatorFetch, 0, 1)
+	for _, outcome := range outcomes {
+		if outcome.Operator == operator {
+			filtered = append(filtered, outcome)
+		}
+	}
+	return filtered
+}
+
+// Source returns the registered active-pipeline source with the given
+// identity, so callers resolve durable routes against live adapters only.
+func (r *OperatorRegistry) Source(id model.SourceID) (OperatorSource, bool) {
+	if r == nil {
+		return nil, false
+	}
+	for _, selection := range r.selections {
+		candidate := selection.Primary.Source
+		if candidate != nil && candidate.ID() == id {
+			return candidate, true
+		}
+		if selection.Fallback != nil && selection.Fallback.Source != nil && selection.Fallback.Source.ID() == id {
+			return selection.Fallback.Source, true
+		}
+	}
+	return nil, false
 }
 
 // emitRequestFailure writes one request-scoped record for a shared source

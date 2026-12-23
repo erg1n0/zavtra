@@ -151,6 +151,10 @@ type Snapshot struct {
 	// publication state alone cannot say, for example an explicit emergency
 	// suspension.
 	UnavailableReason string
+	// Coverage is the explicit day partition for reserved fallback evidence.
+	// Nil means legacy implicit coverage; a Svitlo snapshot requires a valid
+	// explicit partition and must not be resolved by substitution.
+	Coverage *Coverage
 }
 // Validate checks the snapshot's canonical invariants, including that
 // intervals belong to the snapshot's queue and date label and that only a
@@ -183,6 +187,18 @@ func (s Snapshot) Validate() error {
 	}
 	if err := s.Provenance.Validate(); err != nil {
 		return err
+	}
+	if s.Source == "svitlo" {
+		if s.Coverage == nil {
+			return fmt.Errorf("svitlo snapshot requires explicit coverage")
+		}
+		if err := s.Coverage.Validate(); err != nil {
+			return fmt.Errorf("svitlo snapshot coverage: %w", err)
+		}
+	} else if s.Coverage != nil {
+		if err := s.Coverage.Validate(); err != nil {
+			return fmt.Errorf("snapshot coverage: %w", err)
+		}
 	}
 	for index, interval := range s.Intervals {
 		if err := interval.Validate(); err != nil {

@@ -17,6 +17,7 @@ import (
 type Region struct {
 	ID        model.RegionID
 	Name      string
+	Supported bool
 	Enabled   bool
 	Operators []Operator
 }
@@ -25,10 +26,14 @@ type Region struct {
 // region. SourceName is the literal operator name used in the source payload;
 // ID is the stable internal identity.
 type Operator struct {
-	ID         model.OperatorID
-	Name       string
-	SourceName string
-	Queues     []Queue
+	ID                   model.OperatorID
+	Name                 string
+	SourceName           string
+	Queues               []Queue
+	DynamicRule          string
+	Bindings             []ProviderBinding
+	ScheduleProviders    []model.SourceID
+	EmergencyAuthorities []model.SourceID
 }
 
 // Queue is one verified mapping from a source-specific external identifier to
@@ -57,56 +62,6 @@ type ObservedQueue struct {
 type RegionRegistry struct {
 	regions map[model.RegionID]Region
 	order   []model.RegionID
-}
-
-// DefaultRegions returns all 26 declared Ukrainian regions. Only Миколаївщина
-// and Дніпропетровщина are enabled for the private trial; every other region
-// is declared but disabled and can be enabled by configuration alone.
-func DefaultRegions() []Region {
-	regions := []Region{
-		{ID: "vinnytsia", Name: "Вінницька область"},
-		{ID: "volyn", Name: "Волинська область"},
-		{ID: "dnipro", Name: "Дніпропетровська область", Enabled: true, Operators: []Operator{{
-			ID:         "dnem",
-			Name:       "ДнЕМ (ДТЕК)",
-			SourceName: "ДнЕМ (ДТЕК)",
-			Queues:     trialQueues(),
-		}, {
-			ID:         "tsek",
-			Name:       "ЦЕК",
-			SourceName: "ЦЕК",
-			Queues:     trialQueues(),
-		}}},
-		{ID: "donetsk", Name: "Донецька область"},
-		{ID: "zhytomyr", Name: "Житомирська область"},
-		{ID: "zakarpattia", Name: "Закарпатська область"},
-		{ID: "zaporizhzhia", Name: "Запорізька область"},
-		{ID: "ivano-frankivsk", Name: "Івано-Франківська область"},
-		{ID: "kyiv-oblast", Name: "Київська область"},
-		{ID: "kirovohrad", Name: "Кіровоградська область"},
-		{ID: "luhansk", Name: "Луганська область"},
-		{ID: "lviv", Name: "Львівська область"},
-		{ID: "mykolaiv", Name: "Миколаївська область", Enabled: true, Operators: []Operator{{
-			ID:         "mykolaivoblenergo",
-			Name:       "Миколаївобленерго",
-			SourceName: "Миколаївобленерго",
-			Queues:     trialQueues(),
-		}}},
-		{ID: "odesa", Name: "Одеська область"},
-		{ID: "poltava", Name: "Полтавська область"},
-		{ID: "rivne", Name: "Рівненська область"},
-		{ID: "sumy", Name: "Сумська область"},
-		{ID: "ternopil", Name: "Тернопільська область"},
-		{ID: "kharkiv", Name: "Харківська область"},
-		{ID: "kherson", Name: "Херсонська область"},
-		{ID: "khmelnytskyi", Name: "Хмельницька область"},
-		{ID: "cherkasy", Name: "Черкаська область"},
-		{ID: "chernivtsi", Name: "Чернівецька область"},
-		{ID: "chernihiv", Name: "Чернігівська область"},
-		{ID: "kyiv", Name: "Київ"},
-		{ID: "crimea", Name: "Автономна Республіка Крим"},
-	}
-	return cloneRegions(regions)
 }
 
 // trialQueues returns the verified 1.1–6.2 queue identifiers observed for the
@@ -183,7 +138,7 @@ func validateRegion(region Region) error {
 		operatorIDs[operator.ID] = true
 		sourceNames[operator.SourceName] = true
 
-		if region.Enabled && len(operator.Queues) == 0 {
+		if region.Enabled && len(operator.Queues) == 0 && operator.DynamicRule == "" {
 			return fmt.Errorf("%w: enabled region %s operator %s has no verified queues", apperr.ErrRegionUnsupported, region.ID, operator.ID)
 		}
 
@@ -345,5 +300,11 @@ func cloneOperator(operator Operator) Operator {
 	cloned := operator
 	cloned.Queues = make([]Queue, len(operator.Queues))
 	copy(cloned.Queues, operator.Queues)
+	cloned.Bindings = make([]ProviderBinding, len(operator.Bindings))
+	copy(cloned.Bindings, operator.Bindings)
+	cloned.ScheduleProviders = make([]model.SourceID, len(operator.ScheduleProviders))
+	copy(cloned.ScheduleProviders, operator.ScheduleProviders)
+	cloned.EmergencyAuthorities = make([]model.SourceID, len(operator.EmergencyAuthorities))
+	copy(cloned.EmergencyAuthorities, operator.EmergencyAuthorities)
 	return cloned
 }
