@@ -43,10 +43,10 @@ const (
 )
 
 var persistenceOperations = stringSet("open", "preview", "migrate", "transaction", "migration", "profile_policy", "quiet_boundary", "retention")
-var persistenceStages = stringSet("open", "ping", "configure", "ledger", "migrate", "acquire", "verify", "begin", "callback", "fence", "commit", "rollback", "retry", "backoff", "notification", "auxiliary", "source_history")
+var persistenceStages = stringSet("open", "ping", "configure", "ledger", "migrate", "acquire", "verify", "begin", "callback", "fence", "commit", "rollback", "retry", "backoff", "notification", "auxiliary", "source_history", "manifest", "connect", "schema", "settings")
 var persistenceOutcomes = stringSet("success", "failed", "committed", "panic", "skipped", "recovered", "exhausted", "retrying")
 var rollbackOutcomes = stringSet("rolled_back", "failed", "unknown")
-var persistenceClasses = stringSet("internal", "canceled", "deadline_exceeded", "busy", "lease_lost")
+var persistenceClasses = stringSet("internal", "canceled", "deadline_exceeded", "busy", "lease_lost", "absent", "legacy", "ledger", "schema", "incompatible", "uncertain_commit", "conflict", "read_write")
 
 func (e PersistenceEvent) Emit(ctx context.Context, log *slog.Logger, msg string) {
 	level := slog.LevelDebug

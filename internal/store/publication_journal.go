@@ -3,13 +3,43 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 )
 
 // PublicationRevision identifies the semantic journal revision for a snapshot.
 type PublicationRevision struct {
 	Seq      int64
+	Version  int64
 	Appended bool
+}
+
+// FreshPublicationRevisionsTx retains non-stale exact journal revisions in
+// input order. Missing, changed, invalid, or repeated identities fail closed.
+func FreshPublicationRevisionsTx(ctx context.Context, tx *sql.Tx, revisions []PublicationRevision) ([]PublicationRevision, error) {
+	seen := make(map[int64]struct{}, len(revisions))
+	var fresh []PublicationRevision
+	for _, revision := range revisions {
+		if revision.Seq <= 0 || revision.Version <= 0 {
+			return nil, ErrPublicationVersion
+		}
+		if _, exists := seen[revision.Seq]; exists {
+			return nil, ErrPublicationVersion
+		}
+		seen[revision.Seq] = struct{}{}
+		var stale int
+		err := tx.QueryRowContext(ctx, `SELECT stale FROM publication_journal WHERE seq=? AND mutation_version=?`, revision.Seq, revision.Version).Scan(&stale)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrPublicationVersion
+		}
+		if err != nil {
+			return nil, fmt.Errorf("read staged publication freshness: %w", Translate(err))
+		}
+		if stale == 0 {
+			fresh = append(fresh, revision)
+		}
+	}
+	return fresh, nil
 }
 
 // RecordPublication journals the snapshot and intervals just written by the
@@ -65,7 +95,11 @@ FROM publication p LEFT JOIN publication_journal j ON j.seq=(
 UPDATE publication_journal SET fetched_at=?, last_seen_at=?, stale=? WHERE seq=?`, fetchedAt, fetchedAt, stale, identicalSeq.Int64); err != nil {
 			return PublicationRevision{}, fmt.Errorf("refresh journal publication: %w", Translate(err))
 		}
-		return PublicationRevision{Seq: identicalSeq.Int64}, nil
+		var version int64
+		if err := tx.QueryRowContext(ctx, `SELECT mutation_version FROM publication_journal WHERE seq=?`, identicalSeq.Int64).Scan(&version); err != nil {
+			return PublicationRevision{}, fmt.Errorf("read journal version: %w", Translate(err))
+		}
+		return PublicationRevision{Seq: identicalSeq.Int64, Version: version}, nil
 	}
 	result, err := tx.ExecContext(ctx, `
 INSERT INTO publication_journal(source, region, operator, queue, date_label, state, stale, intervals_json, digest, fetched_at, published_at, last_seen_at, created_at, unavailable_reason)
@@ -78,5 +112,5 @@ FROM snapshots WHERE id=?`, state, windows, snapshotID)
 	if err != nil {
 		return PublicationRevision{}, fmt.Errorf("identify journal publication: %w", Translate(err))
 	}
-	return PublicationRevision{Seq: seq, Appended: true}, nil
+	return PublicationRevision{Seq: seq, Version: 1, Appended: true}, nil
 }

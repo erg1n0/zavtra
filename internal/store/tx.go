@@ -5,7 +5,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"time"
 
+	"energy-mk/internal/degradation"
 	"energy-mk/internal/logging"
 )
 
@@ -13,7 +15,8 @@ import (
 // Callbacks must keep transactions short and avoid external I/O. When ctx
 // carries a fenced lease, the commit rechecks that the caller still owns it
 // under the same generation and unexpired deadline; otherwise it fails with
-// apperr.ErrLeaseLost before writing anything.
+// apperr.ErrLeaseLost before writing anything. A Commit error wraps
+// ErrUncertainCommit because the durable outcome must be reconciled.
 func WithTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error) {
 	obs := logging.ObserveTransaction(ctx, nil, "transaction", "acquire", StorageClass)
 	defer obs.Finish(ctx, &err)
@@ -21,6 +24,12 @@ func WithTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error)
 	obs.Acquired()
 	if err != nil {
 		return fmt.Errorf("acquire transaction connection: %w", err)
+	}
+	if observer := degradation.ObserverFrom(ctx); observer != nil {
+		started := time.Now()
+		defer func() {
+			observer.Observe(degradation.SignalTxHold, time.Since(started), err)
+		}()
 	}
 	defer conn.Close()
 	obs.Stage = "begin"
@@ -57,7 +66,7 @@ func WithTx(ctx context.Context, db *sql.DB, fn func(*sql.Tx) error) (err error)
 		if rollbackErr != nil {
 			err = errors.Join(err, fmt.Errorf("rollback failed commit: %w", rollbackErr))
 		}
-		return fmt.Errorf("commit transaction: %w", err)
+		return fmt.Errorf("commit transaction: %w", errors.Join(ErrUncertainCommit, err))
 	}
 	obs.Outcome = "committed"
 	return nil

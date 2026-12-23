@@ -52,6 +52,7 @@ var envelopeStringFields = map[string]func(string) Field{
 	keyQueue:          Queue,
 	keyDateLabel:      DateLabel,
 	keyReasonCode:     DecisionReason,
+	keySignal:         Signal,
 }
 
 // envelopeHandler validates every inherited attribute at With time and every
@@ -223,18 +224,20 @@ func validEnvelopeInt(key string, n int64) bool {
 	switch key {
 	case keyStatus:
 		return n >= 100 && n <= 599
-	case keyDurationMS, keyWaitMS:
+	case keyDurationMS, keyWaitMS, keyObservedMS, keyPeakMS, keyEpisodeMS:
 		return n >= 0 && n <= 24*60*60*1000
 	case keyPollIntervalMS, keyEvalIntervalMS:
 		return n >= 1 && n <= 86_400_000
 	case keyAttempt, keyCancelled:
 		return n >= 1 && n <= 1_000_000
-	case keyCount, keyScanned, keySkipped, keyApplied, keyAffectedRows:
+	case keyCount, keyWindowCount, keyScanned, keySkipped, keyApplied, keyAffectedRows:
 		return n >= 0 && n <= 1_000_000
 	case keyEpoch:
 		return n >= 0 && n <= 1_000_000_000
 	case keyDescriptionVersion:
 		return n == 1
+	case keyMigrationPosition:
+		return n >= 1 && n <= 999
 	default:
 		return false
 	}

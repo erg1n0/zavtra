@@ -18,17 +18,26 @@ import (
 // region, operator, queue, or literal date is a separate stream and never
 // enters another stream's events or digests.
 type BatchScope struct {
-	ProfileID string
-	Source    model.SourceID
-	Region    model.RegionID
-	Operator  model.OperatorID
-	Queue     model.QueueKey
-	DateLabel string
+	ProfileID  string
+	Source     model.SourceID
+	Region     model.RegionID
+	Operator   model.OperatorID
+	Queue      model.QueueKey
+	DateLabel  string
+	Epoch      int64
+	Generation int64
 }
 
 // String returns a stable diagnostic key. It never contains message text.
 func (s BatchScope) String() string {
 	return fmt.Sprintf("%s|%s|%s|%s|%s|%s", s.ProfileID, s.Source, s.Region, s.Operator, s.Queue, s.DateLabel)
+}
+
+// UnavailableReasonEligible reports whether a persisted unavailable reason
+// still allows schedule-derived routing. Only the parser-classified
+// applicability advisory is admitted; every other reason fails closed.
+func UnavailableReasonEligible(reason string) bool {
+	return reason == "" || reason == "schedule_may_not_apply"
 }
 
 // JournalRevision is one ordered semantic publication revision.
@@ -174,9 +183,11 @@ SELECT w.journal_seq, w.windows_json, w.baseline_seq, EXISTS(
  SELECT 1 FROM publication_journal j WHERE j.seq=w.journal_seq AND (j.source,j.region,j.operator,j.queue,j.date_label)=(w.source,w.region,w.operator,w.queue,w.date_label)
 )
 FROM scope_watermarks w
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?
- AND source=(SELECT source_id FROM source_activation WHERE id=1)`,
-		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
+JOIN current_operator_observation a ON (a.region_id,a.operator_id)=(w.region,w.operator)
+WHERE w.profile_id=? AND w.source=? AND w.region=? AND w.operator=? AND w.queue=? AND w.date_label=?
+ AND w.authority_epoch=? AND w.authority_generation=? AND a.source_id=w.source AND a.epoch=w.authority_epoch AND a.generation=w.authority_generation`,
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).
 		Scan(&result.FromSeq, &windowsRaw, &result.BaselineSeq, &anchored)
 	if errors.Is(err, sql.ErrNoRows) {
 		return result, fmt.Errorf("consume active journal %s: %w", scope, Translate(err))
@@ -198,7 +209,7 @@ WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date
 	}
 
 	rows, err := tx.QueryContext(ctx, `
-SELECT seq, state, (stale=1 OR unavailable_reason<>''), intervals_json, created_at, published_at FROM publication_journal
+SELECT seq, state, (stale=1 OR unavailable_reason NOT IN ('','schedule_may_not_apply')), intervals_json, created_at, published_at FROM publication_journal
 WHERE source=? AND region=? AND operator=? AND queue=? AND date_label=? AND seq > ?
 ORDER BY seq`,
 		string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel, result.FromSeq)
@@ -253,9 +264,11 @@ ORDER BY seq`,
 		}
 		if _, err := tx.ExecContext(ctx, `
 UPDATE scope_watermarks SET journal_seq=?, windows_json=?, updated_at=?
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?`,
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?
+ AND authority_epoch=? AND authority_generation=?`,
 			result.Watermark, raw, formatJournalTime(time.Now()),
-			scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel); err != nil {
+			scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+			scope.Epoch, scope.Generation); err != nil {
 			return result, fmt.Errorf("advance watermark %s: %w", scope, Translate(err))
 		}
 	}
@@ -287,13 +300,14 @@ func RecordBatchEvent(ctx context.Context, tx *sql.Tx, scope BatchScope, event B
 	}
 	result, err := tx.ExecContext(ctx, `
 INSERT INTO batch_events(profile_id, region, operator, queue, date_label, event_key,
- observed_at, source_revision, kind, old_window, new_window, route, routed_intent_key)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+ observed_at, source_revision, kind, old_window, new_window, route, routed_intent_key,
+ authority_epoch, authority_generation)
+VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, region, operator, queue, date_label, event_key) DO NOTHING`,
 		scope.ProfileID, string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
 		event.Key, formatJournalTime(observed), event.SourceRevision, event.Kind,
 		nullJournalString(WindowJSON(event.Previous)), nullJournalString(WindowJSON(event.Current)),
-		event.Route, nullJournalString(event.RoutedIntentKey))
+		event.Route, nullJournalString(event.RoutedIntentKey), scope.Epoch, scope.Generation)
 	if err != nil {
 		return false, fmt.Errorf("record batch event %s: %w", event.Key, Translate(err))
 	}
@@ -311,9 +325,9 @@ func PromoteBatchEvent(ctx context.Context, tx *sql.Tx, scope BatchScope, eventK
 	result, err := tx.ExecContext(ctx, `
 UPDATE batch_events SET route='immediate', routed_intent_key=COALESCE(?, routed_intent_key)
 WHERE profile_id=? AND region=? AND operator=? AND queue=? AND date_label=? AND event_key=?
- AND route <> 'immediate'`,
+ AND authority_epoch=? AND authority_generation=? AND route <> 'immediate'`,
 		nullJournalString(intentKey), scope.ProfileID, string(scope.Region), string(scope.Operator),
-		string(scope.Queue), scope.DateLabel, eventKey)
+		string(scope.Queue), scope.DateLabel, eventKey, scope.Epoch, scope.Generation)
 	if err != nil {
 		return false, fmt.Errorf("promote batch event %s: %w", eventKey, Translate(err))
 	}
@@ -362,13 +376,21 @@ func ReadBatchState(ctx context.Context, q interface {
 	var windowsRaw string
 	err := q.QueryRowContext(ctx, `
 SELECT journal_seq, windows_json FROM scope_watermarks
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?`,
-		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?
+ AND authority_epoch=? AND authority_generation=?`,
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).
 		Scan(&state.Seq, &windowsRaw)
 	if errors.Is(err, sql.ErrNoRows) {
-		return state, fmt.Errorf("batch state %s: watermark missing", scope)
-	}
-	if err != nil {
+		seq, raw, _, ok, baselineErr := ImplicitJournalBaseline(ctx, q, scope)
+		if baselineErr != nil {
+			return state, baselineErr
+		}
+		if !ok {
+			return state, fmt.Errorf("batch state %s: watermark missing", scope)
+		}
+		state.Seq, windowsRaw = seq, raw
+	} else if err != nil {
 		return state, fmt.Errorf("read batch watermark %s: %w", scope, Translate(err))
 	}
 	if state.Windows, err = DecodeJournalWindows(windowsRaw, scope); err != nil {
@@ -377,7 +399,7 @@ WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date
 	state.RawSeq, state.RawWindows = state.Seq, state.Windows
 
 	rows, err := q.QueryContext(ctx, `
-SELECT seq, state, (stale=1 OR unavailable_reason<>''), intervals_json, created_at, published_at FROM publication_journal
+SELECT seq, state, (stale=1 OR unavailable_reason NOT IN ('','schedule_may_not_apply')), intervals_json, created_at, published_at FROM publication_journal
 WHERE source=? AND region=? AND operator=? AND queue=? AND date_label=? AND seq > ?
 ORDER BY seq`,
 		string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel, state.Seq)
@@ -431,6 +453,76 @@ ORDER BY seq`,
 	return state, err
 }
 
+// ImplicitJournalBaseline reads the earliest eligible published revision of
+// the exact current authority for a scope that has no watermark row yet. The
+// schema triggers only seed a baseline for empty unavailable reasons; this
+// Go-side eligibility adds exactly the recognized applicability advisory while
+// preserving the state, staleness, and authority-observation gates.
+func ImplicitJournalBaseline(ctx context.Context, q journalRowQuerier, scope BatchScope) (int64, string, string, bool, error) {
+	var seq int64
+	var raw, created string
+	err := q.QueryRowContext(ctx, `
+SELECT j.seq, j.intervals_json, j.created_at
+FROM publication_journal j
+JOIN operator_observation_publications op ON op.journal_seq=j.seq
+JOIN operator_observations o ON o.id=op.observation_id
+JOIN operator_observation_publication_snapshots s ON s.observation_id=op.observation_id AND s.journal_seq=j.seq
+WHERE j.source=? AND j.region=? AND j.operator=? AND j.queue=? AND j.date_label=?
+ AND o.region_id=j.region AND o.operator_id=j.operator AND o.source_id=j.source
+ AND o.epoch=? AND o.generation=?
+ AND s.state='scheduled' AND s.stale=0 AND s.unavailable_reason IN ('','schedule_may_not_apply')
+ORDER BY j.seq ASC LIMIT 1`,
+		string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).Scan(&seq, &raw, &created)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, "", "", false, nil
+	}
+	if err != nil {
+		return 0, "", "", false, fmt.Errorf("read implicit journal baseline %s: %w", scope, Translate(err))
+	}
+	return seq, raw, created, true, nil
+}
+
+// EnsureBatchWatermarkTx materializes an implicit advisory baseline watermark
+// inside the caller's transaction before a revision is routed against it.
+func EnsureBatchWatermarkTx(ctx context.Context, tx *sql.Tx, scope BatchScope) error {
+	var current int64
+	err := tx.QueryRowContext(ctx, `
+SELECT journal_seq FROM scope_watermarks
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=?
+ AND authority_epoch=? AND authority_generation=?`,
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).Scan(&current)
+	if err == nil {
+		return nil
+	}
+	if !errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("read batch watermark %s: %w", scope, Translate(err))
+	}
+	seq, raw, created, ok, err := ImplicitJournalBaseline(ctx, tx, scope)
+	if err != nil || !ok {
+		return err
+	}
+	if created == "" {
+		created = formatJournalTime(time.Now())
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO scope_watermarks(profile_id,source,region,operator,queue,date_label,
+ journal_seq,windows_json,baseline_seq,updated_at,baseline_at,authority_epoch,authority_generation)
+VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(profile_id,source,region,operator,queue,date_label) DO UPDATE SET
+ journal_seq=excluded.journal_seq, windows_json=excluded.windows_json, baseline_seq=excluded.baseline_seq,
+ updated_at=excluded.updated_at, baseline_at=excluded.baseline_at,
+ authority_epoch=excluded.authority_epoch, authority_generation=excluded.authority_generation
+WHERE scope_watermarks.authority_epoch<>excluded.authority_epoch
+ OR scope_watermarks.authority_generation<>excluded.authority_generation`,
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		seq, raw, seq, created, created, scope.Epoch, scope.Generation); err != nil {
+		return fmt.Errorf("materialize advisory baseline %s: %w", scope, Translate(err))
+	}
+	return nil
+}
+
 func unresolvedGeneration(ctx context.Context, q interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
 }, scope BatchScope) (*BatchGeneration, error) {
@@ -441,8 +533,10 @@ func unresolvedGeneration(ctx context.Context, q interface {
 	err := q.QueryRowContext(ctx, `
 SELECT id, state, baseline_seq, baseline_windows, first_edit_at, deadline, reserved_seq, reserved_windows
 FROM change_batches
-WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=? AND state <> 'closed'`,
-		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
+WHERE profile_id=? AND source=? AND region=? AND operator=? AND queue=? AND date_label=? AND state <> 'closed'
+ AND authority_epoch=? AND authority_generation=?`,
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).
 		Scan(&generation.ID, &state, &generation.BaselineSeq, &baselineRaw, &firstEdit, &deadline, &reservedSeq, &reservedRaw)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -477,15 +571,17 @@ SELECT event_key, kind, old_window, new_window, route, observed_at, source_revis
 FROM batch_events e JOIN publication_journal j ON j.seq=e.source_revision
 WHERE e.profile_id=? AND e.region=? AND e.operator=? AND e.queue=? AND e.date_label=?
  AND j.source=? AND (j.region, j.operator, j.queue, j.date_label) = (e.region, e.operator, e.queue, e.date_label)
+ AND e.authority_epoch=? AND e.authority_generation=?
  AND e.source_revision >= COALESCE((
   SELECT w.baseline_seq FROM scope_watermarks w
   WHERE (w.profile_id,w.source,w.region,w.operator,w.queue,w.date_label) =
         (e.profile_id,j.source,e.region,e.operator,e.queue,e.date_label)
+   AND w.authority_epoch=e.authority_epoch AND w.authority_generation=e.authority_generation
  ),0)
  AND (consumed_by=? OR (consumed_by IS NULL AND (? OR (route='held' AND source_revision > ?))))
 ORDER BY source_revision, event_key`,
 		scope.ProfileID, string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel, string(scope.Source),
-		generationID, generationID != 0, heldAfterSeq)
+		scope.Epoch, scope.Generation, generationID, generationID != 0, heldAfterSeq)
 	if err != nil {
 		return nil, fmt.Errorf("read generation events %s: %w", scope, Translate(err))
 	}
@@ -596,12 +692,12 @@ func OpenBatchGeneration(ctx context.Context, tx *sql.Tx, scope BatchScope, requ
 	}
 	result, err := tx.ExecContext(ctx, `
 INSERT INTO change_batches(profile_id, region, operator, queue, date_label, source, state,
- baseline_seq, baseline_windows, first_edit_at, deadline)
-VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?)
+ baseline_seq, baseline_windows, first_edit_at, deadline, authority_epoch, authority_generation)
+VALUES (?, ?, ?, ?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)
 ON CONFLICT(profile_id, source, region, operator, queue, date_label) WHERE state != 'closed' DO NOTHING`,
 		scope.ProfileID, string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
 		string(scope.Source), request.BaselineSeq, baselineRaw,
-		formatJournalTime(request.FirstEditAt), formatJournalTime(request.Deadline))
+		formatJournalTime(request.FirstEditAt), formatJournalTime(request.Deadline), scope.Epoch, scope.Generation)
 	if err != nil {
 		return nil, false, fmt.Errorf("open generation %s: %w", scope, Translate(err))
 	}
@@ -677,14 +773,17 @@ func lastClosedReservation(ctx context.Context, q journalRowQuerier, scope Batch
 	err := q.QueryRowContext(ctx, `
 SELECT b.id, b.reserved_seq, b.reserved_windows FROM change_batches b
 WHERE b.profile_id=? AND b.source=? AND b.region=? AND b.operator=? AND b.queue=? AND b.date_label=?
+ AND b.authority_epoch=? AND b.authority_generation=?
  AND b.state='closed' AND b.reserved_seq IS NOT NULL AND b.reserved_windows IS NOT NULL
  AND b.reserved_seq >= COALESCE((
   SELECT w.baseline_seq FROM scope_watermarks w
   WHERE (w.profile_id,w.source,w.region,w.operator,w.queue,w.date_label) =
         (b.profile_id,b.source,b.region,b.operator,b.queue,b.date_label)
+   AND w.authority_epoch=b.authority_epoch AND w.authority_generation=b.authority_generation
  ),0)
 ORDER BY id DESC LIMIT 1`,
-		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel).
+		scope.ProfileID, string(scope.Source), string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
+		scope.Epoch, scope.Generation).
 		Scan(&generation.ID, &generation.ReservedSeq, &windows)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
@@ -705,9 +804,10 @@ func earliestHeldObservation(ctx context.Context, tx *sql.Tx, scope BatchScope, 
 SELECT MIN(e.observed_at) FROM batch_events e JOIN publication_journal j ON j.seq=e.source_revision
 WHERE e.profile_id=? AND e.region=? AND e.operator=? AND e.queue=? AND e.date_label=?
  AND j.source=? AND (j.region, j.operator, j.queue, j.date_label) = (e.region, e.operator, e.queue, e.date_label)
+ AND e.authority_epoch=? AND e.authority_generation=?
  AND e.route='held' AND e.consumed_by IS NULL AND e.source_revision > ?`,
 		scope.ProfileID, string(scope.Region), string(scope.Operator), string(scope.Queue), scope.DateLabel,
-		string(scope.Source), afterSeq).Scan(&observed)
+		string(scope.Source), scope.Epoch, scope.Generation, afterSeq).Scan(&observed)
 	if err != nil {
 		return time.Time{}, false, fmt.Errorf("read earliest held event %s: %w", scope, Translate(err))
 	}
@@ -754,11 +854,13 @@ FROM change_batches AS b, publication_journal AS j
 WHERE b.id = ? AND e.consumed_by IS NULL
  AND (e.profile_id, e.region, e.operator, e.queue, e.date_label) =
      (b.profile_id, b.region, b.operator, b.queue, b.date_label)
+ AND e.authority_epoch = b.authority_epoch AND e.authority_generation = b.authority_generation
  AND j.seq = e.source_revision AND j.seq <= b.reserved_seq
  AND e.source_revision >= COALESCE((
   SELECT w.baseline_seq FROM scope_watermarks w
   WHERE (w.profile_id,w.source,w.region,w.operator,w.queue,w.date_label) =
         (b.profile_id,b.source,b.region,b.operator,b.queue,b.date_label)
+   AND w.authority_epoch=b.authority_epoch AND w.authority_generation=b.authority_generation
  ),0)
  AND (j.source, j.region, j.operator, j.queue, j.date_label) =
      (b.source, b.region, b.operator, b.queue, b.date_label)`, generationID); err != nil {
@@ -771,7 +873,43 @@ WHERE b.id = ? AND e.consumed_by IS NULL
 // a no-op, so an outbox terminal transaction and a successor reconcile can
 // both run safely.
 func CloseBatchGeneration(ctx context.Context, tx *sql.Tx, generationID int64, reason string, suppressedAt time.Time, suppressReason string) (bool, error) {
-	return closeGeneration(ctx, tx, generationID, reason, suppressedAt, suppressReason)
+	_, changed, err := CloseBatchGenerationFacts(ctx, tx, generationID, reason, suppressedAt, suppressReason, time.Time{})
+	return changed, err
+}
+
+// GenerationClosure carries only the changed, committed facts of one closed
+// generation. It is returned only when the guarded close actually changed the
+// row; a second close yields no facts.
+type GenerationClosure struct {
+	ID                      int64
+	Reason, SuppressReason  string
+	SuppressedAt, DecidedAt time.Time
+	Scope                   BatchScope
+}
+
+// CloseBatchGenerationFacts is the facts-returning form used by post-commit
+// evidence boundaries. The legacy CloseBatchGeneration signature is retained.
+func CloseBatchGenerationFacts(ctx context.Context, tx *sql.Tx, generationID int64, reason string, suppressedAt time.Time, suppressReason string, decidedAt time.Time) (GenerationClosure, bool, error) {
+	var facts GenerationClosure
+	var dateLabel string
+	err := tx.QueryRowContext(ctx, `
+SELECT source, region, operator, queue, date_label FROM change_batches WHERE id=?`, generationID).
+		Scan(&facts.Scope.Source, &facts.Scope.Region, &facts.Scope.Operator, &facts.Scope.Queue, &dateLabel)
+	if err != nil {
+		return facts, false, fmt.Errorf("read generation scope %d: %w", generationID, Translate(err))
+	}
+	facts.Scope.Source = model.SourceID(facts.Scope.Source)
+	facts.Scope.Region = model.RegionID(facts.Scope.Region)
+	facts.Scope.Operator = model.OperatorID(facts.Scope.Operator)
+	facts.Scope.Queue = model.QueueKey(facts.Scope.Queue)
+	facts.Scope.DateLabel = dateLabel
+	changed, err := closeGeneration(ctx, tx, generationID, reason, suppressedAt, suppressReason)
+	if err != nil || !changed {
+		return GenerationClosure{}, false, err
+	}
+	facts.ID, facts.Reason, facts.SuppressedAt, facts.SuppressReason, facts.DecidedAt =
+		generationID, reason, suppressedAt, suppressReason, decidedAt
+	return facts, true, nil
 }
 
 func closeGeneration(ctx context.Context, tx *sql.Tx, generationID int64, reason string, suppressedAt time.Time, suppressReason string) (bool, error) {
@@ -800,7 +938,8 @@ func DueBatchGenerations(ctx context.Context, q interface {
 }, now time.Time) ([]BatchGeneration, error) {
 	rows, err := q.QueryContext(ctx, `
 SELECT id, profile_id, source, region, operator, queue, date_label, state, baseline_seq,
- baseline_windows, first_edit_at, deadline, reserved_seq, reserved_windows
+ baseline_windows, first_edit_at, deadline, reserved_seq, reserved_windows,
+ authority_epoch, authority_generation
 FROM change_batches WHERE state='open' AND deadline <= ? ORDER BY deadline, id`, formatJournalTime(now))
 	if err != nil {
 		return nil, fmt.Errorf("read due generations: %w", Translate(err))
@@ -812,13 +951,16 @@ FROM change_batches WHERE state='open' AND deadline <= ? ORDER BY deadline, id`,
 		var profileID, source, region, operator, queue, dateLabel, state, baselineRaw, firstEdit, deadline string
 		var reservedSeq sql.NullInt64
 		var reservedRaw sql.NullString
+		var epoch, authorityGeneration int64
 		if err := rows.Scan(&generation.ID, &profileID, &source, &region, &operator, &queue, &dateLabel,
-			&state, &generation.BaselineSeq, &baselineRaw, &firstEdit, &deadline, &reservedSeq, &reservedRaw); err != nil {
+			&state, &generation.BaselineSeq, &baselineRaw, &firstEdit, &deadline, &reservedSeq, &reservedRaw,
+			&epoch, &authorityGeneration); err != nil {
 			return nil, fmt.Errorf("scan due generation: %w", err)
 		}
 		generation.Scope = BatchScope{
 			ProfileID: profileID, Source: model.SourceID(source), Region: model.RegionID(region),
 			Operator: model.OperatorID(operator), Queue: model.QueueKey(queue), DateLabel: dateLabel,
+			Epoch: epoch, Generation: authorityGeneration,
 		}
 		generation.State = state
 		generation.FirstEditAt = parseJournalTime(firstEdit)
@@ -884,12 +1026,15 @@ func LoadBatchGeneration(ctx context.Context, q journalRowQuerier, id int64) (*B
 	var profileID, source, region, operator, queue, dateLabel, state, baselineRaw, firstEdit, deadline string
 	var reservedSeq sql.NullInt64
 	var reservedRaw sql.NullString
+	var epoch, authorityGeneration int64
 	err := q.QueryRowContext(ctx, `
 SELECT id, profile_id, source, region, operator, queue, date_label, state, baseline_seq,
- baseline_windows, first_edit_at, deadline, reserved_seq, reserved_windows
+ baseline_windows, first_edit_at, deadline, reserved_seq, reserved_windows,
+ authority_epoch, authority_generation
 FROM change_batches WHERE id = ?`, id).
 		Scan(&generation.ID, &profileID, &source, &region, &operator, &queue, &dateLabel, &state,
-			&generation.BaselineSeq, &baselineRaw, &firstEdit, &deadline, &reservedSeq, &reservedRaw)
+			&generation.BaselineSeq, &baselineRaw, &firstEdit, &deadline, &reservedSeq, &reservedRaw,
+			&epoch, &authorityGeneration)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, nil
 	}
@@ -899,6 +1044,7 @@ FROM change_batches WHERE id = ?`, id).
 	generation.Scope = BatchScope{
 		ProfileID: profileID, Source: model.SourceID(source), Region: model.RegionID(region),
 		Operator: model.OperatorID(operator), Queue: model.QueueKey(queue), DateLabel: dateLabel,
+		Epoch: epoch, Generation: authorityGeneration,
 	}
 	generation.State = state
 	generation.FirstEditAt = parseJournalTime(firstEdit)

@@ -35,12 +35,22 @@ func OpenReadOnly(ctx context.Context, path string) (*ReadOnlyDB, error) {
 func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (result *ReadOnlyDB, err error) {
 	log := logging.PersistenceLogger(ctx, nil)
 	event := logging.PersistenceEvent{Operation: "preview", Stage: "open"}
+	defer func() {
+		if err != nil {
+			stage := "open"
+			if event.Stage == "ledger" {
+				stage = "ledger"
+			}
+			emitStorageFault(log, stage, "open", StorageClass(err))
+		}
+	}()
 	debug := logging.PersistenceEnabled(ctx, log, slog.LevelDebug)
 	if debug {
 		defer finishInitialization(ctx, log, &event, time.Now(), &err)
 	}
-	if path == "" {
-		return nil, errors.New("open read-only database: empty path")
+	path, err = existingPath(ctx, path)
+	if err != nil {
+		return nil, err
 	}
 	db, err := open(path + "?_busy_timeout=5000")
 	if err != nil {
@@ -67,6 +77,14 @@ func openReadOnly(ctx context.Context, path string, open readOnlyOpener) (result
 	event.Stage = "verify"
 	if err := ro.Check(ctx); err != nil {
 		return nil, errors.Join(ErrReadOnlyUnavailable, err, ro.Close())
+	}
+	event.Stage = "ledger"
+	c, err := embeddedChain()
+	if err == nil {
+		err = c.current(ctx, conn)
+	}
+	if err != nil {
+		return nil, errors.Join(err, ro.Close())
 	}
 	event.Outcome = "success"
 	return ro, nil

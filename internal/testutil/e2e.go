@@ -215,8 +215,9 @@ func SeedReference(t *testing.T, db *sql.DB) {
 		extra                          []struct{ id, name string }
 	}{
 		{id: "mykolaiv", name: "Миколаївська область", operator: "mykolaivoblenergo", sourceName: "Миколаївобленерго"},
-		{id: "dnipro", name: "Дніпропетровська область", operator: "dnem",
+		{id: "dnipro", name: "Дніпропетровська область", operator: "dnem", sourceName: "ДнЕМ (ДТЕК)",
 			extra: []struct{ id, name string }{{"tsek", "ЦЕК"}}},
+		{id: "odesa", name: "Одеська область", operator: "dtek-odesa", sourceName: "ДТЕК Одеські електромережі"},
 	}
 	for _, region := range regions {
 		exec(`INSERT INTO regions(id,name,enabled) VALUES (?,?,1)`, region.id, region.name)
@@ -235,9 +236,17 @@ func SeedReference(t *testing.T, db *sql.DB) {
 				exec(`INSERT INTO queues(region_id,operator_id,queue_key,name) VALUES (?,?,?,?)`,
 					region.id, operator, queue, queue)
 				exec(`INSERT INTO queue_mappings(source_id,region_id,operator_id,external_id,queue_key,verified_at)
-VALUES ('ranok',?,?,?,?,'2026-11-01T00:00:00Z')`, region.id, operator, queue, queue)
+VALUES ('miyinvertor',?,?,?,?,'2026-11-01T00:00:00Z')`, region.id, operator, queue, queue)
 			}
 		}
+	}
+	// Seed the dynamic DnEM publication catalogue so dnipro/dnem exact queue
+	// selection resolves. Membership alone does not imply freshness; health is
+	// tracked separately.
+	dnemFetched := FormatTime(time.Date(2026, 11, 16, 0, 0, 0, 0, time.UTC))
+	exec(`INSERT INTO dnem_publication(source_id,region_id,operator_id,digest,fetched_at) VALUES ('miyinvertor','dnipro','dnem',?,?)`, "fixture-dnem-catalogue", dnemFetched)
+	for _, queue := range TrialQueues() {
+		exec(`INSERT INTO dnem_publication_queues(source_id,region_id,operator_id,queue_key) VALUES ('miyinvertor','dnipro','dnem',?)`, queue)
 	}
 	now := FormatTime(time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC))
 	exec(`INSERT INTO admin_users(id,username,password_hash,totp_secret_encrypted,created_at,updated_at)

@@ -6,9 +6,8 @@ import (
 	"database/sql"
 	"embed"
 	"errors"
-	"fmt"
 	"log/slog"
-	"sort"
+	"os"
 	"time"
 
 	"energy-mk/internal/apperr"
@@ -43,55 +42,174 @@ func newOptions(opts []Option) options {
 	return configured
 }
 
-// Open connects to a local database, configures its single connection and applies
-// migrations. The caller owns Close; failed startup always closes the database.
-func Open(ctx context.Context, dbPath string, opts ...Option) (result *sql.DB, err error) {
-	configured := newOptions(opts)
-	event := logging.PersistenceEvent{Operation: "open", Stage: "open"}
-	if logging.PersistenceEnabled(ctx, configured.logger, slog.LevelDebug) {
-		defer finishInitialization(ctx, configured.logger, &event, time.Now(), &err)
-	}
-	if dbPath == "" {
-		err := fmt.Errorf("open database: empty path")
-		emitStorageFault(configured.logger, "open", "open", StorageClass(err))
-		return nil, err
-	}
-	dsn := dbPath + "?_busy_timeout=5000"
-	db, err := sql.Open("turso", dsn)
+// Initialize reserves an absent target and keeps it reserved until the
+// verified writer has closed. Failure never removes or replaces artifacts.
+func Initialize(ctx context.Context, path string, opts ...Option) (err error) {
+	log := newOptions(opts).logger
+	defer func() {
+		if err != nil {
+			stage, position, ok := storagePhase(err)
+			if !ok {
+				stage = "migrate"
+			}
+			emitStorageFaultAt(log, stage, "migrate", StorageClass(err), position)
+		}
+	}()
+	path, err = localPath(ctx, path, true)
 	if err != nil {
-		emitStorageFault(configured.logger, "open", "open", StorageClass(err))
-		return nil, fmt.Errorf("open database: %w", err)
+		return withStoragePhase("open", err)
 	}
-	db.SetMaxOpenConns(1)
-	db.SetMaxIdleConns(1)
-	fail := func(err error) (*sql.DB, error) {
-		if closeErr := db.Close(); closeErr != nil {
-			err = errors.Join(err, fmt.Errorf("close database after startup failure: %w", closeErr))
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		return withStoragePhase("open", err)
+	}
+	defer func() {
+		if closeErr := f.Close(); closeErr != nil {
+			err = errors.Join(err, withStoragePhase("open", closeErr))
 		}
-		return nil, err
+	}()
+	db, err := connect(ctx, path, true, true, log)
+	if err != nil {
+		return err
 	}
-	event.Stage = "ping"
-	if err := db.PingContext(ctx); err != nil {
-		wrapped := fmt.Errorf("connect database: %w", err)
-		emitStorageFault(configured.logger, "open", "open", StorageClass(err))
-		return fail(wrapped)
+	if err := db.Close(); err != nil {
+		return withStoragePhase("open", err)
 	}
-	event.Stage = "configure"
-	for _, pragma := range []string{"PRAGMA journal_mode=WAL", "PRAGMA busy_timeout=5000", "PRAGMA foreign_keys=ON"} {
-		if _, err := db.ExecContext(ctx, pragma); err != nil {
-			wrapped := fmt.Errorf("configure database: %w", err)
-			emitStorageFault(configured.logger, "open", "open", StorageClass(err))
-			return fail(wrapped)
-		}
+	return nil
+}
+
+// Open requires the current schema and never creates or upgrades a store.
+func Open(ctx context.Context, path string, opts ...Option) (*sql.DB, error) {
+	return existing(ctx, path, false, newOptions(opts).logger)
+}
+
+// ErrStartupReported marks a storage failure already emitted by the bot opener.
+var ErrStartupReported = errors.New("database startup failed; check storage diagnostic")
+
+// OpenBot is the only existing-store opener allowed to apply a verified suffix.
+func OpenBot(ctx context.Context, path string, opts ...Option) (*sql.DB, error) {
+	db, err := existing(ctx, path, true, newOptions(opts).logger)
+	if err != nil {
+		return nil, errors.Join(ErrStartupReported, err)
 	}
-	event.Stage = "migrate"
-	if err := migrate(ctx, db, configured.logger); err != nil {
-		return fail(err)
-	}
-	event.Outcome = "success"
 	return db, nil
 }
 
+type databaseOpener func(dsn string) (*sql.DB, error)
+
+func openDatabase(dsn string) (*sql.DB, error) { return sql.Open("turso", dsn) }
+
+func existing(ctx context.Context, path string, upgrade bool, log *slog.Logger) (*sql.DB, error) {
+	return existingWith(ctx, path, upgrade, log, openDatabase)
+}
+
+func existingWith(ctx context.Context, path string, upgrade bool, log *slog.Logger, open databaseOpener) (db *sql.DB, err error) {
+	event := logging.PersistenceEvent{Operation: "open", Stage: "open"}
+	start := time.Now()
+	debug := logging.PersistenceEnabled(ctx, log, slog.LevelDebug)
+	defer func() {
+		if err != nil {
+			stage, position, ok := storagePhase(err)
+			if !ok {
+				stage = "open"
+			}
+			event.Stage = stage
+			if debug {
+				finishInitialization(ctx, log, &event, start, &err)
+			}
+			emitStorageFaultAt(log, stage, "open", StorageClass(err), position)
+			return
+		}
+		if debug {
+			finishInitialization(ctx, log, &event, start, &err)
+		}
+	}()
+	path, err = existingPath(ctx, path)
+	if err != nil {
+		return nil, withStoragePhase("open", err)
+	}
+	db, err = connectWith(ctx, path, false, upgrade, log, open)
+	if err == nil {
+		event.Outcome = "success"
+	}
+	return db, err
+}
+func connect(ctx context.Context, path string, fresh, upgrade bool, log *slog.Logger) (*sql.DB, error) {
+	return connectWith(ctx, path, fresh, upgrade, log, openDatabase)
+}
+func connectWith(ctx context.Context, path string, fresh, upgrade bool, log *slog.Logger, open databaseOpener) (result *sql.DB, err error) {
+	c, err := embeddedChain()
+	if err != nil {
+		return nil, withStoragePhase("manifest", err)
+	}
+	return c.connectWith(ctx, path, fresh, upgrade, log, open)
+}
+func (c chain) connect(ctx context.Context, path string, fresh, upgrade bool, log *slog.Logger) (*sql.DB, error) {
+	return c.connectWith(ctx, path, fresh, upgrade, log, openDatabase)
+}
+func (c chain) connectWith(ctx context.Context, path string, fresh, upgrade bool, log *slog.Logger, open databaseOpener) (result *sql.DB, err error) {
+	db, err := open(path + "?_busy_timeout=5000")
+	if err != nil {
+		return nil, withStoragePhase("connect", err)
+	}
+	defer func() {
+		if result == nil {
+			err = errors.Join(err, db.Close())
+		}
+	}()
+	db.SetMaxOpenConns(1)
+	db.SetMaxIdleConns(1)
+	n := 0
+	if !fresh {
+		n, err = c.prefix(ctx, db)
+		if err != nil {
+			return nil, err
+		}
+		if !upgrade && n != len(c) {
+			return nil, withStoragePhase("ledger", ErrLedger)
+		}
+	}
+	if fresh {
+		if _, err = db.ExecContext(ctx, "PRAGMA journal_mode=WAL"); err != nil {
+			return nil, withStoragePhase("settings", err)
+		}
+	}
+	if _, err = db.ExecContext(ctx, "PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON"); err != nil {
+		return nil, withStoragePhase("settings", err)
+	}
+	for key, want := range map[string]string{"journal_mode": "wal", "foreign_keys": "1", "busy_timeout": "5000"} {
+		var got string
+		if err := db.QueryRowContext(ctx, "PRAGMA "+key).Scan(&got); err != nil {
+			return nil, withStoragePhase("settings", err)
+		}
+		if got != want {
+			return nil, withStoragePhase("settings", ErrSchema)
+		}
+	}
+	counts := logging.MigrationCounts{Scanned: int64(len(c)), Skipped: int64(n)}
+	if logging.PersistenceEnabled(ctx, log, slog.LevelDebug) {
+		start := time.Now()
+		defer func() {
+			outcome := "failed"
+			if result != nil {
+				outcome = "success"
+			}
+			logging.PersistenceEvent{Operation: "migrate", Stage: "migrate", Outcome: outcome, Duration: time.Since(start), Migrations: &counts}.Emit(ctx, log, logging.MsgStoreOpenSummary)
+		}()
+	}
+	for i := n; i < len(c); i++ {
+		if err := c.apply(ctx, db, i, log); err != nil {
+			return nil, err
+		}
+		counts.Applied++
+	}
+	if n < len(c) {
+		if err := c.verify(ctx, db); err != nil {
+			return nil, err
+		}
+	}
+	return db, nil
+}
 func finishInitialization(ctx context.Context, log *slog.Logger, event *logging.PersistenceEvent, start time.Time, err *error) {
 	event.Duration = time.Since(start)
 	if *err != nil {
@@ -100,71 +218,66 @@ func finishInitialization(ctx context.Context, log *slog.Logger, event *logging.
 	event.Emit(ctx, log, logging.MsgDatabaseInitialization)
 }
 
-// Migrate atomically applies each numbered embedded migration once. The ledger
-// is updated in the same transaction as its schema changes.
-func Migrate(ctx context.Context, db *sql.DB, opts ...Option) error {
-	return migrate(ctx, db, newOptions(opts).logger)
+type storagePhaseError struct {
+	stage    string
+	position int
+	err      error
 }
 
-type migrationPass struct {
-	logging.MigrationCounts
-	log *slog.Logger
+func (e *storagePhaseError) Error() string { return e.err.Error() }
+func (e *storagePhaseError) Unwrap() error { return e.err }
+
+func withStoragePhase(stage string, err error) error {
+	if err == nil {
+		return nil
+	}
+	if _, _, ok := storagePhase(err); ok {
+		return err
+	}
+	return &storagePhaseError{stage: stage, err: err}
 }
 
-func migrate(ctx context.Context, db *sql.DB, log *slog.Logger) (err error) {
-	pass := migrationPass{log: log}
-	stage := "ledger"
-	if logging.PersistenceEnabled(ctx, log, slog.LevelDebug) {
-		start := time.Now()
-		defer func() {
-			outcome := "failed"
-			if err == nil && pass.Scanned == pass.Skipped+pass.Applied {
-				outcome = "success"
-			}
-			logging.PersistenceEvent{Operation: "migrate", Stage: stage, Outcome: outcome, Duration: time.Since(start), Migrations: &pass.MigrationCounts}.Emit(ctx, log, logging.MsgStoreOpenSummary)
-		}()
+func withMigrationPhase(stage string, position int, err error) error {
+	if err == nil {
+		return nil
 	}
-	if _, err := db.ExecContext(ctx, `CREATE TABLE IF NOT EXISTS schema_migrations (version TEXT PRIMARY KEY, applied_at TEXT NOT NULL DEFAULT (strftime('%Y-%m-%dT%H:%M:%fZ','now')))`); err != nil {
-		emitStorageFault(log, "ledger", "migrate", StorageClass(err))
-		return fmt.Errorf("create migration ledger: %w", err)
-	}
-	stage = "migrate"
-	names, err := migrations.ReadDir("migrations")
-	if err != nil {
-		emitStorageFault(log, "migrate", "migrate", StorageClass(err))
-		return fmt.Errorf("read migrations: %w", err)
-	}
-	sort.Slice(names, func(i, j int) bool { return names[i].Name() < names[j].Name() })
-	for _, entry := range names {
-		if entry.IsDir() {
-			continue
-		}
-		pass.Scanned++
-		body, err := migrations.ReadFile("migrations/" + entry.Name())
-		if err != nil {
-			emitStorageFault(log, "migrate", "migrate", StorageClass(err))
-			return fmt.Errorf("read migration %s: %w", entry.Name(), err)
-		}
-		if err := pass.applyMigration(ctx, db, entry.Name(), string(body)); err != nil {
-			emitStorageFault(log, "migrate", "migrate", StorageClass(err))
-			return err
-		}
-	}
-	return nil
+	return &storagePhaseError{stage: stage, position: position, err: err}
 }
 
-func emitStorageFault(log *slog.Logger, stage, operation, class string) {
-	logging.Emit(log, slog.LevelError, logging.MsgInternalStorageFault,
+func storagePhase(err error) (stage string, position int, ok bool) {
+	var phased *storagePhaseError
+	if errors.As(err, &phased) {
+		return phased.stage, phased.position, true
+	}
+	return "", 0, false
+}
+
+func emitStorageFaultAt(log *slog.Logger, stage, operation, class string, position int) {
+	if log == nil {
+		return
+	}
+	// Injected handlers may not have the application's isolation wrapper.
+	log = slog.New(logging.IsolateHandler(log.Handler()))
+	fields := []logging.Field{
 		logging.Component("storage"),
 		logging.Stage(stage),
 		logging.Operation(operation),
 		logging.ErrorClass(class),
-	)
+	}
+	if (stage == "migrate" || stage == "commit") && position > 0 {
+		fields = append(fields, logging.MigrationPosition(position))
+	}
+	logging.Emit(log, slog.LevelError, logging.MsgInternalStorageFault, fields...)
 }
 
-// StorageClass classifies storage diagnostics by error identity, not driver text.
+func emitStorageFault(log *slog.Logger, stage, operation, class string) {
+	emitStorageFaultAt(log, stage, operation, class, 0)
+}
 func StorageClass(err error) string {
 	switch {
+	// A timeout or busy cause does not prove that commit failed.
+	case errors.Is(err, ErrUncertainCommit):
+		return "uncertain_commit"
 	case errors.Is(err, context.Canceled):
 		return "canceled"
 	case errors.Is(err, context.DeadlineExceeded):
@@ -173,58 +286,21 @@ func StorageClass(err error) string {
 		return "busy"
 	case errors.Is(err, apperr.ErrLeaseLost):
 		return "lease_lost"
+	case errors.Is(err, ErrAbsent):
+		return "absent"
+	case errors.Is(err, ErrLegacy):
+		return "legacy"
+	case errors.Is(err, ErrLedger):
+		return "ledger"
+	case errors.Is(err, ErrSchema):
+		return "schema"
+	case errors.Is(err, ErrHeader), errors.Is(err, ErrUnsafePath):
+		return "incompatible"
+	case errors.Is(err, os.ErrExist):
+		return "conflict"
+	case errors.Is(err, os.ErrPermission), errors.Is(err, os.ErrNotExist), errors.Is(err, tursogo.ErrTursoReadOnly), errors.Is(err, tursogo.ErrTursoDatabaseFull):
+		return "read_write"
 	default:
 		return "internal"
 	}
-}
-
-func (pass *migrationPass) applyMigration(ctx context.Context, db *sql.DB, version, body string) (err error) {
-	obs := logging.ObserveTransaction(ctx, pass.log, "migration", "begin", StorageClass)
-	defer obs.Finish(ctx, &err)
-	tx, err := db.BeginTx(ctx, nil)
-	if err != nil {
-		return fmt.Errorf("begin migration %s: %w", version, err)
-	}
-	defer func() {
-		obs.Primary(err)
-		rollbackErr := tx.Rollback()
-		obs.RecordRollback(rollbackErr)
-		if rollbackErr != nil && !errors.Is(rollbackErr, sql.ErrTxDone) {
-			err = errors.Join(err, fmt.Errorf("rollback migration %s: %w", version, rollbackErr))
-		}
-	}()
-	obs.Stage = "ledger"
-	var exists int
-	if err := tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations WHERE version = ?", version).Scan(&exists); err != nil {
-		return fmt.Errorf("lookup migration %s: %w", version, err)
-	}
-	if exists != 0 {
-		pass.Skipped++
-		obs.Outcome = "skipped"
-		return nil
-	}
-	obs.Stage = "migrate"
-	// Migration 010 is data-only and implemented by the Go backfill below.
-	const provenanceUpgrade = "010_legacy_intent_provenance.sql"
-	if version != provenanceUpgrade {
-		if _, err := tx.ExecContext(ctx, body); err != nil {
-			return fmt.Errorf("apply migration %s: %w", version, err)
-		}
-	}
-	if version == "008_source_scoping.sql" || version == provenanceUpgrade {
-		if err := backfillLegacyIntentProvenance(ctx, tx, version == provenanceUpgrade); err != nil {
-			return fmt.Errorf("backfill migration %s: %w", version, err)
-		}
-	}
-	obs.Stage = "ledger"
-	if _, err := tx.ExecContext(ctx, "INSERT INTO schema_migrations(version) VALUES (?)", version); err != nil {
-		return fmt.Errorf("record migration %s: %w", version, err)
-	}
-	obs.Stage = "commit"
-	if err := tx.Commit(); err != nil {
-		return fmt.Errorf("commit migration %s: %w", version, err)
-	}
-	pass.Applied++
-	obs.Outcome = "committed"
-	return nil
 }

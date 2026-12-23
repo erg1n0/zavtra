@@ -103,6 +103,22 @@ const (
 	MsgStoreOpenSummary              = "storage open summary"
 	MsgJournalHistoryGap             = "batch journal history gap"
 	MsgNotificationDecisionCommitted = "notification decision committed"
+	// MsgTemplateRetentionDisabled reports that template retention is off.
+	MsgTemplateRetentionDisabled = "template retention disabled"
+	// MsgTemplateRetentionCommitted reports one committed template purge.
+	MsgTemplateRetentionCommitted = "template retention committed"
+	// MsgTemplateRetentionFailed reports a failed template purge.
+	MsgTemplateRetentionFailed = "template retention failed"
+	// MsgDegradationOnset reports one sustained degradation episode opening.
+	MsgDegradationOnset = "degradation_onset"
+	// MsgDegradationSummary reports one bounded aggregate of continued
+	// degradation windows.
+	MsgDegradationSummary = "degradation_summary"
+	// MsgDegradationRecovery reports one degradation episode ending.
+	MsgDegradationRecovery = "degradation_recovery"
+	// MsgDegradationMonitorError reports one recovered monitor failure without
+	// changing readiness.
+	MsgDegradationMonitorError = "degradation_monitor_error"
 )
 
 // operationalMessages is the closed message set. Emit ignores anything else.
@@ -132,6 +148,10 @@ var operationalMessages = stringSet(
 	MsgServiceStarted, MsgServiceStopped, MsgProfileChangeCommitted,
 	MsgAnnouncementCommitted, MsgJournalHistoryGap,
 	MsgNotificationDecisionCommitted,
+	MsgTemplateRetentionDisabled, MsgTemplateRetentionCommitted,
+	MsgTemplateRetentionFailed,
+	MsgDegradationOnset, MsgDegradationSummary, MsgDegradationRecovery,
+	MsgDegradationMonitorError,
 )
 
 var routineDebugMessages = stringSet(
@@ -178,6 +198,12 @@ const (
 	keyReasonCode         = "reason_code"
 	keyDescriptionVersion = "description_version"
 	keyDecidedAt          = "decided_at"
+	keyMigrationPosition  = "migration_position"
+	keySignal             = "signal"
+	keyWindowCount        = "window_count"
+	keyObservedMS         = "observed_ms"
+	keyPeakMS             = "peak_ms"
+	keyEpisodeMS          = "episode_ms"
 )
 
 // operationalFieldKeys is the closed attribute allowlist. Emit drops any
@@ -191,7 +217,8 @@ var operationalFieldKeys = stringSet(
 	keyDeliveryState, keyKind, keyPreviousSource,
 	keyRevision, keyCount, keyFallbackSource, keyLogLevel, keyPollIntervalMS,
 	keyEvalIntervalMS, keySourcePolicy, keyQueue, keyDateLabel,
-	keyReasonCode, keyDescriptionVersion, keyDecidedAt,
+	keyReasonCode, keyDescriptionVersion, keyDecidedAt, keyMigrationPosition,
+	keySignal, keyWindowCount, keyObservedMS, keyPeakMS, keyEpisodeMS,
 )
 
 // Closed value sets. Values outside these sets are dropped; a call site cannot
@@ -204,7 +231,7 @@ var errorClassValues = stringSet(
 	"payload_incompatible", "unmapped_queue", "region_unsupported",
 	"lookup_unsupported", "unauthorized", "rate_limited", "recipient_blocked",
 	"expired_intent", "refresh_conflict", "lease_lost", "source", "delivery",
-	"internal", "busy",
+	"internal", "busy", "absent", "legacy", "ledger", "schema", "incompatible", "uncertain_commit",
 	// internal/telegram diagnostics vocabulary.
 	"dns", "connect", "tls", "timeout", "read_write", "invalid_response",
 	"telegram_api", "other",
@@ -216,7 +243,11 @@ var componentValues = stringSet(
 	ComponentHTTP, ComponentPoller, ComponentEvaluator, ComponentDelivery,
 	"bot", "scheduler", "telegram", "admin", "auth", "privacy", "storage",
 	"app", "render", "job", "source", "pipeline", "announcement", "profile",
-	"config", "logging",
+	"config", "logging", "degradation",
+)
+
+var signalValues = stringSet(
+	"cpu", "command", "pool_wait", "tx_hold", "evaluation", "ingestion",
 )
 
 var stageValues = stringSet(
@@ -227,7 +258,7 @@ var stageValues = stringSet(
 	"session", "audit", "retention", "purge", "migrate", "open", "query",
 	"transaction", "scan", "exec", "shutdown", "startup", "config", "load",
 	"classify", "forward", "handle", "dispatch", "serve", "close", "job",
-	"ledger", "lease",
+	"ledger", "lease", "manifest", "connect", "schema", "settings", "verify",
 )
 
 var operationValues = stringSet(
@@ -245,7 +276,7 @@ var reasonValues = stringSet(
 	"settings_off", "expired", "expired_before_window_end",
 	"recipient_missing", "deletion_requested", "recipient_blocked",
 	"stale_schedule", "not_due", "scope_changed", "cancelled_at_dispatch",
-	"boundary_ineligible", "boundary_superseded", "digest_superseded",
+	"boundary_ineligible", "boundary_superseded", "prewindow_retired", "digest_superseded",
 	"publication_superseded", "publication_unavailable",
 	"retry_budget_exhausted", "part_predecessor_cancelled",
 	"part_predecessor_failed", "part_predecessor_uncertain",
@@ -405,6 +436,15 @@ func DecidedAt(at time.Time) Field {
 	return stringField(keyDecidedAt, at.UTC().Format(time.RFC3339Nano))
 }
 
+// MigrationPosition is the bounded one-based position of the migration being
+// applied or committed. Only the migrate and commit stages may carry it.
+func MigrationPosition(position int) Field {
+	if position < 1 || position > 999 {
+		return Field{}
+	}
+	return Field{key: keyMigrationPosition, value: slog.IntValue(position), ok: true}
+}
+
 // ForwardedDeliveryID carries the private delivery identity to the app's
 // redacting diagnostics boundary, which replaces it with the opaque
 // correlation before the process logger sees it. Frozen identities are not
@@ -488,6 +528,39 @@ func Duration(elapsed time.Duration) Field {
 		return Field{}
 	}
 	return DurationMS(elapsed.Milliseconds())
+}
+
+// Signal names the bounded degradation signal.
+func Signal(raw string) Field { return tokenField(keySignal, raw, signalValues) }
+
+// WindowCount is the nonnegative bounded count of elapsed windows.
+func WindowCount(n int64) Field {
+	if n < 0 || n > 1_000_000 {
+		return Field{}
+	}
+	return Field{key: keyWindowCount, value: slog.Int64Value(n), ok: true}
+}
+
+// ObservedMS is a nonnegative bounded observed duration in milliseconds.
+func ObservedMS(milliseconds int64) Field {
+	return boundedMillisecondsField(keyObservedMS, milliseconds)
+}
+
+// PeakMS is a nonnegative bounded peak duration in milliseconds.
+func PeakMS(milliseconds int64) Field {
+	return boundedMillisecondsField(keyPeakMS, milliseconds)
+}
+
+// EpisodeMS is a nonnegative bounded episode duration in milliseconds.
+func EpisodeMS(milliseconds int64) Field {
+	return boundedMillisecondsField(keyEpisodeMS, milliseconds)
+}
+
+func boundedMillisecondsField(key string, milliseconds int64) Field {
+	if milliseconds < 0 || milliseconds > 24*int64(time.Hour/time.Millisecond) {
+		return Field{}
+	}
+	return Field{key: key, value: slog.Int64Value(milliseconds), ok: true}
 }
 
 // ConnectionReused reports observed transport connection reuse. Only call this

@@ -18,29 +18,38 @@ import (
 
 // Environment variables understood by the service.
 const (
-	EnvDBPath             = "ENERGYMK_DB_PATH"
-	EnvTelegramBotToken   = "ENERGYMK_TELEGRAM_BOT_TOKEN"
-	EnvSessionKey         = "ENERGYMK_SESSION_KEY"
-	EnvTOTPEncryptionKey  = "ENERGYMK_TOTP_ENCRYPTION_KEY"
-	EnvScheduleSource     = "ENERGYMK_SCHEDULE_SOURCE"
-	EnvOfficialBaseURL    = "ENERGYMK_OFFICIAL_BASE_URL"
-	EnvMiyinvertorBaseURL = "ENERGYMK_MIYINVERTOR_BASE_URL"
-	EnvAdminTransport     = "ENERGYMK_ADMIN_TRANSPORT"
-	EnvAdminBind          = "ENERGYMK_ADMIN_BIND"
-	EnvTrustedProxyCIDR   = "ENERGYMK_TRUSTED_PROXY_CIDR"
-	EnvHTTPAddr           = "ENERGYMK_HTTP_ADDR"
-	EnvPollInterval       = "ENERGYMK_POLL_INTERVAL"
-	EnvEvalInterval       = "ENERGYMK_EVAL_INTERVAL"
-	EnvFetchRecency       = "ENERGYMK_FETCH_RECENCY"
-	EnvMaxPublicationAge  = "ENERGYMK_MAX_PUBLICATION_AGE"
-	EnvRestorationWindow  = "ENERGYMK_RESTORATION_WINDOW"
-	EnvDeliveryRetention  = "ENERGYMK_DELIVERY_RETENTION"
-	EnvAggregateRetention = "ENERGYMK_AGGREGATE_RETENTION"
-	EnvMinAggregateGroup  = "ENERGYMK_MIN_AGGREGATE_GROUP"
-	EnvGlobalSendPerSec   = "ENERGYMK_GLOBAL_SEND_PER_SEC"
-	EnvChatSendPerSec     = "ENERGYMK_CHAT_SEND_PER_SEC"
-	EnvLogLevel           = "ENERGYMK_LOG_LEVEL"
-	EnvLogFormat          = "ENERGYMK_LOG_FORMAT"
+	EnvDBPath                 = "ENERGYMK_DB_PATH"
+	EnvTelegramBotToken       = "ENERGYMK_TELEGRAM_BOT_TOKEN"
+	EnvSessionKey             = "ENERGYMK_SESSION_KEY"
+	EnvTOTPEncryptionKey      = "ENERGYMK_TOTP_ENCRYPTION_KEY"
+	EnvScheduleSource         = "ENERGYMK_SCHEDULE_SOURCE"
+	EnvOfficialBaseURL        = "ENERGYMK_OFFICIAL_BASE_URL"
+	EnvMiyinvertorBaseURL     = "ENERGYMK_MIYINVERTOR_BASE_URL"
+	EnvAdminTransport         = "ENERGYMK_ADMIN_TRANSPORT"
+	EnvAdminBind              = "ENERGYMK_ADMIN_BIND"
+	EnvTrustedProxyCIDR       = "ENERGYMK_TRUSTED_PROXY_CIDR"
+	EnvHTTPAddr               = "ENERGYMK_HTTP_ADDR"
+	EnvPollInterval           = "ENERGYMK_POLL_INTERVAL"
+	EnvEvalInterval           = "ENERGYMK_EVAL_INTERVAL"
+	EnvFetchRecency           = "ENERGYMK_FETCH_RECENCY"
+	EnvMaxPublicationAge      = "ENERGYMK_MAX_PUBLICATION_AGE"
+	EnvRestorationWindow      = "ENERGYMK_RESTORATION_WINDOW"
+	EnvDeliveryRetention      = "ENERGYMK_DELIVERY_RETENTION"
+	EnvAggregateRetention     = "ENERGYMK_AGGREGATE_RETENTION"
+	EnvTemplateRetentionDays  = "ENERGYMK_TEMPLATE_RETENTION_DAYS"
+	EnvMinAggregateGroup      = "ENERGYMK_MIN_AGGREGATE_GROUP"
+	EnvGlobalSendPerSec       = "ENERGYMK_GLOBAL_SEND_PER_SEC"
+	EnvChatSendPerSec         = "ENERGYMK_CHAT_SEND_PER_SEC"
+	EnvLogLevel               = "ENERGYMK_LOG_LEVEL"
+	EnvLogFormat              = "ENERGYMK_LOG_FORMAT"
+	EnvPerfCPUPercent         = "ENERGYMK_PERF_CPU_PERCENT"
+	EnvPerfCommand            = "ENERGYMK_PERF_COMMAND"
+	EnvPerfPoolWait           = "ENERGYMK_PERF_POOL_WAIT"
+	EnvPerfTxHold             = "ENERGYMK_PERF_TX_HOLD"
+	EnvPerfEvaluation         = "ENERGYMK_PERF_EVALUATION"
+	EnvPerfIngestion          = "ENERGYMK_PERF_INGESTION"
+	EnvPerfSummaryInterval    = "ENERGYMK_PERF_SUMMARY_INTERVAL"
+	EnvSvitloFallbackManifest = "ENERGYMK_SVITLO_FALLBACK_MANIFEST"
 )
 
 // AdminTransport selects how the administration console is reached.
@@ -67,29 +76,44 @@ type LookupFunc func(key string) (string, bool)
 
 // Config is the validated service configuration.
 type Config struct {
-	DBPath             string
-	TelegramBotToken   string
-	SessionKey         string
-	TOTPEncryptionKey  string
-	ScheduleSource     string
-	OfficialBaseURL    string
-	MiyinvertorBaseURL string
-	AdminTransport     AdminTransport
-	AdminBind          string
-	TrustedProxyCIDR   string
-	HTTPAddr           string
-	PollInterval       time.Duration
-	EvalInterval       time.Duration
-	FetchRecency       time.Duration
-	MaxPublicationAge  time.Duration
-	RestorationWindow  time.Duration
-	DeliveryRetention  time.Duration
-	AggregateRetention time.Duration
-	MinAggregateGroup  int
-	GlobalSendPerSec   int
-	ChatSendPerSec     int
-	LogLevel           string
-	LogFormat          string
+	DBPath                 string
+	TelegramBotToken       string
+	SessionKey             string
+	TOTPEncryptionKey      string
+	ScheduleSource         string
+	SvitloFallbackManifest string
+	OfficialBaseURL        string
+	MiyinvertorBaseURL     string
+	AdminTransport         AdminTransport
+	AdminBind              string
+	TrustedProxyCIDR       string
+	HTTPAddr               string
+	PollInterval           time.Duration
+	EvalInterval           time.Duration
+	FetchRecency           time.Duration
+	MaxPublicationAge      time.Duration
+	RestorationWindow      time.Duration
+	DeliveryRetention      time.Duration
+	AggregateRetention     time.Duration
+	TemplateRetentionDays  int
+	MinAggregateGroup      int
+	GlobalSendPerSec       int
+	ChatSendPerSec         int
+	LogLevel               string
+	LogFormat              string
+	Performance            PerformanceConfig
+}
+
+// PerformanceConfig carries the bot-only degradation thresholds. Defaults are
+// provisional, not measured service objectives.
+type PerformanceConfig struct {
+	CPUPercent      int
+	Command         time.Duration
+	PoolWait        time.Duration
+	TxHold          time.Duration
+	Evaluation      time.Duration
+	Ingestion       time.Duration
+	SummaryInterval time.Duration
 }
 
 // Logging is the shared logging-only configuration. It never requires bot
@@ -101,23 +125,30 @@ type Logging struct {
 
 // Defaults applied when a variable is unset.
 const (
-	defaultDBPath             = "energy.db"
-	defaultAdminBind          = "127.0.0.1:8090"
-	defaultHTTPAddr           = "127.0.0.1:8080"
-	defaultPollInterval       = 5 * time.Minute
-	defaultEvalInterval       = time.Minute
-	defaultFetchRecency       = 15 * time.Minute
-	defaultMaxPublicationAge  = 24 * time.Hour
-	defaultRestorationWindow  = 15 * time.Minute
-	defaultDeliveryRetention  = 4320 * time.Hour
-	defaultAggregateRetention = 17520 * time.Hour
-	defaultMinAggregateGroup  = 5
-	defaultGlobalSendPerSec   = 25
-	defaultChatSendPerSec     = 1
-	defaultLogLevel           = "info"
-	defaultLogFormat          = "json"
-	defaultOfficialBaseURL    = "https://off.energy.mk.ua"
-	defaultMiyinvertorBaseURL = "https://miyinvertor.com.ua"
+	defaultDBPath              = "energy.db"
+	defaultAdminBind           = "127.0.0.1:8090"
+	defaultHTTPAddr            = "127.0.0.1:8080"
+	defaultPollInterval        = 5 * time.Minute
+	defaultEvalInterval        = time.Minute
+	defaultFetchRecency        = 15 * time.Minute
+	defaultMaxPublicationAge   = 24 * time.Hour
+	defaultRestorationWindow   = 15 * time.Minute
+	defaultDeliveryRetention   = 4320 * time.Hour
+	defaultAggregateRetention  = 17520 * time.Hour
+	defaultMinAggregateGroup   = 5
+	defaultGlobalSendPerSec    = 25
+	defaultChatSendPerSec      = 1
+	defaultLogLevel            = "info"
+	defaultLogFormat           = "json"
+	defaultPerfCPUPercent      = 80
+	defaultPerfCommand         = 2 * time.Second
+	defaultPerfPoolWait        = 500 * time.Millisecond
+	defaultPerfTxHold          = time.Second
+	defaultPerfEvaluation      = 10 * time.Second
+	defaultPerfIngestion       = 30 * time.Second
+	defaultPerfSummaryInterval = 15 * time.Minute
+	defaultOfficialBaseURL     = "https://off.energy.mk.ua"
+	defaultMiyinvertorBaseURL  = "https://miyinvertor.com.ua"
 	// Telegram's documented global ceiling is 30 messages per second.
 	maxGlobalSendPerSec = 30
 	maxChatSendPerSec   = 30
@@ -138,26 +169,29 @@ func LoadFrom(lookup LookupFunc) (Config, error) {
 	loader := &loader{lookup: lookup}
 
 	cfg := Config{
-		DBPath:             loader.text(EnvDBPath, defaultDBPath),
-		TelegramBotToken:   loader.required(EnvTelegramBotToken),
-		SessionKey:         loader.required(EnvSessionKey),
-		TOTPEncryptionKey:  loader.required(EnvTOTPEncryptionKey),
-		ScheduleSource:     loader.scheduleSource(),
-		OfficialBaseURL:    loader.baseURL(EnvOfficialBaseURL, defaultOfficialBaseURL),
-		MiyinvertorBaseURL: loader.baseURL(EnvMiyinvertorBaseURL, defaultMiyinvertorBaseURL),
-		AdminBind:          loader.text(EnvAdminBind, defaultAdminBind),
-		TrustedProxyCIDR:   loader.text(EnvTrustedProxyCIDR, ""),
-		HTTPAddr:           loader.text(EnvHTTPAddr, defaultHTTPAddr),
-		PollInterval:       loader.duration(EnvPollInterval, defaultPollInterval),
-		EvalInterval:       loader.duration(EnvEvalInterval, defaultEvalInterval),
-		FetchRecency:       loader.duration(EnvFetchRecency, defaultFetchRecency),
-		MaxPublicationAge:  loader.duration(EnvMaxPublicationAge, defaultMaxPublicationAge),
-		RestorationWindow:  loader.duration(EnvRestorationWindow, defaultRestorationWindow),
-		DeliveryRetention:  loader.duration(EnvDeliveryRetention, defaultDeliveryRetention),
-		AggregateRetention: loader.duration(EnvAggregateRetention, defaultAggregateRetention),
-		MinAggregateGroup:  loader.integer(EnvMinAggregateGroup, defaultMinAggregateGroup, 2, 1_000_000),
-		LogLevel:           loader.logLevel(),
-		LogFormat:          loader.logFormat(),
+		DBPath:                 loader.text(EnvDBPath, defaultDBPath),
+		TelegramBotToken:       loader.required(EnvTelegramBotToken),
+		SessionKey:             loader.required(EnvSessionKey),
+		TOTPEncryptionKey:      loader.required(EnvTOTPEncryptionKey),
+		ScheduleSource:         loader.scheduleSource(),
+		SvitloFallbackManifest: loader.text(EnvSvitloFallbackManifest, ""),
+		OfficialBaseURL:        loader.baseURL(EnvOfficialBaseURL, defaultOfficialBaseURL),
+		MiyinvertorBaseURL:     loader.baseURL(EnvMiyinvertorBaseURL, defaultMiyinvertorBaseURL),
+		AdminBind:              loader.text(EnvAdminBind, defaultAdminBind),
+		TrustedProxyCIDR:       loader.text(EnvTrustedProxyCIDR, ""),
+		HTTPAddr:               loader.text(EnvHTTPAddr, defaultHTTPAddr),
+		PollInterval:           loader.duration(EnvPollInterval, defaultPollInterval),
+		EvalInterval:           loader.duration(EnvEvalInterval, defaultEvalInterval),
+		FetchRecency:           loader.duration(EnvFetchRecency, defaultFetchRecency),
+		MaxPublicationAge:      loader.duration(EnvMaxPublicationAge, defaultMaxPublicationAge),
+		RestorationWindow:      loader.duration(EnvRestorationWindow, defaultRestorationWindow),
+		DeliveryRetention:      loader.duration(EnvDeliveryRetention, defaultDeliveryRetention),
+		AggregateRetention:     loader.duration(EnvAggregateRetention, defaultAggregateRetention),
+		TemplateRetentionDays:  loader.optionalTemplateRetentionDays(),
+		MinAggregateGroup:      loader.integer(EnvMinAggregateGroup, defaultMinAggregateGroup, 2, 1_000_000),
+		LogLevel:               loader.logLevel(),
+		LogFormat:              loader.logFormat(),
+		Performance:            loader.performanceConfig(),
 	}
 
 	cfg.AdminTransport = loader.adminTransport()
@@ -264,6 +298,65 @@ func (l *loader) text(key, fallback string) string {
 	return value
 }
 
+func (l *loader) performanceConfig() PerformanceConfig {
+	return PerformanceConfig{
+		CPUPercent:      l.strictCPUPercent(EnvPerfCPUPercent, defaultPerfCPUPercent),
+		Command:         l.strictDuration(EnvPerfCommand, defaultPerfCommand),
+		PoolWait:        l.strictDuration(EnvPerfPoolWait, defaultPerfPoolWait),
+		TxHold:          l.strictDuration(EnvPerfTxHold, defaultPerfTxHold),
+		Evaluation:      l.strictDuration(EnvPerfEvaluation, defaultPerfEvaluation),
+		Ingestion:       l.strictDuration(EnvPerfIngestion, defaultPerfIngestion),
+		SummaryInterval: l.strictDuration(EnvPerfSummaryInterval, defaultPerfSummaryInterval),
+	}
+}
+
+// strictDuration parses a bot-only performance duration. An absent key uses
+// the fallback; a present blank, malformed, non-positive, or overflowed value
+// is a validation error naming the variable and never its value.
+func (l *loader) strictDuration(key string, fallback time.Duration) time.Duration {
+	raw, present := l.lookup(key)
+	if !present {
+		return fallback
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		l.add(key, "must be a positive duration")
+		return 0
+	}
+	value, err := time.ParseDuration(raw)
+	if err != nil {
+		l.add(key, "must be a valid positive duration")
+		return 0
+	}
+	if value <= 0 {
+		l.add(key, "must be a positive duration")
+		return 0
+	}
+	return value
+}
+
+// strictCPUPercent parses the bot-only CPU threshold as an integer percent of
+// one core. An absent key uses the fallback; a present blank, malformed,
+// overflowed, or out-of-range value is a validation error naming the variable
+// and never its value.
+func (l *loader) strictCPUPercent(key string, fallback int) int {
+	raw, present := l.lookup(key)
+	if !present {
+		return fallback
+	}
+	raw = strings.TrimSpace(raw)
+	if raw == "" {
+		l.add(key, "must be an integer between 1 and 100")
+		return 0
+	}
+	value, err := strconv.Atoi(raw)
+	if err != nil || value < 1 || value > 100 {
+		l.add(key, "must be an integer between 1 and 100")
+		return 0
+	}
+	return value
+}
+
 func (l *loader) duration(key string, fallback time.Duration) time.Duration {
 	raw := strings.TrimSpace(l.raw(key))
 	if raw == "" {
@@ -276,6 +369,19 @@ func (l *loader) duration(key string, fallback time.Duration) time.Duration {
 	}
 	if value <= 0 {
 		l.add(key, "must be a positive duration")
+		return 0
+	}
+	return value
+}
+
+func (l *loader) optionalTemplateRetentionDays() int {
+	raw, configured := l.lookup(EnvTemplateRetentionDays)
+	if !configured {
+		return 0
+	}
+	value, err := strconv.Atoi(strings.TrimSpace(raw))
+	if err != nil || value < 1 || value > 3650 {
+		l.add(EnvTemplateRetentionDays, "must be an integer between 1 and 3650")
 		return 0
 	}
 	return value
